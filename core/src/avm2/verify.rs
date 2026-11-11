@@ -24,8 +24,38 @@ use swf::error::AbcParseError;
 #[collect(no_drop)]
 pub struct VerifiedMethodInfo<'gc> {
     pub parsed_code: Vec<Op<'gc>>,
+    pub debug_byte_offsets: Vec<usize>,
 
     pub exceptions: Vec<Exception<'gc>>,
+}
+
+pub(crate) fn trace_method_enabled(method: Method<'_>) -> bool {
+    let Ok(filter) = std::env::var("RUFFLE_TRACE_AVM2_METHOD") else {
+        return false;
+    };
+
+    let method_matches = filter == "all"
+        || filter
+            .split(',')
+            .any(|candidate| candidate.trim() == method.abc_method_index().to_string());
+    if !method_matches {
+        return false;
+    }
+
+    let Ok(class_filter) = std::env::var("RUFFLE_TRACE_AVM2_CLASS") else {
+        return true;
+    };
+    let Some(class) = method
+        .method_association()
+        .and_then(|association| association.bound_class())
+    else {
+        return false;
+    };
+    let class_local_name = class.name().local_name();
+    let class_name = class_local_name.to_utf8_lossy();
+    class_filter
+        .split(',')
+        .any(|candidate| candidate.trim() == class_name.as_ref())
 }
 
 #[derive(Collect)]
@@ -62,6 +92,7 @@ pub fn verify_method<'gc>(
     activation: &mut Activation<'_, 'gc>,
     method: Method<'gc>,
 ) -> Result<VerifiedMethodInfo<'gc>, Error<'gc>> {
+    let trace_method = trace_method_enabled(method);
     let mc = activation.gc();
     let body = method
         .body()
@@ -279,6 +310,7 @@ pub fn verify_method<'gc>(
 
     let mut byte_offset_to_idx = HashMap::new();
     let mut idx_to_byte_offset = Vec::new();
+    let mut debug_byte_offsets = Vec::new();
 
     let mut verified_code = Vec::new();
     for (i, info) in byte_info.iter().enumerate() {
@@ -286,6 +318,12 @@ pub fn verify_method<'gc>(
             byte_offset_to_idx.insert(i, verified_code.len());
             verified_code.push(op);
             idx_to_byte_offset.push(i);
+            if trace_method {
+                debug_byte_offsets.push(match info {
+                    ByteInfo::OpStartNonJumpable(_) => i.saturating_sub(1),
+                    _ => i,
+                });
+            }
         }
     }
 
@@ -504,17 +542,20 @@ pub fn verify_method<'gc>(
         }
     }
 
-    crate::avm2::optimizer::optimize(
-        activation,
-        method,
-        &mut verified_code,
-        &mut new_exceptions,
-        resolved_param_config,
-        jump_targets,
-    )?;
+    if !trace_method {
+        crate::avm2::optimizer::optimize(
+            activation,
+            method,
+            &mut verified_code,
+            &mut new_exceptions,
+            resolved_param_config,
+            jump_targets,
+        )?;
+    }
 
     Ok(VerifiedMethodInfo {
         parsed_code: verified_code,
+        debug_byte_offsets,
         exceptions: new_exceptions,
     })
 }

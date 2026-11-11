@@ -96,3 +96,6 @@ egui = ["dep:egui", "dep:egui_extras", "png"]
 jpegxr = ["ruffle_render/jpegxr", "lzma"]
 default_font = []
 serde = ["serde/derive"]
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
