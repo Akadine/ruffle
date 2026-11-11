@@ -96,3 +96,6 @@ serde = ["serde/derive"]
 
 [build-dependencies]
 build_playerglobal = { path = "build_playerglobal" }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

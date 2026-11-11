@@ -629,14 +629,68 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let verified_info = method.get_verified_info();
         let opcodes = verified_info.parsed_code.as_slice();
+        let trace_method = super::verify::trace_method_enabled(method);
+        let method_name = method.method_name().unwrap_or_default();
+        let method_class = if trace_method {
+            method
+                .method_association()
+                .and_then(|association| association.bound_class())
+                .map(|class| class.name().local_name().to_utf8_lossy().into_owned())
+                .unwrap_or_else(|| "<free>".to_string())
+        } else {
+            String::new()
+        };
+        let method_body = method.body().expect("Verified method must have a body");
 
         self.timeout_check()?;
 
         let mut ip = 0;
 
         loop {
+            let instruction_index = ip;
             let op = &opcodes[ip];
             ip += 1;
+
+            if trace_method {
+                let byte_pc = verified_info.debug_byte_offsets[instruction_index];
+                let byte_end = verified_info
+                    .debug_byte_offsets
+                    .iter()
+                    .skip(instruction_index + 1)
+                    .copied()
+                    .find(|offset| *offset > byte_pc)
+                    .unwrap_or(method_body.code.len());
+                let raw_bytes = method_body
+                    .code
+                    .get(byte_pc..byte_end)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let target_pc = match op {
+                    Op::Jump { offset } | Op::IfTrue { offset } | Op::IfFalse { offset } => {
+                        verified_info.debug_byte_offsets.get(*offset).copied()
+                    }
+                    _ => None,
+                };
+                let stack_top = (0..self.stack.len().min(8))
+                    .map(|index| format!("{:?}", self.stack.peek(index)))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                tracing::info!(
+                    target: "avm2_trace",
+                    "RUFFLE_AVM2_TRACE class={} method={} name={} pc={} bytes={} op={:?} branch_target_pc={:?} stack_depth={} stack_top={}",
+                    method_class,
+                    method.abc_method_index(),
+                    method_name,
+                    byte_pc,
+                    raw_bytes,
+                    op,
+                    target_pc,
+                    self.stack.len(),
+                    stack_top,
+                );
+            }
 
             let result = match op {
                 Op::PushDouble { value } => self.op_push_double(*value),
