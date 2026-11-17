@@ -4450,6 +4450,19 @@ impl<'gc, 'a> MovieClip<'gc> {
         version: u8,
     ) -> Result<(), Error> {
         let place_object = read_place_object(reader, version)?;
+        if std::env::var_os("RUFFLE_TRACE_DISPLAY").is_some() {
+            eprintln!(
+                "[ruffle.display] clip_id={} frame={} depth={} action={:?} name={:?} visible={:?} matrix={:?} ratio={:?}",
+                self.id(),
+                self.0.current_frame(),
+                place_object.depth,
+                place_object.action,
+                place_object.name,
+                place_object.is_visible,
+                place_object.matrix,
+                place_object.ratio,
+            );
+        }
         use swf::PlaceObjectAction;
         match place_object.action {
             PlaceObjectAction::Place(id) => {
@@ -4486,6 +4499,15 @@ impl<'gc, 'a> MovieClip<'gc> {
         } else {
             reader.read_remove_object_2()
         }?;
+
+        if std::env::var_os("RUFFLE_TRACE_DISPLAY").is_some() {
+            eprintln!(
+                "[ruffle.display] clip_id={} frame={} remove_depth={}",
+                self.id(),
+                self.0.current_frame(),
+                remove_object.depth,
+            );
+        }
 
         if let Some(child) = self.child_by_depth(remove_object.depth.into()) {
             if !child.placed_by_avm2_script() {
