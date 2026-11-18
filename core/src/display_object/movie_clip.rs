@@ -2655,6 +2655,17 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
+        if self.id() == 71 && std::env::var_os("RUFFLE_TRACE_RABBITS").is_some() {
+            let name = self.name().map(|name| name.to_string()).unwrap_or_default();
+            if name.starts_with("hase_") {
+                eprintln!(
+                    "[ruffle.rabbit] name={} frame={} matrix={:?}",
+                    name,
+                    self.current_frame(),
+                    self.base().matrix(),
+                );
+            }
+        }
         if let Some(drawing) = self.drawing() {
             drawing.render(context);
         }
