@@ -10,6 +10,7 @@ mod app;
 mod backends;
 mod cli;
 mod custom_event;
+mod debug_worker;
 mod dbus;
 mod gui;
 mod log;
@@ -196,6 +197,9 @@ fn main() -> Result<(), Error> {
     subscriber.init();
 
     let result = App::new(preferences).and_then(|(mut app, event_loop)| {
+        if env::var_os("RUFFLE_DEBUG_WORKER").is_some() {
+            debug_worker::spawn(event_loop.create_proxy());
+        }
         event_loop.run_app(&mut app).context("Event loop failure")
     });
 

@@ -541,7 +541,29 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             //Executing beyond the end of a function constitutes an implicit return.
             Ok(FrameControl::Return(ReturnType::Implicit))
         } else {
+            let trace_offset = (reader.get_ref().as_ptr() as usize)
+                .saturating_sub(data.as_ref().as_ptr() as usize);
+            let trace_opcode = reader.get_ref().first().copied().unwrap_or(0);
             let action = reader.read_action()?;
+
+            // Opt-in full opcode stream, matching NSR's `[avm1.step]` shape closely
+            // enough that a tick-1 trace comparison can align on offset/opcode.
+            if crate::logger::avm1_opcodes_active() {
+                let target_path = self.target_clip_or_base_clip().path();
+                let target = target_path.to_utf8_lossy();
+                let target = target
+                    .strip_prefix("_level0")
+                    .map(|suffix| format!("_root{suffix}"))
+                    .unwrap_or_else(|| target.into_owned());
+                crate::logger::avm1_opcodes_print(format!(
+                    "offset={} opcode=0x{:02x} stack={} functionDepth={} target={}",
+                    trace_offset,
+                    trace_opcode,
+                    self.context.avm1.stack_len(),
+                    self.id.depth(),
+                    target
+                ));
+            }
 
             match action {
                 Action::Add => self.action_add(),

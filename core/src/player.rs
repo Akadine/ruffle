@@ -367,6 +367,11 @@ pub struct Player {
     frame_accumulator: FloatDuration,
     recent_run_frame_timings: VecDeque<f64>,
 
+    /// Monotonic count of SWF frames executed since load. The input recorder
+    /// stamps events with this, not `current_frame`: a stopped/looping root
+    /// timeline parks its playhead, so it cannot order a playthrough.
+    frames_advanced_total: u64,
+
     /// Faked time passage for fooling hand-written busy-loop FPS limiters.
     time_offset: u32,
 
@@ -571,6 +576,7 @@ impl Player {
 
             self.frame_accumulator -= frame_duration;
             frame += 1;
+            self.frames_advanced_total += 1;
             // The script probably tried implementing an FPS limiter with a busy loop.
             // We fooled the busy loop by pretending that more time has passed that actually did.
             // Then we need to actually pass this time, by decreasing frame_accumulator
@@ -2093,6 +2099,13 @@ impl Player {
         self.current_frame
     }
 
+    /// Monotonic simulation-frame clock for tick-based input recording: counts
+    /// every `run_frame()` since load, so a laggy host (catch-up frames) keeps
+    /// a recorded route aligned.
+    pub fn frames_advanced_total(&self) -> u64 {
+        self.frames_advanced_total
+    }
+
     pub fn audio(&self) -> &dyn AudioBackend {
         &*self.audio
     }
@@ -3043,6 +3056,7 @@ impl PlayerBuilder {
                 frame_phase: Default::default(),
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
+                frames_advanced_total: 0,
                 start_time: Instant::now(),
                 time_offset: 0,
                 time_til_next_timer: None,
