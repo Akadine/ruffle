@@ -11,11 +11,31 @@ From the Fedora Distrobox, run:
 ```bash
 RUFFLE_TRACE_AVM2_METHOD=592 \
 RUFFLE_TRACE_AVM2_CLASS=_-eP \
+RUFFLE_TRACE_AVM2_ABC=DoABC-name \
 RUST_LOG=avm2_trace=info \
 cargo run --package ruffle_core --example avm2_trace_runner -- /path/to/movie.swf 10
 ```
 
 `RUFFLE_TRACE_AVM2_METHOD` accepts comma-separated method indexes or `all`.
-Indexes are local to each ABC block, so use `RUFFLE_TRACE_AVM2_CLASS` to avoid
-collisions between DoABC blocks. The headless runner uses null backends and
+Indexes are local to each ABC block, so filter by class and/or the DoABC name
+with `RUFFLE_TRACE_AVM2_CLASS` and `RUFFLE_TRACE_AVM2_ABC`. The trace lines
+include both values. The headless runner uses null backends and
 `NetworkingAccessMode::None`.
+
+## AVM1 timing and opcode costs
+
+`avm1_debug_worker` shares NativeSwfRunner's opt-in timing surfaces, so a route
+can be measured on both engines without changing the probe script:
+
+- `RUFFLE_TRACE_TIMING=1` prints one-second `[ruffle.timing]` windows with
+  `ticks`, `tick_avg_ms` and `tick_max_ms` alongside the NSR
+  `[worker.timing]` window from `NSR_TRACE_WORKER_TIMING=1`.
+- `RUFFLE_PROFILE_AVM1_OPCODE_COSTS=1` reports the highest-cost dispatched
+  AVM1 opcodes in NSR's `0xnn:us/count` format beside
+  `NSR_PROFILE_AVM1_OPCODE_COSTS=1` plus `NSR_PROFILE_FRAMES=1`.
+
+Run timing and opcode-cost probes as separate runs: both tracing and per-opcode
+timing inflate the Ruffle interpreter enough to invalidate a clean tick-time
+comparison. The worker's `goto`, `navigated` reply and debug-scalar surface are
+also shared with NSR: `frame` is one-based, and `avm1.root.*`/`avm1.global.*`
+scalars are emitted alongside clip properties so one poll key works on both.

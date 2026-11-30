@@ -250,6 +250,13 @@ impl<'gc> Object<'gc> {
         if name.is_empty() {
             return Ok(());
         }
+        if std::env::var_os("RUFFLE_TRACE_VAR").is_some() {
+            let n = name.to_utf8_lossy().to_ascii_lowercase();
+            if n.contains("snake1xpos") || n.contains("snake1ypos") || n.contains("snake1dir") || n.contains("snake1nxdir") || n.contains("snake1step") || n.contains("snake1atarray") || n.contains("snake1changedir") || n.contains("snake1pause") || n == "i" || n == "live" || n == "length" || n == "step" || n == "dir" || n == "xpos" || n == "ypos" {
+                let v = match value { Value::String(s)=>s.to_utf8_lossy().to_string(), Value::Number(n)=>n.to_string(), Value::Bool(b)=>b.to_string(), _=>format!("{:?}",value) };
+                eprintln!("[tracevar] set name={} val={}", name.to_utf8_lossy(), v);
+            }
+        }
 
         let (this, mut proto) = if let Some(super_object) = self.as_super_object() {
             (super_object.this(), super_object.proto(activation))

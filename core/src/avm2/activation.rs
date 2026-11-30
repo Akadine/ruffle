@@ -629,6 +629,15 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         } else {
             String::new()
         };
+        let method_abc = if trace_method {
+            method
+                .translation_unit()
+                .name()
+                .map(|name| name.to_utf8_lossy().into_owned())
+                .unwrap_or_else(|| "<unnamed>".to_string())
+        } else {
+            String::new()
+        };
         let method_body = method.body().expect("Verified method must have a body");
 
         self.timeout_check()?;
@@ -668,7 +677,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     .join(";");
                 tracing::info!(
                     target: "avm2_trace",
-                    "RUFFLE_AVM2_TRACE class={} method={} name={} pc={} bytes={} op={:?} branch_target_pc={:?} stack_depth={} stack_top={}",
+                    "RUFFLE_AVM2_TRACE abc={} class={} method={} name={} pc={} bytes={} opcode={:?} branch_target_pc={:?} stack_depth={} stack_top={} code_size={}",
+                    method_abc,
                     method_class,
                     method.abc_method_index(),
                     method_name,
@@ -678,6 +688,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     target_pc,
                     self.stack.len(),
                     stack_top,
+                    method_body.code.len(),
                 );
             }
 

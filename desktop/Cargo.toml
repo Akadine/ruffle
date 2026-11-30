@@ -46,6 +46,7 @@ rand = { workspace = true, default-features = true }
 rfd = { workspace = true }
 ruffle_common = { path = "../core/common" }
 ruffle_core = { path = "../core", features = ["audio", "clap", "mp3", "aac", "nellymoser", "default_compatibility_rules", "egui"] }
+serde_json = { workspace = true }
 ruffle_frontend_utils = { path = "../frontend-utils", features = ["cpal", "fs", "navigator"] }
 ruffle_render = { path = "../render", features = ["clap"] }
 ruffle_render_wgpu = { path = "../render/wgpu", features = ["clap"] }

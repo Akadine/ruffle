@@ -7,13 +7,15 @@
 
 #[macro_use]
 mod display_object;
-pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
+pub use display_object::{
+    BoundsMode, GotoInfo, StageAlign, StageDisplayState, StageScaleMode, StopOrPlay,
+};
 
 #[macro_use]
 extern crate num_derive;
 
 #[macro_use]
-mod avm1;
+pub mod avm1;
 mod avm2;
 mod avm_rng;
 mod binary_data;
@@ -21,6 +23,7 @@ pub mod bitmap;
 mod character;
 pub mod context;
 pub mod context_menu;
+pub mod debug_scalars;
 mod drawing;
 mod ecma_conversions;
 pub mod events;
@@ -35,6 +38,7 @@ mod library;
 pub mod limits;
 pub mod loader;
 mod local_connection;
+pub mod logger;
 mod net_connection;
 mod orphan_manager;
 pub mod pixel_bender;

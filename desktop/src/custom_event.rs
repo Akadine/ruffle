@@ -1,6 +1,7 @@
 //! Custom event type for desktop ruffle
 
 use ruffle_core::events::PlayerNotification;
+use ruffle_core::events::PlayerEvent;
 use ruffle_frontend_utils::content::ContentDescriptor;
 
 use crate::gui::DialogDescriptor;
@@ -13,6 +14,8 @@ pub enum OpenType {
 
 /// User-defined events.
 pub enum RuffleEvent {
+    /// Input and inspection requests from the opt-in stdin debug worker.
+    DebugWorker(DebugWorkerRequest),
     /// Indicates that a task is ready to be polled.
     TaskPoll(PlayerRunnable),
 
@@ -48,4 +51,15 @@ pub enum RuffleEvent {
 
     /// Export Ruffle Bundle from currently playing content and open save dialog.
     ExportBundle,
+}
+
+pub enum DebugWorkerRequest {
+    Input {
+        id: serde_json::Value,
+        event: PlayerEvent,
+        native_resolution_coordinates: bool,
+    },
+    State { id: serde_json::Value },
+    Focus { id: serde_json::Value, focused: bool },
+    Quit { id: serde_json::Value },
 }
