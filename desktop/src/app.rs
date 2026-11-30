@@ -1,4 +1,4 @@
-use crate::custom_event::{OpenType, RuffleEvent};
+use crate::custom_event::{DebugWorkerRequest, OpenType, RuffleEvent};
 use crate::gui::{GuiController, MENU_HEIGHT};
 use crate::player::{LaunchOptions, PlayerController};
 use crate::preferences::GlobalPreferences;
@@ -49,7 +49,49 @@ struct MainWindow {
     loaded: LoadingState,
     time: Instant,
     next_frame_time: Option<Instant>,
+    timing_report_start: Instant,
+    timing_last_tick: Option<Instant>,
+    timing_ticks: u64,
+    timing_tick_interval_sum: f64,
+    timing_tick_interval_max: f64,
+    timing_tick_cost_sum: f64,
+    timing_tick_cost_max: f64,
+    timing_renders: u64,
+    timing_render_cost_sum: f64,
+    timing_render_cost_max: f64,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
+
+    /// Opt-in input recorder: `RUFFLE_TRACE_INPUT_LOG` names a JSON-lines file. Every
+    /// event forwarded to the player is appended with the player's current frame and
+    /// wall-clock milliseconds, so a human playthrough in this window can be replayed
+    /// by the headless probe drivers (and converted into a probe route).
+    input_log_path: String,
+    input_log_lines: Vec<String>,
+}
+
+/// Serialize one player event as a JSON line for the input recorder. Timing is the
+/// player's current FRAME — the simulation tick the event lands on, not wall time —
+/// so a replay can advance both engines to that frame and fire the event there.
+/// Coordinates are movie-space pixels, the same frame the headless workers' `input`
+/// commands take.
+fn format_player_event(event: PlayerEvent, frame: u64) -> Option<String> {
+    match event {
+        PlayerEvent::MouseMove { x, y } =>
+            Some(format!("{{\"frame\":{frame},\"event\":\"mousemove\",\"x\":{x},\"y\":{y}}}")),
+        PlayerEvent::MouseDown { x, y, .. } =>
+            Some(format!("{{\"frame\":{frame},\"event\":\"mouse\",\"x\":{x},\"y\":{y},\"pressed\":true}}")),
+        PlayerEvent::MouseUp { x, y, .. } =>
+            Some(format!("{{\"frame\":{frame},\"event\":\"mouse\",\"x\":{x},\"y\":{y},\"pressed\":false}}")),
+        PlayerEvent::MouseLeave =>
+            Some(format!("{{\"frame\":{frame},\"event\":\"mouse-leave\"}}")),
+        PlayerEvent::KeyDown { key } =>
+            Some(format!("{{\"frame\":{frame},\"event\":\"key\",\"pressed\":true,\"key\":{:?}}}", key.logical_key)),
+        PlayerEvent::KeyUp { key } =>
+            Some(format!("{{\"frame\":{frame},\"event\":\"key\",\"pressed\":false,\"key\":{:?}}}", key.logical_key)),
+        PlayerEvent::TextInput { codepoint } =>
+            Some(format!("{{\"frame\":{frame},\"event\":\"text\",\"codepoint\":{:?}}}", codepoint)),
+        _ => None,
+    }
 }
 
 impl MainWindow {
@@ -59,7 +101,14 @@ impl MainWindow {
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
             if !self.minimized && !self.occluded {
+                let render_started = Instant::now();
                 self.gui.render(self.player.get(), &mut self.occluded);
+                if std::env::var_os("RUFFLE_TRACE_TIMING").is_some() {
+                    let elapsed_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+                    self.timing_renders += 1;
+                    self.timing_render_cost_sum += elapsed_ms;
+                    self.timing_render_cost_max = self.timing_render_cost_max.max(elapsed_ms);
+                }
             }
 
             // Important that we return here, or we'll get a feedback loop with egui
@@ -389,20 +438,82 @@ impl MainWindow {
             let dt = FloatDuration::from_std(new_time.duration_since(self.time));
             if dt.as_millis() > 0.0 {
                 self.time = new_time;
+                let timing_enabled = std::env::var_os("RUFFLE_TRACE_TIMING").is_some();
+                let tick_interval_ms = self.timing_last_tick
+                    .map(|last| new_time.duration_since(last).as_secs_f64() * 1000.0);
+                self.timing_last_tick = Some(new_time);
+                let tick_started = Instant::now();
                 self.next_frame_time = self.player.get().map(|mut player| {
                     player.tick(dt);
                     new_time + player.time_til_next_frame()
                 });
+                if timing_enabled {
+                    let cost_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
+                    self.timing_ticks += 1;
+                    self.timing_tick_cost_sum += cost_ms;
+                    self.timing_tick_cost_max = self.timing_tick_cost_max.max(cost_ms);
+                    if let Some(interval_ms) = tick_interval_ms {
+                        self.timing_tick_interval_sum += interval_ms;
+                        self.timing_tick_interval_max = self.timing_tick_interval_max.max(interval_ms);
+                    }
+                    if self.timing_report_start.elapsed().as_secs_f64() >= 1.0 {
+                        let window_ms = self.timing_report_start.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "RUFFLE_TIMING window_ms={window_ms:.1} updates={} update_hz={:.1} update_interval_avg_ms={:.2} update_interval_max_ms={:.2} tick_avg_ms={:.3} tick_max_ms={:.3} renders={} render_hz={:.1} render_avg_ms={:.3} render_max_ms={:.3}",
+                            self.timing_ticks,
+                            self.timing_ticks as f64 * 1000.0 / window_ms,
+                            if self.timing_ticks > 1 { self.timing_tick_interval_sum / (self.timing_ticks - 1) as f64 } else { 0.0 },
+                            self.timing_tick_interval_max,
+                            self.timing_tick_cost_sum / self.timing_ticks.max(1) as f64,
+                            self.timing_tick_cost_max,
+                            self.timing_renders,
+                            self.timing_renders as f64 * 1000.0 / window_ms,
+                            self.timing_render_cost_sum / self.timing_renders.max(1) as f64,
+                            self.timing_render_cost_max,
+                        );
+                        self.timing_report_start = Instant::now();
+                        self.timing_ticks = 0;
+                        self.timing_tick_interval_sum = 0.0;
+                        self.timing_tick_interval_max = 0.0;
+                        self.timing_tick_cost_sum = 0.0;
+                        self.timing_tick_cost_max = 0.0;
+                        self.timing_renders = 0;
+                        self.timing_render_cost_sum = 0.0;
+                        self.timing_render_cost_max = 0.0;
+                    }
+                }
             }
         }
 
         self.render_movie_if_needed();
     }
 
+    /// Append one recorded input line when `RUFFLE_TRACE_INPUT_LOG` named a file.
+    /// The whole log is rewritten per event so the file always reflects the playthrough
+    /// so far, even if the window is killed; events are human-paced so this is cheap.
+    fn record_input_event(&mut self, event: PlayerEvent) {
+        if self.input_log_path.is_empty() {
+            return;
+        }
+
+        // The monotonic simulation-frame clock, not the root playhead: leo56's
+        // stopped root parks `current_frame`, which collapses a whole playthrough
+        // onto a handful of frames and cannot order a replay.
+        let frame = self.player.get().as_ref().map(|player| player.frames_advanced_total()).unwrap_or_default();
+        if let Some(line) = format_player_event(event, frame) {
+            self.input_log_lines.push(line);
+            let text = self.input_log_lines.join("\n") + "\n";
+            if let Err(err) = std::fs::write(self.input_log_path.clone(), text.as_bytes()) {
+                eprintln!("[ruffle.input] recorder write failed: {}", err);
+            }
+        }
+    }
+
     fn handle_player_event(&mut self, event: PlayerEvent) -> bool {
         // Apply any pending mouse moves, so that the movie sees the latest
         // position before e.g. a click.
         self.flush_mouse_move();
+        self.record_input_event(event.clone());
         let handled = self.player.handle_event(event);
 
         // Handling an event may have made the movie need rendering (on demand).
@@ -416,6 +527,7 @@ impl MainWindow {
         }
 
         let (x, y) = self.gui.window_to_movie_position(self.mouse_pos);
+        self.record_input_event(PlayerEvent::MouseMove { x, y });
         self.player.handle_event(PlayerEvent::MouseMove { x, y });
         self.render_movie_if_needed();
     }
@@ -592,7 +704,19 @@ impl ApplicationHandler<RuffleEvent> for App {
                 modifiers: Modifiers::default(),
                 time: Instant::now(),
                 next_frame_time: None,
+                timing_report_start: Instant::now(),
+                timing_last_tick: None,
+                timing_ticks: 0,
+                timing_tick_interval_sum: 0.0,
+                timing_tick_interval_max: 0.0,
+                timing_tick_cost_sum: 0.0,
+                timing_tick_cost_max: 0.0,
+                timing_renders: 0,
+                timing_render_cost_sum: 0.0,
+                timing_render_cost_max: 0.0,
                 event_loop_proxy,
+                input_log_path: std::env::var("RUFFLE_TRACE_INPUT_LOG").unwrap_or_default(),
+                input_log_lines: vec![],
             });
         }
     }
@@ -603,6 +727,99 @@ impl ApplicationHandler<RuffleEvent> for App {
         enter_runtime!(self);
 
         match (&mut self.main_window, event) {
+            (Some(main_window), RuffleEvent::DebugWorker(request)) => match request {
+                DebugWorkerRequest::Input { id, event, native_resolution_coordinates } => {
+                    let mut event = event;
+                    if let Some(mut player) = main_window.player.get() {
+                        if matches!(&event, PlayerEvent::MouseMove { .. } | PlayerEvent::MouseDown { .. } | PlayerEvent::MouseUp { .. }) {
+                            player.set_mouse_in_stage(true);
+                        }
+                        let stage_width = player.movie_width().max(1) as f64;
+                        let stage_height = player.movie_height().max(1) as f64;
+                        let native_scale = (650.0 / stage_width).min(550.0 / stage_height);
+                        let native_offset_x = (650.0 - stage_width * native_scale) / 2.0;
+                        let native_offset_y = (550.0 - stage_height * native_scale) / 2.0;
+                        let view = player.mutate_with_update_context(|context| {
+                            let matrix = context.stage.view_matrix();
+                            (
+                                matrix.a as f64,
+                                matrix.c as f64,
+                                matrix.tx.get() as f64,
+                                matrix.b as f64,
+                                matrix.d as f64,
+                                matrix.ty.get() as f64,
+                            )
+                        });
+                        let map = |x: &mut f64, y: &mut f64| {
+                            let (movie_x, movie_y) = if native_resolution_coordinates {
+                                (
+                                    (*x - native_offset_x) / native_scale,
+                                    (*y - native_offset_y) / native_scale,
+                                )
+                            } else {
+                                (*x, *y)
+                            };
+                            let stage_x = movie_x * 20.0;
+                            let stage_y = movie_y * 20.0;
+                            *x = (view.0 * stage_x + view.1 * stage_y + view.2) / 20.0;
+                            *y = (view.3 * stage_x + view.4 * stage_y + view.5) / 20.0;
+                        };
+                        match &mut event {
+                            PlayerEvent::MouseMove { x, y }
+                            | PlayerEvent::MouseUp { x, y, .. }
+                            | PlayerEvent::MouseDown { x, y, .. } => map(x, y),
+                            _ => {}
+                        }
+                    }
+                    let handled = main_window.player.handle_event(event);
+                    main_window.gui.window().request_redraw();
+                    println!("{}", serde_json::json!({"type":"input-accepted", "id":id, "handled":handled, "coordinateSpace":if native_resolution_coordinates {"native-650x550"} else {"stage"}}));
+                }
+                DebugWorkerRequest::State { id } => {
+                    if let Some(mut player) = main_window.player.get() {
+                        let stage_width = player.movie_width();
+                        let stage_height = player.movie_height();
+                        let window_size = main_window.gui.window().inner_size();
+                        let view = player.mutate_with_update_context(|context| {
+                            let matrix = context.stage.view_matrix();
+                            [
+                                matrix.a as f64,
+                                matrix.c as f64,
+                                matrix.tx.get() as f64,
+                                matrix.b as f64,
+                                matrix.d as f64,
+                                matrix.ty.get() as f64,
+                            ]
+                        });
+                        println!("{}", serde_json::json!({
+                            "type":"debug-state", "id":id,
+                            "frame":player.current_frame(),
+                            "width":stage_width, "height":stage_height,
+                            "inputWidth":650, "inputHeight":550,
+                            "viewMatrix":view,
+                            "frameRate":player.frame_rate(), "playing":player.is_playing(),
+                            "viewportWidth":window_size.width,
+                            "viewportHeight":window_size.height,
+                            "menuOffset":main_window.gui.height_offset(),
+                            "scaleFactor":main_window.gui.window().scale_factor()
+                        }));
+                    } else {
+                        println!("{}", serde_json::json!({"type":"debug-state", "id":id, "loaded":false}));
+                    }
+                }
+                DebugWorkerRequest::Focus { id, focused } => {
+                    let handled = main_window.player.handle_event(if focused {
+                        PlayerEvent::FocusGained
+                    } else {
+                        PlayerEvent::FocusLost
+                    });
+                    println!("{}", serde_json::json!({"type":"focus", "id":id, "focused":focused, "handled":handled}));
+                }
+                DebugWorkerRequest::Quit { id } => {
+                    println!("{}", serde_json::json!({"type":"bye", "id":id}));
+                    event_loop.exit();
+                }
+            },
             (Some(main_window), RuffleEvent::TaskPoll(task)) => main_window.player.poll(task),
 
             (Some(main_window), RuffleEvent::OnMetadata(swf_header)) => {

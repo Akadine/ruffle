@@ -31,6 +31,7 @@ use crate::display_object::{
     TDisplayObject, Text, Video,
 };
 use crate::drawing::Drawing;
+use crate::logger;
 use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult};
 use crate::font::{Font, FontType};
 use crate::frame_lifecycle::{FramePhase, run_inner_goto_frame};
@@ -2678,17 +2679,21 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
-        if self.id() == 71 && std::env::var_os("RUFFLE_TRACE_RABBITS").is_some() {
-            let name = self.name().map(|name| name.to_string()).unwrap_or_default();
-            if name.starts_with("hase_") {
-                eprintln!(
-                    "[ruffle.rabbit] name={} frame={} matrix={:?}",
-                    name,
-                    self.current_frame(),
-                    self.base().matrix(),
-                );
-            }
-        }
+        // PARKED: RabbitKiller pose probe (clip id 71, "hase_*" instance names) —
+        // those hooks belong to rabbitkiller.swf, a SWF v4 title whose trace hooks
+        // caused regressions, so the current work is back to SWF v3. Re-enable this
+        // block when rabbitkiller.swf comes back up; the gate stays in logger.rs.
+        // if self.id() == 71 && logger.rabbits.active() {
+        //     let name = self.name().map(|name| name.to_string()).unwrap_or_default();
+        //     if name.starts_with("hase_") {
+        //         logger.rabbits.line(format!(
+        //             "name={} frame={} matrix={:?}",
+        //             name,
+        //             self.current_frame(),
+        //             self.base().matrix(),
+        //         ));
+        //     }
+        // }
         if let Some(drawing) = self.drawing() {
             drawing.render(context);
         }
@@ -4461,9 +4466,9 @@ impl<'gc, 'a> MovieClip<'gc> {
         version: u8,
     ) -> Result<(), Error> {
         let place_object = read_place_object(reader, version)?;
-        if std::env::var_os("RUFFLE_TRACE_DISPLAY").is_some() {
-            eprintln!(
-                "[ruffle.display] clip_id={} frame={} depth={} action={:?} name={:?} visible={:?} matrix={:?} ratio={:?}",
+        if logger::display_place_active() {
+            logger::display_place_print(format!(
+                "clip_id={} frame={} depth={} action={:?} name={:?} visible={:?} matrix={:?} ratio={:?}",
                 self.id(),
                 self.0.current_frame(),
                 place_object.depth,
@@ -4472,11 +4477,22 @@ impl<'gc, 'a> MovieClip<'gc> {
                 place_object.is_visible,
                 place_object.matrix,
                 place_object.ratio,
-            );
+            ));
         }
         use swf::PlaceObjectAction;
         match place_object.action {
             PlaceObjectAction::Place(id) => {
+                if logger::display_place_active() {
+                    logger::display_place_print(format!(
+                        "clip_id={} frame={} depth={} placed_id={} name={:?}",
+                        self.id(),
+                        self.0.current_frame(),
+                        place_object.depth,
+                        id,
+                        place_object.name,
+                    ));
+                }
+
                 self.instantiate_child(context, id, place_object.depth.into(), &place_object);
             }
             PlaceObjectAction::Replace(id) => {
@@ -4511,16 +4527,31 @@ impl<'gc, 'a> MovieClip<'gc> {
             reader.read_remove_object_2()
         }?;
 
-        if std::env::var_os("RUFFLE_TRACE_DISPLAY").is_some() {
-            eprintln!(
-                "[ruffle.display] clip_id={} frame={} remove_depth={}",
+        if logger::display_place_active() {
+            logger::display_place_print(format!(
+                "clip_path={:?} clip_id={} frame={} remove_depth={}",
+                self.path(),
                 self.id(),
                 self.0.current_frame(),
                 remove_object.depth,
-            );
+            ));
         }
 
         if let Some(child) = self.child_by_depth(remove_object.depth.into()) {
+            if logger::display_place_active() {
+                let removedName = child.name().map(|name| name.to_string()).unwrap_or("".to_string());
+                logger::display_place_print(format!(
+                    "clip_path={:?} clip_id={} frame={} remove_depth={} removed_path={:?} removed_id={} removed_name={}",
+                    self.path(),
+                    self.id(),
+                    self.0.current_frame(),
+                    remove_object.depth,
+                    child.path(),
+                    child.id(),
+                    removedName,
+                ));
+            }
+
             if !child.placed_by_avm2_script() {
                 self.remove_child(context, child);
             } else {

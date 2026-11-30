@@ -5,7 +5,7 @@ use crate::avm2::error::{
     make_error_1051, make_error_1054, make_error_1072, make_error_1078, make_error_1107,
     make_error_1113, make_error_1124,
 };
-use crate::avm2::method::Method;
+use crate::avm2::method::{Method, MethodAssociation};
 use crate::avm2::op::{LookupSwitch, Op};
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::{Activation, Error, QName};
@@ -29,6 +29,7 @@ pub struct VerifiedMethodInfo<'gc> {
     pub exceptions: Vec<Exception<'gc>>,
 }
 
+/// Returns whether the method matches the optional ID, class, and DoABC filters.
 pub(crate) fn trace_method_enabled(method: Method<'_>) -> bool {
     let Ok(filter) = std::env::var("RUFFLE_TRACE_AVM2_METHOD") else {
         return false;
@@ -42,20 +43,37 @@ pub(crate) fn trace_method_enabled(method: Method<'_>) -> bool {
         return false;
     }
 
-    let Ok(class_filter) = std::env::var("RUFFLE_TRACE_AVM2_CLASS") else {
-        return true;
-    };
-    let Some(class) = method
-        .method_association()
-        .and_then(|association| association.bound_class())
-    else {
-        return false;
-    };
-    let class_local_name = class.name().local_name();
-    let class_name = class_local_name.to_utf8_lossy();
-    class_filter
-        .split(',')
-        .any(|candidate| candidate.trim() == class_name.as_ref())
+    if let Ok(class_filter) = std::env::var("RUFFLE_TRACE_AVM2_CLASS") {
+        let Some(class) = method
+            .method_association()
+            .and_then(|association| association.bound_class())
+        else {
+            return false;
+        };
+        let class_local_name = class.name().local_name();
+        let class_name = class_local_name.to_utf8_lossy();
+        if !class_filter
+            .split(',')
+            .any(|candidate| candidate.trim() == class_name.as_ref())
+        {
+            return false;
+        }
+    }
+
+    if let Ok(abc_filter) = std::env::var("RUFFLE_TRACE_AVM2_ABC") {
+        let Some(abc_name) = method.translation_unit().name() else {
+            return false;
+        };
+        let abc_name = abc_name.to_utf8_lossy();
+        if !abc_filter
+            .split(',')
+            .any(|candidate| candidate.trim() == abc_name.as_ref())
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 #[derive(Collect)]
@@ -542,7 +560,16 @@ pub fn verify_method<'gc>(
         }
     }
 
-    if !trace_method {
+    if trace_method {
+        // The type-aware optimizer associates `newfunction` targets as
+        // freestanding methods. Traced methods keep their original opcode
+        // indexes, so preserve this verifier side effect before execution.
+        for op in &verified_code {
+            if let Op::NewFunction { method } = op {
+                method.associate(activation, MethodAssociation::freestanding())?;
+            }
+        }
+    } else {
         crate::avm2::optimizer::optimize(
             activation,
             method,

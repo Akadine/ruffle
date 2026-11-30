@@ -9,6 +9,8 @@ use crate::avm2::{
 use crate::context::{RenderContext, UpdateContext};
 use crate::drawing::Drawing;
 use crate::fixed16_math::Fixed16Ext;
+use crate::logger;
+use crate::prelude::*;
 use crate::string::{AvmString, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
@@ -2798,6 +2800,13 @@ pub trait TDisplayObject<'gc>:
     fn set_default_instance_name(self, context: &mut UpdateContext<'gc>) {
         if self.base().name().is_none() {
             let name = format!("instance{}", *context.instance_counter);
+            if logger::display_place_active() {
+                logger::display_place_print(format!(
+                    "instance-name id={} name={}",
+                    self.id(),
+                    name,
+                ));
+            }
             self.set_name(context.gc(), AvmString::new_utf8(context.gc(), name));
             *context.instance_counter = context.instance_counter.wrapping_add(1);
         }
