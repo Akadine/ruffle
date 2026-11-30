@@ -42,6 +42,33 @@ pub mod super_object;
 
 pub use script_object::{Object, ObjectHandle, ObjectWeak};
 
+/// Opt-in AVM1 variable trace used by the dual-engine probe drivers. `RUFFLE_TRACE_VAR`
+/// holds a comma-separated list of name substrings; every property read or write whose
+/// lowercased name contains one of those substrings prints one line to stderr. This is
+/// instrumentation only: it never changes behavior, and an unset variable costs nothing
+/// beyond one environment lookup.
+fn trace_variable_matches(name: AvmString<'_>) -> bool {
+    let filter = std::env::var("RUFFLE_TRACE_VAR");
+    if filter.is_err() {
+        return false;
+    }
+    let needle = name.to_utf8_lossy().to_ascii_lowercase();
+    let raw = filter.unwrap_or_default();
+    raw.to_lowercase()
+        .split(',')
+        .any(|part| !part.trim().is_empty() && needle.contains(part.trim()))
+}
+
+/// Render one traced value the way the probe reports compare it.
+fn trace_variable_value(value: Value<'_>) -> String {
+    match value {
+        Value::String(s) => s.to_utf8_lossy().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        other => format!("{:?}", other),
+    }
+}
+
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
 pub enum NativeObject<'gc> {
@@ -175,8 +202,17 @@ impl<'gc> Object<'gc> {
         name: impl Into<AvmString<'gc>>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        self.get_opt(name, activation, true)
-            .map(|v| v.unwrap_or(Value::Undefined))
+        let name: AvmString<'gc> = name.into();
+        let value = self.get_opt(name, activation, true)
+            .map(|v| v.unwrap_or(Value::Undefined))?;
+        if trace_variable_matches(name) {
+            eprintln!(
+                "[tracevar] get name={} val={}",
+                name.to_utf8_lossy(),
+                trace_variable_value(value)
+            );
+        }
+        Ok(value)
     }
 
     /// Retrieve a non-virtual property from the object, or its prototype.
@@ -227,12 +263,12 @@ impl<'gc> Object<'gc> {
         if name.is_empty() {
             return Ok(());
         }
-        if std::env::var_os("RUFFLE_TRACE_VAR").is_some() {
-            let n = name.to_utf8_lossy().to_ascii_lowercase();
-            if n.contains("snake1xpos") || n.contains("snake1ypos") || n.contains("snake1dir") || n.contains("snake1nxdir") || n.contains("snake1step") || n.contains("snake1atarray") || n.contains("snake1changedir") || n.contains("snake1pause") || n == "i" || n == "live" || n == "length" || n == "step" || n == "dir" || n == "xpos" || n == "ypos" {
-                let v = match value { Value::String(s)=>s.to_utf8_lossy().to_string(), Value::Number(n)=>n.to_string(), Value::Bool(b)=>b.to_string(), _=>format!("{:?}",value) };
-                eprintln!("[tracevar] set name={} val={}", name.to_utf8_lossy(), v);
-            }
+        if trace_variable_matches(name) {
+            eprintln!(
+                "[tracevar] set name={} val={}",
+                name.to_utf8_lossy(),
+                trace_variable_value(value)
+            );
         }
 
         let (this, mut proto) = if let Some(super_object) = self.as_super_object() {
