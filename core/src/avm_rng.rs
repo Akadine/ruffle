@@ -62,5 +62,14 @@ impl AvmRng {
 
 // https://github.com/adobe-flash/avmplus/blob/65a05927767f3735db37823eebf7d743531f5d37/VMPI/PosixSpecificUtils.cpp#L18
 fn get_seed(locale: &dyn LocaleBackend) -> u32 {
+    // Opt-in shared seed: a dual-engine probe pins both players to the same
+    // generator start value so RNG-driven behaviour can be compared without
+    // drift. Unset keeps the reference's clock-derived seed.
+    if let Ok(seed) = std::env::var("RUFFLE_AVM1_RNG_SEED") {
+        if let Ok(parsed) = seed.trim().parse::<u32>() {
+            return parsed;
+        }
+    }
+
     locale.get_current_date_time().timestamp_micros() as u32
 }
