@@ -32,6 +32,7 @@
 //! so a run sets the env for the lines it wants and the `trace` steps for when to open the gate.
 use ruffle_core::config::NetworkingAccessMode;
 use ruffle_core::events::{MouseButton, PlayerEvent};
+use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
 use ruffle_core::focus_tracker::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
 use ruffle_core::BoundsMode;
 use ruffle_core::logger;
@@ -77,6 +78,115 @@ fn read_json(path: PathBuf) -> Value {
     }
 
     return Value::Null;
+}
+
+/// Decode the probe's portable key token into the reference's key descriptor.
+///
+/// The token names the key's IDENTITY rather than any host's key code, using the
+/// vocabulary the SWF spec itself documents for `CondKeyPress` (NativeSwfRunner's
+/// `docs/swf-spec-19.txt:5501-5522`): the named trap keys and any single character
+/// for the "32 to 126: follows ASCII" range. Each engine's own input layer then
+/// decides the Flash `keyPress` code, so the probe compares the two translations
+/// instead of pinning one engine's host space. Unlike Qt's codes, `W` and `w` are
+/// distinct here, which is what the spec's "the key event that is trapped is
+/// composite--it takes into account the effect of the Shift key" sentence needs.
+fn probe_key_descriptor(token: &str) -> (KeyDescriptor, Option<char>) {
+    if token.len() == 1 {
+        return character_key_descriptor(token.chars().next().unwrap());
+    }
+
+    if token.chars().all(|c| c.is_ascii_digit()) {
+        return qt_host_key_descriptor(token.parse::<u32>().unwrap_or(0));
+    }
+
+    let named = |key: NamedKey| -> (KeyDescriptor, Option<char>) {
+        (
+            KeyDescriptor {
+                physical_key: PhysicalKey::Unknown,
+                logical_key: LogicalKey::Named(key),
+                key_location: KeyLocation::Standard,
+            },
+            None,
+        )
+    };
+
+    match token.to_uppercase().as_str() {
+        "LEFT" => named(NamedKey::ArrowLeft),
+        "RIGHT" => named(NamedKey::ArrowRight),
+        "UP" => named(NamedKey::ArrowUp),
+        "DOWN" => named(NamedKey::ArrowDown),
+        "HOME" => named(NamedKey::Home),
+        "END" => named(NamedKey::End),
+        "INSERT" => named(NamedKey::Insert),
+        "DELETE" => named(NamedKey::Delete),
+        "BACKSPACE" => named(NamedKey::Backspace),
+        "RETURN" => named(NamedKey::Enter),
+        "PGUP" => named(NamedKey::PageUp),
+        "PGDOWN" => named(NamedKey::PageDown),
+        "TAB" => named(NamedKey::Tab),
+        "ESCAPE" => named(NamedKey::Escape),
+        // The spec's 32 is a typed space, so it answers as text input rather than
+        // as a named key: `ButtonKeyCode::from_input_event` derives 32 from the
+        // codepoint, and `SPACE` is only the probe's readable spelling of it.
+        "SPACE" => character_key_descriptor(' '),
+        _ => (
+            KeyDescriptor {
+                physical_key: PhysicalKey::Unknown,
+                logical_key: LogicalKey::Unknown,
+                key_location: KeyLocation::Standard,
+            },
+            None,
+        ),
+    }
+}
+
+/// Decode the probe's `key:<n>` Qt host code, the form the native worker's
+/// `QtDisplaySurface::keyPressEvent` (`src/display.cpp:133`) and a recorded
+/// replay emit. Kept so a replay captured from the GUI still plays here.
+fn qt_host_key_descriptor(code: u32) -> (KeyDescriptor, Option<char>) {
+    let named = |key: NamedKey| -> (KeyDescriptor, Option<char>) {
+        (
+            KeyDescriptor {
+                physical_key: PhysicalKey::Unknown,
+                logical_key: LogicalKey::Named(key),
+                key_location: KeyLocation::Standard,
+            },
+            None,
+        )
+    };
+
+    match code {
+        0x25 => named(NamedKey::ArrowLeft),
+        0x26 => named(NamedKey::ArrowRight),
+        0x40 => named(NamedKey::ArrowUp),
+        0x41 => named(NamedKey::ArrowDown),
+        0x0d => named(NamedKey::Enter),
+        0x09 => named(NamedKey::Tab),
+        0x08 => named(NamedKey::Backspace),
+        _ if code >= 32 && code <= 0x7e =>
+            character_key_descriptor(char::from_u32(code).unwrap()),
+        _ => (
+            KeyDescriptor {
+                physical_key: PhysicalKey::Unknown,
+                logical_key: LogicalKey::Unknown,
+                key_location: KeyLocation::Standard,
+            },
+            None,
+        ),
+    }
+}
+
+/// A typed character answers as both a logical key and the text input that
+/// carries the case-sensitive ASCII code a `keyPress` condition traps.
+fn character_key_descriptor(codepoint: char) -> (KeyDescriptor, Option<char>) {
+    (
+        KeyDescriptor {
+            physical_key: PhysicalKey::Unknown,
+            logical_key: LogicalKey::Character(codepoint),
+            key_location: KeyLocation::Standard,
+        },
+        Some(codepoint),
+    )
 }
 
 /// Append `avm1.clip.<path>.<field>` scalars for every placed object below one node.
@@ -920,6 +1030,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 // Adobe runs a button transition's actions after the state change.
+                player.tick(FloatDuration::from_secs(0.0));
+                println!("{}", json!({"type":"input-accepted"}));
+                continue;
+            }
+
+            if event.starts_with("key:") {
+                let (descriptor, text) = probe_key_descriptor(&event[4..]);
+                if pressed {
+                    player.handle_event(PlayerEvent::KeyDown { key: descriptor });
+                } else {
+                    player.handle_event(PlayerEvent::KeyUp { key: descriptor });
+                }
+
+                // A printable host key also produces text input, which is how the
+                // reference derives the case-sensitive ASCII `keyPress` code
+                // (`ButtonKeyCode::from_input_event`, core/src/events.rs:822).
+                if let Some(codepoint) = text {
+                    player.handle_event(PlayerEvent::TextInput { codepoint });
+                }
+
+                // Adobe runs a keyPress handler's action list after the state change.
                 player.tick(FloatDuration::from_secs(0.0));
                 println!("{}", json!({"type":"input-accepted"}));
                 continue;
