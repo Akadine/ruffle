@@ -61,6 +61,8 @@ use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
 use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
 use ruffle_render::shape_utils::DistilledShape;
 use swf::{Color, ColorTransform, Twips};
+use swf::{FillStyle, Gradient as SwGradient, GradientSpread, GradientInterpolation, Shape, Tag};
+use swf::read::Reader;
 
 /// The clip-tree walk stops here, mirroring the native worker's bounded instance scan.
 const MAX_CLIP_DEPTH: usize = 12;
@@ -189,6 +191,106 @@ fn character_key_descriptor(codepoint: char) -> (KeyDescriptor, Option<char>) {
     )
 }
 
+/// The parsed shape-style surface: the fill styles every `DefineShape` tag declares, keyed by
+/// character id. A fixture asserts the gradient matrix, spread mode and stop values against
+/// these, which is the same parse the display objects are built from (`Graphic::from_swf_tag`
+/// stores the `swf::Shape` verbatim), so the keys describe the tag stream, not a re-encode.
+fn shape_scalars(data: &[u8], version: u8) -> Vec<(String, f64)> {
+    let mut found: Vec<(String, f64)> = vec![];
+    let mut reader = Reader::new(data, version);
+    loop {
+        let Ok(tag) = reader.read_tag() else { break };
+        if tag == Tag::End {
+            break;
+        }
+        if let Tag::DefineShape(boxed) = tag {
+            emit_shape(*boxed, &mut found);
+        }
+    }
+    found
+}
+
+/// One character's fill styles as `avm1.shape.<id>.fill<i>.*` scalars. The style TABLE is
+/// what a gradient assertion needs: the tessellated mesh has already folded the stops into
+/// vertices, so the table is the only place the authored matrix, spread and ratios survive.
+fn emit_shape(shape: Shape, found: &mut Vec<(String, f64)>) {
+    let prefix = format!("avm1.shape.{}", shape.id);
+    found.push((format!("{}.fillCount", prefix), shape.styles.fill_styles.len() as f64));
+    for (index, style) in shape.styles.fill_styles.iter().enumerate() {
+        let fill = format!("{}.fill{}", prefix, index);
+        let gradient: Option<&SwGradient>;
+        let kind: i32;
+        match style {
+            FillStyle::Color(color) => {
+                found.push((format!("{}.solid.r", fill), color.r as f64));
+                found.push((format!("{}.solid.g", fill), color.g as f64));
+                found.push((format!("{}.solid.b", fill), color.b as f64));
+                found.push((format!("{}.solid.a", fill), color.a as f64));
+                kind = 0;
+                gradient = None;
+            }
+            FillStyle::LinearGradient(inner) => {
+                kind = 1;
+                gradient = Some(inner);
+            }
+            FillStyle::RadialGradient(inner) => {
+                kind = 2;
+                gradient = Some(inner);
+            }
+            FillStyle::FocalGradient { gradient: inner, focal_point: _ } => {
+                kind = 3;
+                gradient = Some(inner);
+            }
+            FillStyle::Bitmap {
+                id: bitmap,
+                matrix: _,
+                is_smoothed,
+                is_repeating,
+            } => {
+                found.push((format!("{}.bitmap", fill), *bitmap as f64));
+                found.push((format!("{}.smoothed", fill), if *is_smoothed { 1.0 } else { 0.0 }));
+                found.push((format!("{}.repeating", fill), if *is_repeating { 1.0 } else { 0.0 }));
+                kind = 4;
+                gradient = None;
+            }
+        }
+        found.push((format!("{}.type", fill), kind as f64));
+        if let Some(inner) = gradient {
+            let m = inner.matrix;
+            found.push((format!("{}.matrix.a", fill), m.a.to_f32() as f64));
+            found.push((format!("{}.matrix.b", fill), m.b.to_f32() as f64));
+            found.push((format!("{}.matrix.c", fill), m.c.to_f32() as f64));
+            found.push((format!("{}.matrix.d", fill), m.d.to_f32() as f64));
+            found.push((format!("{}.matrix.tx", fill), m.tx.to_pixels()));
+            found.push((format!("{}.matrix.ty", fill), m.ty.to_pixels()));
+            found.push(
+                (format!("{}.spread", fill),
+                    match inner.spread {
+                        GradientSpread::Pad => 0,
+                        GradientSpread::Reflect => 1,
+                        GradientSpread::Repeat => 2,
+                    } as f64)
+            );
+            found.push(
+                (format!("{}.interpolation", fill),
+                    match inner.interpolation {
+                        GradientInterpolation::Rgb => 0,
+                        GradientInterpolation::LinearRgb => 1,
+                    } as f64)
+            );
+            found.push((format!("{}.stopCount", fill), inner.records.len() as f64));
+            for (stop, record) in inner.records.iter().enumerate() {
+                let key = format!("{}.stop{}", fill, stop);
+                found.push((format!("{}.ratio", key), record.ratio as f64));
+                found.push((format!("{}.r", key), record.color.r as f64));
+                found.push((format!("{}.g", key), record.color.g as f64));
+                found.push((format!("{}.b", key), record.color.b as f64));
+                found.push((format!("{}.a", key), record.color.a as f64));
+            }
+        }
+    }
+}
+
 /// Append `avm1.clip.<path>.<field>` scalars for every placed object below one node.
 /// Every placed object also answers a widened key whose segment is `name#depth` for a named
 /// placement and `@depth` for a nameless one: placement depths are unique among siblings, so
@@ -215,7 +317,18 @@ fn emit_clips<'gc>(
         // The trait accessor for the character id is `id()` (`fn id(self) -> CharacterId`),
         // not a `character_id()` method.
         let bounds = node.bounds(BoundsMode::Script);
+        // The placement's OWN color transform, not the concatenated one: `alpha()` below
+        // already derives from `a_multiply` (`display_object.rs:655`), so the RGB multipliers
+        // and addends are the only transform data the surface was missing. A fixture asserts
+        // these per placement, which is where a tinted egg's `mul`/`add` actually lives.
+        let ct = node.base().color_transform();
         let mut fields: Vec<(&str, f64)> = vec![
+            ("colorMul.r", ct.r_multiply.to_f32() as f64),
+            ("colorMul.g", ct.g_multiply.to_f32() as f64),
+            ("colorMul.b", ct.b_multiply.to_f32() as f64),
+            ("colorAdd.r", ct.r_add as f64),
+            ("colorAdd.g", ct.g_add as f64),
+            ("colorAdd.b", ct.b_add as f64),
             ("alpha", node.alpha()),
             ("characterId", f64::from(node.id())),
             ("visible", if node.visible() { 1.0 } else { 0.0 }),
@@ -899,6 +1012,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker = read_json(root.join(scratch.clone()).join("worker.json"));
     let swf_rel = worker.get("swf").unwrap_or(&Value::Null).as_str().unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
     let movie = movie_from_path(root.join(swf_rel), None)?;
+    // The parsed shape-style surface is static: the tag stream never changes after load, so
+    // scan it once and append the same scalars to every `debug-state` reply.
+    let shapeScalars: Vec<(String, f64)> = shape_scalars(movie.data(), movie.version());
     // The virtual surface rasterizes into this file; `render` replies stream its bytes to the
     // probe after the frame JSON and the `@FRAME <bytecount>` marker.
     let framePath = root.join(scratch.clone()).join("ruffle-frame.bmp");
@@ -983,6 +1099,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The accumulator is the closure's value; a trailing `;` here would answer null.
                 found
             });
+
+            for pair in shapeScalars.clone() {
+                scalars.push(pair);
+            }
 
             scalars.push(("avm1.player.frame_rate".to_string(), frame_rate));
             println!("{}", json!({"type":"debug-state", "tick":player.current_frame(), "scalars":scalars}));
