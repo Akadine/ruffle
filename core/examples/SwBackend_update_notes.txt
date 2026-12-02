@@ -1,0 +1,161 @@
++//! Design and implementation notes for a faithful software capture backend.
++//!
++//! This file is intentionally standalone documentation, not compiled into the example. It
++//! records the rendering contract and the concrete algorithms needed to replace the
++//! diagnostic `SwBackend` in `avm1_debug_worker.rs`. The existing backend's frame protocol and
++//! `PlayerBuilder::with_renderer` integration can remain; only the renderer implementation
++//! needs to change.
++//!
++//! # Rendering contract
++//!
++//! `Player::render` submits ordered `CommandList` operations through `CommandHandler`. A
++//! correct capture backend must preserve those operations' semantics and output the stage
++//! viewport after all commands, with the same clipping and blend behavior as Ruffle's normal
++//! WGPU backend. It must use Ruffle's `ShapeTessellator` meshes rather than decode shape tags
++//! independently. The reference WGPU implementation is in `render/wgpu/src`; especially
++//! `mesh.rs`, `surface/commands.rs`, `shaders/gradient.wgsl`, `shaders/bitmap.wgsl`, and the
++//! blend shaders.
++//!
++//! A CPU backend can be faithful to Ruffle's *rendering model*, although exact pixel identity
++//! with GPU output still depends on raster edge rules, filtering, and floating-point rounding.
++//! Keep those differences below one pixel where possible and document the chosen sampling
++//! policy. For exact comparison against normal Ruffle, an offscreen WGPU target with readback
++//! is preferable; `WgpuRenderBackend::capture_frame` already exposes that capability for a
++//! `TextureTarget`, if the example can construct a device without a window.
++//!
++//! # Required backend state
++//!
++//! ```text
++//! dimensions: ViewportDimensions
++//! frame: premultiplied RGBA float or integer surface
++//! shape_meshes: ShapeHandle id -> Mesh
++//! bitmap_pixels: BitmapHandle id -> (width, height, RGBA pixels)
++//! bitmap_handles: (shape id, SWF bitmap character id) -> BitmapHandle id
++//! masks: stack of coverage surfaces, one per active mask
++//! offscreen_layers: stack for blend modes and alpha-mask composition
++//! capture_path: output destination (BMP is acceptable to the probe protocol)
++//! ```
++//!
++//! Retain the `Arc` handles just as the current backend does: opaque handle payload ids are
++//! safe map keys only while their allocations remain alive. `register_bitmap` should preserve
++//! the decoded RGBA supplied by Ruffle; JPEG decoding belongs to Ruffle's SWF bitmap decoder,
++//! not this backend. `update_texture` must apply the supplied region with the source row stride
++//! and destination bounds respected.
++//!
++//! # Mesh registration and shape draws
++//!
++//! On `register_shape`, call `ShapeTessellator::tessellate_shape(shape, bitmap_source)` and
++//! retain the complete `Mesh`, including `draws` and `gradients`. For every `Draw`, preserve:
++//!
++//! * vertices and indices, including the draw type;
++//! * `DrawType::Gradient { matrix, gradient }`'s matrix and gradient index;
++//! * `DrawType::Bitmap(Bitmap { matrix, bitmap_id, is_smoothed, is_repeating })` in full;
++//! * `mask_index_count`/mask indices so a shape used as a mask omits strokes exactly as
++//!   `render/wgpu/src/mesh.rs::Mesh::new` does.
++//!
++//! Transform each tessellated vertex from local stage pixels with the submitted
++//! `Transform.matrix` (`projectVertex` in the current example is conceptually correct), then
++//! rasterize triangles in command order. Keep `Transform.color_transform` per draw. Apply the
++//! color transform to source colors before compositing, matching the WGPU shader's multiply and
++//! add transform. Ruffle's shader outputs premultiplied RGB (`rgb * alpha`); use premultiplied
++//! compositing consistently to avoid transparent-edge halos.
++//!
++//! Use a top-left fill convention or multisample coverage that avoids double-blending shared
++//! triangle edges. The current inclusive barycentric test shades a shared edge twice. A CPU
++//! rasterizer should either implement the GPU top-left rule or accumulate coverage in a
++//! multisample buffer and resolve once per pixel. Bounds must be clipped before converting to
++//! integer ranges, and negative/degenerate triangles must not overflow casts.
++//!
++//! # Gradient fills (the current largest fidelity gap)
++//!
++//! The current code throws away the matrix and replaces every gradient with one average
++//! color. Instead, map each local vertex to gradient coordinates using the tessellator's
++//! `DrawType::Gradient.matrix`. This is the inverse SWF gradient transform encoded by
++//! `render/src/tessellator.rs::swf_to_gl_matrix`; evaluate it at each fragment, not once per
++//! triangle. The GPU receives UV through perspective-correct interpolation (`uv.xy / uv.z`),
++//! then evaluates the gradient shader's `find_t` function:
++//!
++//! ```text
++//! linear: t = u
++//! radial: t = length(2 * uv - 1)
++//! focal:  p = 2 * uv - 1; d = focal_point - p; l = length(d); d /= l
++//!         t = l / (sqrt(1 - focal_point² * d.y²) + focal_point * d.x)
++//! ```
++//!
++//! Clamp the focal point to [-0.98, 0.98], as Ruffle's WGPU `GradientUniforms` does. Then
++//! apply spread mode exactly as `render/wgpu/shaders/gradient.wgsl`: Pad clamps to [0,1],
++//! Reflect folds each integer interval back and forth (including negative t), and Repeat uses
++//! the fractional part. Sample/interpolate the color records at `t * 255`, respecting the
++//! WGPU texture's linear sampler behavior and the 256-entry gradient lookup texture generated
++//! by `CommonGradient::new` in `render/wgpu/src/mesh.rs`. Duplicate ratios are hard stops.
++//!
++//! For `LinearRgb`, Ruffle converts each stop from sRGB to linear before building that lookup
++//! texture, then converts the sampled RGB back to sRGB in the fragment shader. Alpha remains
++//! linearly interpolated. The exact conversion helpers are in `render/wgpu/shaders/common.wgsl`.
++//! Apply the vertex color transform and premultiply alpha only after obtaining the gradient
++//! sample, following `gradient.wgsl`.
++//!
++//! # Bitmap fills and standalone bitmap commands
++//!
++//! Use the matrix attached to the tessellator's bitmap draw; it is already the normalized
++//! texture transform made by `swf_bitmap_to_gl_matrix`. For a local point `(x,y)`, compute
++//! homogeneous texture coordinates from the full 3x3 matrix and divide by `z`, exactly as the
++//! GPU vertex shader does. The current implementation's simple UV interpolation is acceptable
++//! only for affine triangles and currently ignores both fill flags.
++//!
++//! * `is_repeating=true`: wrap both texture coordinates; otherwise clamp to the bitmap bounds.
++//! * `is_smoothed=true`: sample with Ruffle's linear sampler; otherwise use the nearest sampler.
++//! * Honor transparent pixels and apply color transforms before premultiplied source-over.
++//!
++//! `render_bitmap` is a separate path: apply `PixelSnapping` to the matrix, map the requested
++//! `PixelRegion` into the unit quad as the GPU backend does, then choose filtering from the
++//! smoothing argument and clamp to the region. Do not discard the `smoothing` parameter.
++//! `update_texture` must not accidentally treat a subregion as a full-width source unless the
++//! `Bitmap` API confirms that row layout.
++//!
++//! # Masks, lines, blend modes, and unsupported operations
++//!
++//! Implement `push_mask`/`activate_mask`/`deactivate_mask`/`pop_mask` with the same nesting
++//! transitions as `render/wgpu/src/surface/commands.rs`. Coverage must be alpha coverage, not
++//! merely nonzero-or-zero; multiply the destination contribution by the mask alpha. When a
++//! shape is rendered while collecting a mask, select its mask indices (which omit strokes) and
++//! accumulate coverage. `render_alpha_mask` must render its mask and maskee into temporary
++//! layers and multiply by the mask alpha.
++//!
++//! `draw_line`, `draw_line_rect`, `render_stage3d`, filters, and pixel-bender commands must not
++//! silently disappear. Implement them or emit an explicit diagnostic and mark the frame as
++//! non-faithful. For Stage3D, use the supplied bitmap/texture path if possible. For filters,
++//! the WGPU versions in `render/wgpu/src/filters` are the behavioral reference.
++//!
++//! `blend(commands, mode)` must execute into an isolated source layer and composite that layer
++//! over the destination with the requested SWF blend mode. Ruffle's implementation divides
++//! modes between fixed-function `TrivialBlend` operations and shader-based `ComplexBlend`
++//! operations; inspect `render/wgpu/src/blend.rs` plus `render/wgpu/shaders/blend/*.wgsl`.
++//! Executing the commands directly into the destination (the current code) makes every mode
++//! source-over and is observably wrong.
++//!
++//! # Frame capture and stage sizing
++//!
++//! Keep `player.movie_width()`/`movie_height()` as the initial viewport, but also honor
++//! `set_viewport_dimensions` on resize. A full-stage screenshot is the final viewport, not a
++//! window decoration or a fixed 550x400 buffer. After `submit_frame`, encode the complete
++//! resolved surface and write it atomically or report write failures; `emitFrame` must not
++//! silently send an old file if rendering/capture failed. Keep the binary protocol marker and
++//! byte count synchronized with the encoded payload. BMP is fine if the probe decodes it; PNG
++//! is preferable if the route assumes PNG by negotiated format.
++//!
++//! # Suggested implementation order
++//!
++//! 1. Preserve gradient and bitmap metadata in registered meshes; add focused pixel probes for
++//!    one linear, radial, focal, repeat, reflect, and linear-RGB gradient.
++//! 2. Implement correct gradient-coordinate evaluation and bitmap sampling.
++//! 3. Fix top-left triangle coverage, mask alpha, and premultiplied compositing.
++//! 4. Implement blend modes used by the target SWFs, then lines and remaining command types.
++//! 5. For a truly faithful reference surface, switch capture to an offscreen
++//!    `WgpuRenderBackend<TextureTarget>` and read back with `capture_frame`; that avoids
++//!    maintaining a second complete renderer and naturally covers gradients, bitmaps, masks,
++//!    filters, and blend shaders. Confirm headless adapter support on the build host.
++//!
++//! The WGPU capture path is the recommended endpoint. A software implementation is useful for
++//! deterministic diagnostics, but should not be described as pixel-identical to Ruffle's normal
++//! renderer until it passes image comparisons across these features.
