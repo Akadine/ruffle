@@ -12,14 +12,11 @@ use crate::avm1::Object as Avm1Object;
 use crate::avm1::Value as Avm1Value;
 use crate::string::AvmString;
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, TDisplayObject, TInteractiveObject};
+use crate::display_object::{TDisplayObject, TInteractiveObject};
 
 const MAX_SCALARS: usize = 4096;
 
-fn scalar_value<'gc>(
-    value: Avm1Value<'gc>,
-    activation: &mut Avm1Activation<'_, 'gc>,
-) -> Option<f64> {
+fn scalar_value<'gc>(value: Avm1Value<'gc>) -> Option<f64> {
     match value {
         Avm1Value::Number(number) => Some(number),
         Avm1Value::Bool(boolean) => Some(if boolean { 1.0 } else { 0.0 }),
@@ -38,11 +35,14 @@ fn append_object_scalars<'gc>(
     let keys = object.get_keys(activation, false);
     for key in keys.into_iter().take(MAX_SCALARS) {
         let name = key.to_utf8_lossy().into_owned();
-        if name.starts_with("__") || name == "_children" || name == "_listeners" {
+        // Player metadata, not a game variable. Flash keeps `o` around as a null global
+        // and `$version` in flashvars; NSR has neither, so publishing them here would
+        // make the shared debug surface differ by engine implementation detail.
+        if name.starts_with("__") || name == "_children" || name == "_listeners" || name == "o" || name == "$version" {
             continue;
         }
         if let Ok(value) = object.get_stored(key, activation) {
-            if let Some(scalar) = scalar_value(value, activation) {
+            if let Some(scalar) = scalar_value(value) {
                 scalars.push((format!("{}{}", prefix, name), scalar));
             }
         }
@@ -63,15 +63,15 @@ pub fn avm1_scalars<'gc>(context: &mut UpdateContext<'gc>) -> Vec<(String, f64)>
     );
     // The root's native AVM1 object is constructed lazily. Resolve `_root` through
     // globals so the debug surface works before any script has touched the root.
-    let rootObject = {
+    let root_object = {
         let key = AvmString::new_utf8(activation.gc(), "_root");
         match activation.global_object().get(key, &mut activation) {
             Ok(Avm1Value::Object(object)) => Some(object),
             _ => root.object1(),
         }
     };
-    if let Some(rootObject) = rootObject {
-        append_object_scalars(rootObject, "avm1.root.", &mut activation, &mut scalars);
+    if let Some(root_object) = root_object {
+        append_object_scalars(root_object, "avm1.root.", &mut activation, &mut scalars);
     }
     append_object_scalars(activation.global_object(), "avm1.global.", &mut activation, &mut scalars);
     scalars
