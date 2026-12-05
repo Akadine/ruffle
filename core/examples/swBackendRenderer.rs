@@ -396,12 +396,22 @@ struct PreparedDraw {
     uvz: Vec<(f64, f64, f64)>,
     indices: Vec<u32>,
     solid: (f64, f64, f64, f64),
+    solidColors: Vec<(f64, f64, f64, f64)>,
     gradient: Option<GradientSurface>,
     pixels: Option<(u32, u32, Vec<u8>)>,
     smoothed: bool,
     repeating: bool,
     mult: (f64, f64, f64, f64),
     add: (f64, f64, f64, f64),
+}
+
+/// One triangle's solid color. The real backends hand the tessellated mesh's per-vertex
+/// colors to the shader (`render/src/tessellator.rs` `RuffleVertexCtor`), so a shape that
+/// switches styles mid-`EndEdges` keeps every style's color; a solid draw's triangles
+/// share one style, so the triangle's first vertex is exact. Draws without a per-triangle
+/// list (gradients, bitmaps, emulated lines) keep their single draw color.
+fn solidOf(draw: &PreparedDraw, triangle: usize) -> (f64, f64, f64, f64) {
+    draw.solidColors.get(triangle).copied().unwrap_or(draw.solid)
 }
 
 /// Converts one sampled gradient through its shader color transform and premultiplication.
@@ -467,7 +477,7 @@ impl SwBackend {
             .enumerate()
             .filter_map(|(index, layer)| (!layer.collecting).then_some(index))
             .collect();
-        for triangle in draw.indices.chunks_exact(3) {
+        for (triangleIndex, triangle) in draw.indices.chunks_exact(3).enumerate() {
             let i0 = triangle[0] as usize;
             let i1 = triangle[1] as usize;
             let i2 = triangle[2] as usize;
@@ -543,7 +553,7 @@ impl SwBackend {
                     } else if let Some(gradient) = &draw.gradient {
                         shadeGradient(gradient, u, v, draw.mult, draw.add)
                     } else {
-                        draw.solid
+                        solidOf(&draw, triangleIndex)
                     };
                     let pixel = py * width + px;
                     if let Some(mask) = collecting {
@@ -621,6 +631,7 @@ impl SwBackend {
                 ],
                 indices: vec![0, 1, 2],
                 solid: (0.0, 0.0, 0.0, 0.0),
+                solidColors: Vec::new(),
                 gradient: None,
                 pixels: Some(bitmap.clone()),
                 smoothed: smoothing,
@@ -634,6 +645,32 @@ impl SwBackend {
 }
 
 impl SwBackend {
+    /// Shared shape registration: tessellates at `scale` and keeps the mesh, its
+    /// gradients and its bitmap handles alive. `scale` is the placement's world scale,
+    /// which is what makes the reference's stroke floor
+    /// (`render/src/tessellator.rs` `width.max(1.0 / scale)`) come out in DEVICE pixels.
+    fn registerShape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource, scale: f32) -> ShapeHandle {
+        let mut tessellator = ShapeTessellator::new();
+        let mesh = tessellator.tessellate_shape_with_scale(shape, bitmap_source, scale);
+        self.nextId += 1;
+        let handle = ShapeHandle(Arc::new(SwShapeMarker { id: self.nextId }));
+        let id = shapeId(&handle);
+        for (index, gradient) in mesh.gradients.iter().enumerate() {
+            self.gradientSurfaces.insert((id, index), gradientSurface(gradient));
+        }
+        for draw in &mesh.draws {
+            if let DrawType::Bitmap(bitmap) = &draw.draw_type {
+                if let Some(handle) = bitmap_source.bitmap_handle(bitmap.bitmap_id, self) {
+                    self.bitmapById.insert((id, bitmap.bitmap_id), bitmapId(&handle));
+                    self.bitmapKeepAlive.push(handle);
+                }
+            }
+        }
+        self.shapeMeshes.insert(id, mesh);
+        self.shapeKeepAlive.push(handle.clone());
+        handle
+    }
+
     /// Constructs the software renderer and its empty registration tables.
     pub fn new(dimensions: ViewportDimensions, capturePath: PathBuf) -> Self {
         Self {
@@ -711,30 +748,27 @@ impl RenderBackend for SwBackend {
     }
 
     /// Tessellates and retains a shape mesh and its registered bitmap handles.
+    /// Tessellates at the backend's default scale and retains the mesh.
     fn register_shape(
         &mut self,
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
     ) -> ShapeHandle {
-        let mut tessellator = ShapeTessellator::new();
-        let mesh = tessellator.tessellate_shape(shape, bitmap_source);
-        self.nextId += 1;
-        let handle = ShapeHandle(Arc::new(SwShapeMarker { id: self.nextId }));
-        let id = shapeId(&handle);
-        for (index, gradient) in mesh.gradients.iter().enumerate() {
-            self.gradientSurfaces.insert((id, index), gradientSurface(gradient));
-        }
-        for draw in &mesh.draws {
-            if let DrawType::Bitmap(bitmap) = &draw.draw_type {
-                if let Some(handle) = bitmap_source.bitmap_handle(bitmap.bitmap_id, self) {
-                    self.bitmapById.insert((id, bitmap.bitmap_id), bitmapId(&handle));
-                    self.bitmapKeepAlive.push(handle);
-                }
-            }
-        }
-        self.shapeMeshes.insert(id, mesh);
-        self.shapeKeepAlive.push(handle.clone());
-        handle
+        self.registerShape(shape, bitmap_source, 1.0)
+    }
+
+    /// Retessellates at the placement's own scale, the way the real backends do: the
+    /// reference tessellator floors every stroke at `width.max(1.0 / scale)`
+    /// (`render/src/tessellator.rs`), and `core/src/display_object/graphic.rs` calls this
+    /// with the scale it derives from the world matrix, so a hairline stays one DEVICE
+    /// pixel wide at any zoom instead of one pixel of the shape's own space.
+    fn register_shape_with_scale(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+        scale: f32,
+    ) -> ShapeHandle {
+        self.registerShape(shape, bitmap_source, scale)
     }
 
     /// Reports render-to-texture work unsupported by this software surface.
@@ -864,7 +898,14 @@ impl RenderBackend for SwBackend {
                     if dx >= *width {
                         break;
                     }
-                    let source = ((row * sourceWidth + col) * 4) as usize;
+                    // BitmapAtlas passes the complete atlas bitmap plus an absolute dirty
+                    // region (the WGPU backend likewise slices the source at region.x/y).
+                    let sx = region.x_min.saturating_add(col);
+                    let sy = region.y_min.saturating_add(row);
+                    if sx >= sourceWidth || sy >= sourceHeight {
+                        continue;
+                    }
+                    let source = ((sy * sourceWidth + sx) * 4) as usize;
                     let dest = ((dy * *width + dx) * 4) as usize;
                     pixels[dest..dest + 4].copy_from_slice(&rgba.data()[source..source + 4]);
                 }
@@ -930,6 +971,8 @@ impl RenderBackend for SwBackend {
 }
 
 impl CommandHandler for SwBackend {
+    // GlyphRenderData::AtlasGlyph is submitted as RenderBitmap by Glyph::render; this
+    // existing path also matches WGPU SurfaceCommandHandler::render_bitmap semantics.
     /// Samples a bitmap over the requested pixel region using the snapped transform.
     fn render_bitmap(
         &mut self,
@@ -1059,6 +1102,28 @@ impl CommandHandler for SwBackend {
             } else {
                 draw.indices.clone()
             };
+            // The real backends hand each triangle the mesh's per-vertex colors
+            // (`render/src/tessellator.rs` `RuffleVertexCtor`), so a shape that switches
+            // styles mid-`EndEdges` paints every style, not the first fill everywhere.
+            // A solid draw's triangles share one style, so that style's first vertex is
+            // its exact color; gradient and bitmap draws still shade per sample.
+            let solidColors: Vec<(f64, f64, f64, f64)> = match &draw.draw_type {
+                DrawType::Color =>
+                    indices
+                        .chunks_exact(3)
+                        .map(|triangle| premultiply(transformChannels(
+                            rgbaOf(draw.vertices
+                                .get(triangle[0] as usize)
+                                .map_or(
+                                    Color { r: 0, g: 0, b: 0, a: 0 },
+                                    |vertex| vertex.color,
+                                )),
+                            mult,
+                            add,
+                        )))
+                        .collect(),
+                _ => Vec::new(),
+            };
             let (uvz, solid, gradient, pixels, smoothed, repeating) = match &draw.draw_type {
                 DrawType::Color => (
                     Vec::new(),
@@ -1135,6 +1200,7 @@ impl CommandHandler for SwBackend {
                 uvz,
                 indices,
                 solid,
+                solidColors,
                 gradient,
                 pixels,
                 smoothed,
@@ -1231,6 +1297,7 @@ impl CommandHandler for SwBackend {
                 uvz: vec![(0.0, 0.0, 1.0); 3],
                 indices: vec![0, 1, 2],
                 solid,
+                solidColors: Vec::new(),
                 gradient: None,
                 pixels: None,
                 smoothed: false,

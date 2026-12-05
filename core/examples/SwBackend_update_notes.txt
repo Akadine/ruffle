@@ -159,3 +159,10 @@
 +//! The WGPU capture path is the recommended endpoint. A software implementation is useful for
 +//! deterministic diagnostics, but should not be described as pixel-identical to Ruffle's normal
 +//! renderer until it passes image comparisons across these features.
+
+2026-12-04: Atlas text glyphs use `Glyph::render` -> `CommandHandler::render_bitmap` (there is
+no separate text command). The software backend already draws those RGBA atlas regions through
+its bitmap quad/color-transform path, matching `render/wgpu/src/surface/commands.rs::render_bitmap`
+and `render/wgpu/shaders/bitmap.wgsl`. Fixed `update_texture` to copy from the absolute dirty
+region within the full atlas bitmap, matching WGPU's source-region upload; this preserves glyph
+pixels added after the atlas texture is first registered.
