@@ -1066,20 +1066,37 @@ impl CommandHandler for SwBackend {
                     maxY = maxY.max(f64::from(vertex.y));
                 }
             }
+            // The color an unfused solid draw would paint: mesh vertex colors are the
+            // authored style colors (`RuffleVertexCtor`), folded by this placement's
+            // color transform channels; exposing both separates shape-style bugs from
+            // cxform-propagation bugs in one line.
             let mut types = String::new();
+            let mut colors = String::new();
             for draw in mesh.draws.iter() {
                 types.push(match &draw.draw_type {
                     DrawType::Color => 'C',
                     DrawType::Gradient { .. } => 'G',
                     DrawType::Bitmap { .. } => 'B',
                 });
+                if colors.len() > 0 {
+                    colors.push(';');
+                }
+                let base = draw.vertices.first().map_or(Color { r: 0, g: 0, b: 0, a: 0 }, |vertex| vertex.color);
+                colors.push_str(&format!("{}, {}, {},{}", base.r, base.g, base.b, base.a));
             }
             eprintln!(
-                "[swbackend.shape] id={} draws={} tris={} types={} bbox=({:.0},{:.0})..({:.0},{:.0})",
+                "[swbackend.shape] id={} draws={} tris={} types={} colors={} ct={:.3},{:.3},{:.3}+{:.3},{:.3},{:.3} bbox=({:.0},{:.0})..({:.0},{:.0})",
                 id,
                 mesh.draws.len(),
                 mesh.draws.iter().map(|draw| draw.indices.len() / 3).fold(0usize, | total, count| total + count),
                 types,
+                colors,
+                mult.0,
+                mult.1,
+                mult.2,
+                add.0,
+                add.1,
+                add.2,
                 minX,
                 minY,
                 maxX,
