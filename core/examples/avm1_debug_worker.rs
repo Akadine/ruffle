@@ -2,7 +2,7 @@
 //!
 //! It speaks the same JSON-line command protocol the native debug worker speaks
 //! (`src/worker.cpp` in NativeSwfRunner), so ONE probe script drives either engine through
-//! `debug-tmp/leo56/probe_runner.py`. Run it from the NativeSwfRunner repo root:
+//! `debug-tmp/PythonTools/probe_runner.py`. Run it from the NativeSwfRunner repo root:
 //!
 //!   ../../RuffleTrace/target/debug/examples/avm1_debug_worker .
 //!
@@ -419,13 +419,19 @@ fn emitFrame(path: &PathBuf) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
+    // Absolute config path: the optional second argument names worker.json explicitly, so
+    // the scratch files (config + frame bitmap) always sit next to the one config every
+    // probe and sweep tool reads, instead of floating on the worker's own cwd. Without the
+    // argument the config still resolves absolutely as <run-root>/debug-tmp/json/.
     let root = args
         .next()
         .map(PathBuf::from)
-        .ok_or("usage: avm1_debug_worker [run-root]")?;
-    let scratch = PathBuf::from("debug-tmp/leo56");
+        .ok_or("usage: avm1_debug_worker [run-root] [absolute-worker.json]")?;
+    let workerPath = args.next().map(PathBuf::from)
+        .unwrap_or(root.join("debug-tmp/json/worker.json"));
+    let scratch = std::path::Path::parent(workerPath.as_path()).unwrap_or(workerPath.as_path()).to_path_buf(); // dir of the config
 
-    let worker = read_json(root.join(scratch.clone()).join("worker.json"));
+    let worker = read_json(workerPath);
     let swf_rel = worker.get("swf").unwrap_or(&Value::Null).as_str().unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
     let movie = movie_from_path(root.join(swf_rel), None)?;
     // The parsed shape-style surface is static: the tag stream never changes after load, so
@@ -433,7 +439,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shapeScalars: Vec<(String, f64)> = shape_scalars(movie.data(), movie.version());
     // The virtual surface rasterizes into this file; `render` replies stream its bytes to the
     // probe after the frame JSON and the `@FRAME <bytecount>` marker.
-    let framePath = root.join(scratch.clone()).join("ruffle-frame.bmp");
+    let framePath = scratch.join("ruffle-frame.bmp");
     let player = PlayerBuilder::new()
         .with_movie(movie)
         .with_autoplay(true)

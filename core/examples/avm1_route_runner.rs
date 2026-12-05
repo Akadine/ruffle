@@ -7,7 +7,7 @@
 //!   RUFFLE_TRACE_DISPLAY=1 \
 //!   ../../RuffleTrace/target/debug/examples/avm1_route_runner .
 //!
-//! worker.json keys: "tag" (log tag), "route" (route json under debug-tmp/leo56),
+//! worker.json keys: "tag" (log tag), "route" (route json under debug-tmp/json),
 //! "swf" (path under the run root). Route json keys: "points" (name -> [x, y]),
 //! "waits" (name -> {"fallback_ticks": n}), "route" (list of steps).
 //! Step kinds: {"tick": n} advances n frames; {"click": [x, y]} presses and
@@ -46,10 +46,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .map(PathBuf::from)
         .ok_or("usage: avm1_route_runner [run-root]")?;
-    let scratch = PathBuf::from("debug-tmp/leo56");
-
-    let routeDir = root.join(scratch);
-    let worker = read_json(routeDir.join("worker.json"));
+    // Absolute config path (see avm1_debug_worker): the optional second argument names
+    // worker.json explicitly; the route json lives next to it.
+    let workerPath = args.next().map(PathBuf::from)
+        .unwrap_or(root.join("debug-tmp/json/worker.json"));
+    let routeDir = std::path::Path::parent(workerPath.as_path()).unwrap_or(workerPath.as_path()).to_path_buf(); // dir of the config
+    let worker = read_json(workerPath);
     let tag = worker.get("tag").unwrap_or(&Value::Null).as_str().unwrap_or("run?");
     let routeRel = worker.get("route").unwrap_or(&Value::Null).as_str().unwrap_or("route.json");
     let swfRel = worker.get("swf").unwrap_or(&Value::Null).as_str().unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
