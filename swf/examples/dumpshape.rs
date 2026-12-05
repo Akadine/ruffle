@@ -13,9 +13,70 @@ fn main() {
     for tag in parsed.tags {
         match tag {
             Tag::DefineShape(shape_box) => show_shape(*shape_box),
+            Tag::DefineMorphShape(morph_box) => show_morph(*morph_box),
+            Tag::DefineSprite(sprite) => {
+                println!("sprite id={} frames={}", sprite.id, sprite.num_frames);
+                for t in sprite.tags {
+                    if let Tag::PlaceObject(po) = t {
+                        println!("  place {:?}", po);
+                    }
+                }
+            }
+            Tag::PlaceObject(po) => println!("root place {:?}", po),
             Tag::DefineButton(button) => show_button(*button),
             Tag::DefineButton2(button) => show_button(*button),
             _ => {}
+        }
+    }
+}
+
+fn show_morph(morph: DefineMorphShape) {
+    println!("morph id={} version={} flags={:08b}", morph.id, morph.version, morph.flags.bits());
+    for (name, side) in [("start", morph.start), ("end", morph.end)] {
+        println!("  {} shape_bounds={:?} edge_bounds={:?} fills={} line_styles={}",
+            name, side.shape_bounds, side.edge_bounds, side.fill_styles.len(), side.line_styles.len());
+        for (i, st) in side.line_styles.iter().enumerate() {
+            println!("    line {} {:?}", i, st);
+        }
+        for (i, style) in side.fill_styles.iter().enumerate() {
+            match style {
+                FillStyle::Color(c) =>
+                    println!("    fill {} SOLID rgb=({},{},{}) a={}", i, c.r, c.g, c.b, c.a),
+                FillStyle::LinearGradient(g) => show_gradient(i, "LINEAR", g),
+                FillStyle::RadialGradient(g) => show_gradient(i, "RADIAL", g),
+                FillStyle::FocalGradient { gradient, .. } => show_gradient(i, "FOCAL", gradient),
+                FillStyle::Bitmap { .. } => println!("    fill {} BITMAP", i),
+            }
+        }
+        let newStyles = side.shape.iter().filter(|r| matches!(r, ShapeRecord::StyleChange(_))).count();
+        println!("    records={} newStyles={}", side.shape.len(), newStyles);
+        for (ri, rec) in side.shape.iter().enumerate() {
+            match rec {
+                ShapeRecord::StyleChange(sd) => {
+                    println!("    rec={} StyleChange move_to={:?} fill0={:?} fill1={:?} line={:?} new_styles={}",
+                        ri, sd.move_to, sd.fill_style_0, sd.fill_style_1, sd.line_style,
+                        sd.new_styles.is_some());
+                if let Some(styles) = &sd.new_styles {
+                    println!("      new fill_styles={} line_styles={}", styles.fill_styles.len(), styles.line_styles.len());
+                    for (si, st) in styles.fill_styles.iter().enumerate() {
+                        match st {
+                            FillStyle::Color(c) =>
+                                println!("        new fill {} SOLID rgb=({},{},{}) a={}", si, c.r, c.g, c.b, c.a),
+                            FillStyle::LinearGradient(g) => show_gradient(si, "LINEAR", g),
+                            FillStyle::RadialGradient(g) => show_gradient(si, "RADIAL", g),
+                            FillStyle::FocalGradient { gradient, .. } => show_gradient(si, "FOCAL", gradient),
+                            FillStyle::Bitmap { .. } => println!("        new fill {} BITMAP", si),
+                        }
+                    }
+                }
+                }
+                ShapeRecord::StraightEdge { delta } =>
+                    println!("    rec={} straight dx={} dy={}", ri, delta.dx.get(), delta.dy.get()),
+                ShapeRecord::CurvedEdge { control_delta, anchor_delta } =>
+                    println!("    rec={} curved cdx={} cdy={} adx={} ady={}", ri,
+                        control_delta.dx.get(), control_delta.dy.get(),
+                        anchor_delta.dx.get(), anchor_delta.dy.get()),
+            }
         }
     }
 }
