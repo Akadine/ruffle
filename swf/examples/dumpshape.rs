@@ -11,9 +11,39 @@ fn main() {
     println!("version={} tags={}", parsed.header.version(), parsed.tags.len());
 
     for tag in parsed.tags {
-        if let Tag::DefineShape(shape_box) = tag {
-            show_shape(*shape_box);
+        match tag {
+            Tag::DefineShape(shape_box) => show_shape(*shape_box),
+            Tag::DefineButton(button) => show_button(*button),
+            Tag::DefineButton2(button) => show_button(*button),
+            _ => {}
         }
+    }
+}
+
+fn show_button(button: Button<'_>) {
+    println!("button id={} trackAsMenu={}", button.id, button.is_track_as_menu);
+    for (i, rec) in button.records.iter().enumerate() {
+        println!(
+            "  rec{} flags={:?} char={} depth={} matrix=({:?},{:?},{:?},{:?},{:.2},{:.2}) add=({},{},{},{}) mul=({:?},{:?},{:?},{:?})",
+            i,
+            rec.states,
+            rec.id,
+            rec.depth,
+            rec.matrix.a,
+            rec.matrix.b,
+            rec.matrix.c,
+            rec.matrix.d,
+            rec.matrix.tx.to_pixels(),
+            rec.matrix.ty.to_pixels(),
+            rec.color_transform.r_add,
+            rec.color_transform.g_add,
+            rec.color_transform.b_add,
+            rec.color_transform.a_add,
+            rec.color_transform.r_multiply,
+            rec.color_transform.g_multiply,
+            rec.color_transform.b_multiply,
+            rec.color_transform.a_multiply,
+        );
     }
 }
 
