@@ -2656,21 +2656,20 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
-        // PARKED: RabbitKiller pose probe (clip id 71, "hase_*" instance names) —
-        // those hooks belong to rabbitkiller.swf, a SWF v4 title whose trace hooks
-        // caused regressions, so the current work is back to SWF v3. Re-enable this
-        // block when rabbitkiller.swf comes back up; the gate stays in logger.rs.
-        // if self.id() == 71 && logger.rabbits.active() {
-        //     let name = self.name().map(|name| name.to_string()).unwrap_or_default();
-        //     if name.starts_with("hase_") {
-        //         logger.rabbits.line(format!(
-        //             "name={} frame={} matrix={:?}",
-        //             name,
-        //             self.current_frame(),
-        //             self.base().matrix(),
-        //         ));
-        //     }
-        // }
+        // RabbitKiller pose probe (clip id 71, "hase_*" instance names). This was
+        // parked when the work dropped back to SWF v3 (commit 3abf97d2); rabbitkiller.swf
+        // is the active title again, so the hook is live and the gate stays in logger.rs.
+        if self.id() == 71 && logger::rabbits_active() {
+            let name = self.name().map(|name| name.to_string()).unwrap_or_default();
+            if name.starts_with("hase_") {
+                logger::rabbits_print(format!(
+                    "name={} frame={} matrix={:?}",
+                    name,
+                    self.current_frame(),
+                    self.base().matrix(),
+                ));
+            }
+        }
         if let Some(drawing) = self.drawing() {
             drawing.render(context);
         }
