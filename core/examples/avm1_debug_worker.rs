@@ -41,6 +41,7 @@ use ruffle_core::focus_tracker::{DisplayObject, TDisplayObject, TDisplayObjectCo
 use ruffle_core::BoundsMode;
 use ruffle_core::logger;
 use ruffle_core::tag_utils::movie_from_path;
+use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
 use ruffle_core::{FloatDuration, PlayerBuilder};
 use serde_json::{Value, json};
 use std::env;
@@ -433,7 +434,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let worker = read_json(workerPath);
     let swf_rel = worker.get("swf").unwrap_or(&Value::Null).as_str().unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
-    let movie = movie_from_path(root.join(swf_rel), None)?;
+    let moviePath = root.join(swf_rel);
+    // Relative GetURL level loads need a navigator with a base path: the default
+    // NullNavigatorBackend has an empty relative_base_path, so a bare "level2.swf" fails
+    // Url::parse and the loader errors (core/src/loader.rs:698 resolve_url -> load_error_swf).
+    // Mirror the scanner (scanner/src/execute.rs:26): base at the movie's own directory,
+    // keeping local loads confined to the asset root like the native runner. The executor
+    // must outlive the player because tick()/update_timers never poll the spawned-future
+    // pool (core/src/player.rs), so the command loop drives executor.run() after each step.
+    let mut executor = NullExecutor::new();
+    let movieDir = std::path::Path::parent(moviePath.as_path()).unwrap_or(moviePath.as_path()).to_path_buf();
+    let movie = movie_from_path(moviePath, None)?;
     // The parsed shape-style surface is static: the tag stream never changes after load, so
     // scan it once and append the same scalars to every `debug-state` reply.
     let shapeScalars: Vec<(String, f64)> = shape_scalars(movie.data(), movie.version());
@@ -443,6 +454,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let player = PlayerBuilder::new()
         .with_movie(movie)
         .with_autoplay(true)
+        .with_navigator(NullNavigatorBackend::with_base_path(&movieDir, &executor).unwrap())
         .with_allow_networking(NetworkingAccessMode::None)
         .with_renderer(SwBackend::new(ViewportDimensions { width: 550u32, height: 400u32, scale_factor: 1.0 }, framePath.clone()))
         .build();
@@ -458,6 +470,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let frame_rate = player.frame_rate();
     if frame_rate > 0.0 {
         player.tick(FloatDuration::from_secs(1.0 / frame_rate));
+        executor.run();
     }
     println!("READY");
 
@@ -496,6 +509,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // zero, freezing every playhead; carry the sub-second remainder as millis so
             // one sweep tick advances exactly one frame at the fixture's frame rate.
             player.tick(FloatDuration::from_millis(seconds * 1000.0));
+            executor.run();
             println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing()}));
             continue;
         }
@@ -578,6 +592,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Adobe runs a button transition's actions after the state change.
                 player.tick(FloatDuration::from_secs(0.0));
+                executor.run();
                 println!("{}", json!({"type":"input-accepted"}));
                 continue;
             }
@@ -599,6 +614,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Adobe runs a keyPress handler's action list after the state change.
                 player.tick(FloatDuration::from_secs(0.0));
+                executor.run();
                 println!("{}", json!({"type":"input-accepted"}));
                 continue;
             }
