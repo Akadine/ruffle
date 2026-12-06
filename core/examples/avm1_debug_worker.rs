@@ -354,6 +354,12 @@ fn emit_clips<'gc>(
         if let Some(clip) = node.as_movie_clip() {
             fields.insert(0, ("currentFrame", f64::from(clip.current_frame())));
             fields.insert(1, ("playing", if clip.playing() { 1.0 } else { 0.0 }));
+            // The loader state a loading check polls: bytes-frames parsed so far vs the
+            // header frame count (core/src/display_object.rs frames_loaded, movie_clip.rs
+            // header_frames). Without these a probe cannot tell _levelN apart from an
+            // unloaded placeholder.
+            fields.insert(2, ("framesLoaded", f64::from(clip.frames_loaded())));
+            fields.insert(3, ("totalFrames", f64::from(clip.header_frames())));
         }
         // `fields` is scanned twice (widened key, then collapsed key), so both passes borrow it.
         for (field, value) in &fields {
@@ -451,14 +457,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The virtual surface rasterizes into this file; `render` replies stream its bytes to the
     // probe after the frame JSON and the `@FRAME <bytecount>` marker.
     let framePath = scratch.join("ruffle-frame.bmp");
-    let player = PlayerBuilder::new()
+    let playerArc = PlayerBuilder::new()
         .with_movie(movie)
         .with_autoplay(true)
         .with_navigator(NullNavigatorBackend::with_base_path(&movieDir, &executor).unwrap())
         .with_allow_networking(NetworkingAccessMode::None)
         .with_renderer(SwBackend::new(ViewportDimensions { width: 550u32, height: 400u32, scale_factor: 1.0 }, framePath.clone()))
         .build();
-    let mut player = player.lock().map_err(|_| "player lock poisoned")?;
+    let mut player = playerArc.lock().map_err(|_| "player lock poisoned")?;
     // Match the renderer's viewport to the movie size so the grab is the whole stage.
     let stageWidth = player.movie_width();
     let stageHeight = player.movie_height();
@@ -470,7 +476,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let frame_rate = player.frame_rate();
     if frame_rate > 0.0 {
         player.tick(FloatDuration::from_secs(1.0 / frame_rate));
+        drop(player);
+        // Loader futures take the Player lock; the worker must not hold it while
+        // the executor drives them, so release, drive, and re-acquire around the run.
         executor.run();
+        player = playerArc.lock().map_err(|_| "player lock poisoned")?;
     }
     println!("READY");
 
@@ -509,7 +519,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // zero, freezing every playhead; carry the sub-second remainder as millis so
             // one sweep tick advances exactly one frame at the fixture's frame rate.
             player.tick(FloatDuration::from_millis(seconds * 1000.0));
-            executor.run();
+            drop(player);
+        // Loader futures take the Player lock; the worker must not hold it while
+        // the executor drives them, so release, drive, and re-acquire around the run.
+        executor.run();
+        player = playerArc.lock().map_err(|_| "player lock poisoned")?;
             println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing()}));
             continue;
         }
@@ -530,6 +544,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(stage) = root {
                     let rootPath = String::from("_root");
                     emit_clips(stage, &rootPath, &rootPath, 0usize, &mut found, true);
+                }
+                // External _levelN movies are stage siblings of _level0 (activation.rs
+                // get_or_create_level attaches each level clip to the stage container at
+                // its ID as depth), and root_clip() answers only depth 0. Enumerate the
+                // other depths so a probe can poll a level's playhead and loader scalars;
+                // 1024 is the reference's own level-ID clamp, so the scan is bounded.
+                for levelDepth in 1..=1024 {
+                    if let Some(level) = context.stage.child_by_depth(levelDepth) {
+                        let levelPath = format!("_level{}", levelDepth);
+                        emit_clips(level, &levelPath, &levelPath, 0usize, &mut found, true);
+                    }
                 }
 
                 // NSR also publishes the root's and global's stored AVM1 variables. Use the
@@ -592,7 +617,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Adobe runs a button transition's actions after the state change.
                 player.tick(FloatDuration::from_secs(0.0));
-                executor.run();
+                drop(player);
+        // Loader futures take the Player lock; the worker must not hold it while
+        // the executor drives them, so release, drive, and re-acquire around the run.
+        executor.run();
+        player = playerArc.lock().map_err(|_| "player lock poisoned")?;
                 println!("{}", json!({"type":"input-accepted"}));
                 continue;
             }
@@ -614,7 +643,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Adobe runs a keyPress handler's action list after the state change.
                 player.tick(FloatDuration::from_secs(0.0));
-                executor.run();
+                drop(player);
+        // Loader futures take the Player lock; the worker must not hold it while
+        // the executor drives them, so release, drive, and re-acquire around the run.
+        executor.run();
+        player = playerArc.lock().map_err(|_| "player lock poisoned")?;
                 println!("{}", json!({"type":"input-accepted"}));
                 continue;
             }
