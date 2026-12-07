@@ -361,6 +361,34 @@ fn emit_clips<'gc>(
             fields.insert(2, ("framesLoaded", f64::from(clip.frames_loaded())));
             fields.insert(3, ("totalFrames", f64::from(clip.header_frames())));
         }
+        // The placement surface: `childCount` counts the children on the container's render
+        // list and `childAt0`...`childAt15` carry each one's character id in render order. A
+        // probe needs this to separate a placement that never folded into a loaded level's
+        // display list from one that is placed while its bounds stamp lags: the level's forward
+        // goto lands on a frame with no own placements, and the fixture answers
+        // `avm1.clip._level3.width` 290 (BOTH the frame-1 and the frame-5 square) while our
+        // engine answered 40 with `avm1.clip._level3.childCount` 1 and `childAt0` 1
+        // (NativeSwfRunner/debug-tmp/duel-audit/level-stop/duel-c28.probe.txt).
+        if let Some(container) = node.as_container() {
+            let mut childCount = 0;
+            let mut childIds: Vec<f64> = vec![];
+            for child in container.iter_render_list() {
+                if childIds.len() < 16 {
+                    childIds.push(f64::from(child.id()));
+                }
+                childCount += 1;
+            }
+            scalars.push((format!("avm1.clip.{}.{}", uniquePath, "childCount"), f64::from(childCount)));
+            for (index, value) in childIds.iter().enumerate() {
+                scalars.push((format!("avm1.clip.{}.childAt{}", uniquePath, index), *value));
+            }
+            if collapsed {
+                scalars.push((format!("avm1.clip.{}.{}", path, "childCount"), f64::from(childCount)));
+                for (index, value) in childIds.iter().enumerate() {
+                    scalars.push((format!("avm1.clip.{}.childAt{}", path, index), *value));
+                }
+            }
+        }
         // `fields` is scanned twice (widened key, then collapsed key), so both passes borrow it.
         for (field, value) in &fields {
             scalars.push((format!("avm1.clip.{}.{}", uniquePath, field), *value));
