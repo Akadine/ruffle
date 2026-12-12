@@ -208,6 +208,13 @@ pub struct MovieClipData<'gc> {
     queued_goto: Cell<Option<GotoInfo>>,
 
     current_frame: Cell<FrameNumber>,
+    avm1_frame_entries: Cell<u64>,
+
+    /// Diagnostic only: this clip's `playing` flag as it stood when its turn in the AVM1
+    /// execution list ran during the current player frame, i.e. before any host action in
+    /// that frame could `Play` (0x06) it. Mirrors NSR's `avm1.clip.<path>.clipPlayingAtExecPass`
+    /// so a duel probe can compare the entry predicate instead of inferring it.
+    avm1_playing_at_exec_pass: Cell<bool>,
 
     flags: Cell<MovieClipFlags>,
     clip_event_flags: Cell<ClipEventFlag>,
@@ -245,6 +252,8 @@ impl<'gc> MovieClipData<'gc> {
             shared: Lock::new(Gc::new(mc, shared)),
             tag_stream_pos: Cell::new(0),
             current_frame: Cell::new(0),
+            avm1_frame_entries: Cell::new(0),
+            avm1_playing_at_exec_pass: Cell::new(false),
             audio_stream: Cell::new(None),
             object1: Lock::new(None),
             object2: Lock::new(None),
@@ -462,7 +471,10 @@ impl<'gc> MovieClip<'gc> {
 
             // Run my SWF tags.
             // In AVM2, SWF tags are processed at enterFrame time.
+            // Diagnostic: record the flag at THIS pass before the frame's actions can re-arm it.
+            self.0.avm1_playing_at_exec_pass.set(self.playing());
             if self.playing() {
+                self.0.avm1_frame_entries.set(self.0.avm1_frame_entries.get() + 1);
                 self.run_frame_internal(context, true, true, false);
             }
         }
@@ -964,6 +976,16 @@ impl<'gc> MovieClip<'gc> {
 
     pub fn current_frame(self) -> FrameNumber {
         self.0.current_frame()
+    }
+
+    /// Number of this clip's AVM1 frame-action blocks that have entered.
+    pub fn avm1_frame_entries(self) -> u64 {
+        self.0.avm1_frame_entries.get()
+    }
+
+    /// Diagnostic: `playing` at this clip's execution-list pass in the current player frame.
+    pub fn avm1_playing_at_exec_pass(self) -> bool {
+        self.0.avm1_playing_at_exec_pass.get()
     }
 
     /// Return the current scene.

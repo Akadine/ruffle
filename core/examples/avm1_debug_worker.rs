@@ -360,6 +360,13 @@ fn emit_clips<'gc>(
             // unloaded placeholder.
             fields.insert(2, ("framesLoaded", f64::from(clip.frames_loaded())));
             fields.insert(3, ("totalFrames", f64::from(clip.header_frames())));
+            fields.insert(4, ("frameEntries", clip.avm1_frame_entries() as f64));
+            // Diagnostic predicate: `playing()` at THIS clip's execution-list pass, before the
+            // frame's actions (SetTarget/GotoFrame/Play) could re-arm it. NSR publishes the same
+            // key, so a duel probe compares the entry gate directly instead of inferring it from
+            // the final `playing` value (rabbitkiller's mask level answers `frameEntries` 8 against
+            // NSR's 90 with a final `playing` 0 on both).
+            fields.insert(5, ("clipPlayingAtExecPass", if clip.avm1_playing_at_exec_pass() { 1.0 } else { 0.0 }));
         }
         // The placement surface: `childCount` counts the children on the container's render
         // list and `childAt0`...`childAt15` carry each one's character id in render order. A
