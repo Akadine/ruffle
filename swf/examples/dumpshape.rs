@@ -132,8 +132,23 @@ fn show_shape(shape: Shape) {
                 println!("  fill[{}] BITMAP", i),
         }
     }
+    for (i, style) in shape.styles.line_styles.iter().enumerate() {
+        println!("  line[{}] {:?}", i, style);
+    }
     println!("  line_styles={}", shape.styles.line_styles.len());
     println!("  records={}", shape.shape.len());
+    for (ri, rec) in shape.shape.iter().enumerate() {
+        match rec {
+            ShapeRecord::StyleChange(sd) =>
+                println!("    rec={} StyleChange move_to={:?} fill0={:?} fill1={:?} line={:?} new_styles={}",
+                    ri, sd.move_to, sd.fill_style_0, sd.fill_style_1, sd.line_style,
+                    sd.new_styles.is_some()),
+            ShapeRecord::StraightEdge { .. } =>
+                println!("    rec={} straight", ri),
+            ShapeRecord::CurvedEdge { .. } =>
+                println!("    rec={} curved", ri),
+        }
+    }
 }
 
 fn show_gradient(i: usize, kind: &str, g: &Gradient) {
