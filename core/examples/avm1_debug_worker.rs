@@ -367,6 +367,20 @@ fn emit_clips<'gc>(
             // the final `playing` value (rabbitkiller's mask level answers `frameEntries` 8 against
             // NSR's 90 with a final `playing` 0 on both).
             fields.insert(5, ("clipPlayingAtExecPass", if clip.avm1_playing_at_exec_pass() { 1.0 } else { 0.0 }));
+            // Diagnostic only: the LAST `Action::WaitForFrame` (0x8a) this clip answered, with its inputs,
+            // so a duel probe compares the reference's decision instead of guessing whether the guarded
+            // block ran. The reference compares `frames_loaded() >= min(exprIndex, header_frames())` and
+            // discards `num_actions_to_skip` actions from the SAME stream when that is false
+            // (`core/src/avm1/activation.rs:2376-2399`); `exprIndex` is the raw u16 operand, so it is 1-based
+            // (`swf/src/avm1/read.rs:396-401`). `waitRan` staying 0 while the block executed means the target
+            // was not a movie clip, the reference's `unwrap_or(true)` path.
+            let wf = clip.avm1_wait_decision();
+            fields.insert(6, ("waitRan", if wf.0 { 1.0 } else { 0.0 }));
+            fields.insert(7, ("waitSatisfied", if wf.1 { 1.0 } else { 0.0 }));
+            fields.insert(8, ("waitFrameArg", f64::from(wf.2)));
+            fields.insert(9, ("waitFramesLoaded", f64::from(wf.3)));
+            fields.insert(10, ("waitHeaderFrames", f64::from(wf.4)));
+            fields.insert(11, ("waitSkipped", f64::from(wf.5)));
         }
         // The placement surface: `childCount` counts the children on the container's render
         // list and `childAt0`...`childAt15` carry each one's character id in render order. A
