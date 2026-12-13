@@ -221,6 +221,19 @@ pub struct MovieClipData<'gc> {
     /// so a duel probe can compare the entry predicate instead of inferring it.
     avm1_playing_at_exec_pass: Cell<bool>,
 
+    /// Diagnostic only: the inputs and outcome of the LAST `Action::WaitForFrame` (0x8a) that ran
+    /// with this clip as its activation target. The reference compares
+    /// `frames_loaded() >= min(exprIndex, header_frames())` and discards `num_actions_to_skip`
+    /// actions from the SAME stream when that is false (`core/src/avm1/activation.rs:2376-2399`,
+    // `swf/src/avm1/read.rs:396-401` reads exprIndex as a raw u16) so a duel probe compares the decision
+    /// instead of guessing whether the guarded block was skipped.
+    avm1_wait_ran: Cell<bool>,
+    avm1_wait_satisfied: Cell<bool>,
+    avm1_wait_frame_arg: Cell<u16>,
+    avm1_wait_frames_loaded: Cell<i32>,
+    avm1_wait_header_frames: Cell<u16>,
+    avm1_wait_skipped: Cell<u8>,
+
     flags: Cell<MovieClipFlags>,
     clip_event_flags: Cell<ClipEventFlag>,
 
@@ -259,6 +272,12 @@ impl<'gc> MovieClipData<'gc> {
             current_frame: Cell::new(0),
             avm1_frame_entries: Cell::new(0),
             avm1_playing_at_exec_pass: Cell::new(false),
+            avm1_wait_ran: Cell::new(false),
+            avm1_wait_satisfied: Cell::new(false),
+            avm1_wait_frame_arg: Cell::new(0),
+            avm1_wait_frames_loaded: Cell::new(0),
+            avm1_wait_header_frames: Cell::new(0),
+            avm1_wait_skipped: Cell::new(0),
             audio_stream: Cell::new(None),
             object1: Lock::new(None),
             object2: Lock::new(None),
@@ -1015,6 +1034,38 @@ impl<'gc> MovieClip<'gc> {
     /// Diagnostic: `playing` at this clip's execution-list pass in the current player frame.
     pub fn avm1_playing_at_exec_pass(self) -> bool {
         self.0.avm1_playing_at_exec_pass.get()
+    }
+
+    /// Diagnostic: the last `Action::WaitForFrame` (0x8a) this clip answered, as the tuple
+    /// (ran, satisfied, exprIndex, framesLoaded, headerFrames, skippedActions) straight from
+    /// `core/src/avm1/activation.rs:2376-2399` so a duel probe compares the decision itself.
+    pub fn avm1_wait_decision(self) -> (bool, bool, u16, i32, u16, u8) {
+        (
+            self.0.avm1_wait_ran.get(),
+            self.0.avm1_wait_satisfied.get(),
+            self.0.avm1_wait_frame_arg.get(),
+            self.0.avm1_wait_frames_loaded.get(),
+            self.0.avm1_wait_header_frames.get(),
+            self.0.avm1_wait_skipped.get(),
+        )
+    }
+
+    /// Diagnostic: record that decision on this clip (`exprIndex` is the raw u16 operand that
+    /// `swf/src/avm1/read.rs:396-401` reads, so it stays 1-based).
+    pub fn set_avm1_wait_decision(
+        self,
+        satisfied: bool,
+        frame_arg: u16,
+        frames_loaded: i32,
+        header_frames: u16,
+        skipped: u8,
+    ) {
+        self.0.avm1_wait_ran.set(true);
+        self.0.avm1_wait_satisfied.set(satisfied);
+        self.0.avm1_wait_frame_arg.set(frame_arg);
+        self.0.avm1_wait_frames_loaded.set(frames_loaded);
+        self.0.avm1_wait_header_frames.set(header_frames);
+        self.0.avm1_wait_skipped.set(skipped);
     }
 
     /// Return the current scene.

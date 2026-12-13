@@ -2427,6 +2427,21 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 .unwrap_or(true)
         };
 
+        // Diagnostic only: publish the inputs and the outcome of THIS decision on the clip that
+        // answered it, so a duel probe compares the decision rather than guessing whether the
+        // guarded block ran. When the target is not a movie clip the reference took the `unwrap_or
+        // (true)` path and nothing records, which is itself the signal a probe can see (`waitRan`
+        // stays 0 on the clip while the block still executed).
+        if let Some(waitClip) = self.target_clip().and_then(|dobj| dobj.as_movie_clip()) {
+            waitClip.set_avm1_wait_decision(
+                loaded,
+                frame_num,
+                waitClip.frames_loaded(),
+                waitClip.header_frames(),
+                if loaded { 0 } else { action.num_actions_to_skip },
+            );
+        }
+
         if !loaded {
             // Note that the offset is given in # of actions, NOT in bytes.
             // Read the actions and toss them away.
