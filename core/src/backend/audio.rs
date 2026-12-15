@@ -294,8 +294,11 @@ impl AudioBackend for NullAudioBackend {
     fn stop_sound(&mut self, _sound: SoundInstanceHandle) {}
 
     fn stop_all_sounds(&mut self) {}
+    // A null backend does not advance playback time. Returning zero pretends
+    // that an active stream is frozen and makes Player's stream-sync logic
+    // stall the timeline; report that no audio clock is available instead.
     fn get_sound_position(&self, _instance: SoundInstanceHandle) -> Option<f64> {
-        Some(0.0)
+        None
     }
     fn get_sound_duration(&self, sound: SoundHandle) -> Option<FloatDuration> {
         if let Some(sound) = self.sounds.get(sound) {
