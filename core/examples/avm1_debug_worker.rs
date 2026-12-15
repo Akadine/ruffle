@@ -393,9 +393,11 @@ fn emit_clips<'gc>(
         if let Some(container) = node.as_container() {
             let mut childCount = 0;
             let mut childIds: Vec<f64> = vec![];
+            let mut childDepths: Vec<f64> = vec![];
             for child in container.iter_render_list() {
                 if childIds.len() < 16 {
                     childIds.push(f64::from(child.id()));
+                    childDepths.push(f64::from(child.depth()));
                 }
                 childCount += 1;
             }
@@ -403,10 +405,16 @@ fn emit_clips<'gc>(
             for (index, value) in childIds.iter().enumerate() {
                 scalars.push((format!("avm1.clip.{}.childAt{}", uniquePath, index), *value));
             }
+            for (index, value) in childDepths.iter().enumerate() {
+                scalars.push((format!("avm1.clip.{}.childDepthAt{}", uniquePath, index), *value));
+            }
             if collapsed {
                 scalars.push((format!("avm1.clip.{}.{}", path, "childCount"), f64::from(childCount)));
                 for (index, value) in childIds.iter().enumerate() {
                     scalars.push((format!("avm1.clip.{}.childAt{}", path, index), *value));
+                }
+                for (index, value) in childDepths.iter().enumerate() {
+                    scalars.push((format!("avm1.clip.{}.childDepthAt{}", path, index), *value));
                 }
             }
         }
