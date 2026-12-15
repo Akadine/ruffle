@@ -12,6 +12,7 @@ const U_XOR_MASK: u32 = 0x48000000;
 #[derive(Debug, Default)]
 pub struct AvmRng {
     u_value: u32,
+    draw_count: u64,
 }
 
 impl AvmRng {
@@ -56,7 +57,13 @@ impl AvmRng {
 
         a_num = self.random_pure_hasher(a_num.wrapping_mul(71));
 
+        self.draw_count += 1;
         a_num & K_RANDOM_PURE_MAX
+    }
+
+    /// Return deterministic generator state for the opt-in debug worker.
+    pub fn debug_state(&self) -> (u64, u32) {
+        (self.draw_count, self.u_value)
     }
 }
 
