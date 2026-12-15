@@ -620,6 +620,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             scalars.push(("avm1.player.frame_rate".to_string(), frame_rate));
+            scalars.push((
+                "avm1.player.frames_advanced_total".to_string(),
+                player.frames_advanced_total() as f64,
+            ));
+            let (accumulator_ms, time_offset_ms, max_frames_per_tick) =
+                player.frame_scheduler_state();
+            scalars.push((
+                "avm1.player.frame_accumulator_ms".to_string(),
+                accumulator_ms,
+            ));
+            scalars.push((
+                "avm1.player.time_offset_ms".to_string(),
+                time_offset_ms as f64,
+            ));
+            scalars.push((
+                "avm1.player.max_frames_per_tick".to_string(),
+                max_frames_per_tick as f64,
+            ));
             println!("{}", json!({"type":"debug-state", "tick":player.current_frame(), "scalars":scalars}));
             continue;
         }
