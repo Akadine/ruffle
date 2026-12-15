@@ -2106,6 +2106,15 @@ impl Player {
         self.frames_advanced_total
     }
 
+    /// Frame scheduler diagnostics for the headless AVM1 parity worker.
+    pub fn frame_scheduler_state(&self) -> (f64, u32, u32) {
+        (
+            self.frame_accumulator.as_millis(),
+            self.time_offset,
+            self.max_frames_per_tick(),
+        )
+    }
+
     pub fn audio(&self) -> &dyn AudioBackend {
         &*self.audio
     }
