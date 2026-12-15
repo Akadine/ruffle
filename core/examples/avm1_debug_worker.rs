@@ -618,6 +618,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // shared scalar surface so a probe key can poll a game variable on either
                 // engine; clip/display fields stay under `avm1.clip.*` only.
                 found.extend(ruffle_core::debug_scalars::avm1_scalars(context));
+                let (rngDrawCount, rngState) = context.rng.debug_state();
+                found.push(("avm1.player.rng_draw_count".to_string(), rngDrawCount as f64));
+                if rngDrawCount > 0 {
+                    found.push(("avm1.player.rng_state".to_string(), rngState as f64));
+                }
 
                 // The accumulator is the closure's value; a trailing `;` here would answer null.
                 found
