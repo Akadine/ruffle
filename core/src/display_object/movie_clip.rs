@@ -4358,6 +4358,20 @@ impl<'gc, 'a> MovieClip<'gc> {
         // Queue the actions.
         let slice = self.0.shared.get().swf_data.resize_to_reader(reader);
         if !slice.is_empty() {
+            if logger::avm1_exec_list_trace_active() {
+                let name = self
+                    .name()
+                    .map(|name| name.to_string())
+                    .unwrap_or_else(|| "<unnamed>".to_string());
+                if logger::avm1_exec_list_trace_matches(&name) {
+                    eprintln!(
+                        "[ruffle.frameaction] queue id={} name={} frame={:?}",
+                        self.id(),
+                        name,
+                        self.current_frame()
+                    );
+                }
+            }
             context.action_queue.queue_action(
                 self.into(),
                 ActionType::Normal {

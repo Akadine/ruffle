@@ -24,6 +24,12 @@ include both values. The headless runner uses null backends and
 
 ## AVM1 timing and opcode costs
 
+`RUFFLE_TRACE_AVM1_EXEC_LIST=1` records AVM1 clip-list visits, frame-action
+queueing, and action-queue pops. Set
+`RUFFLE_TRACE_AVM1_EXEC_LIST_FILTER=name1,name2` to keep only clips with those
+instance names; omit the filter to record every clip. This trace is useful for
+separating clip-list order from the later frame-action dispatch order.
+
 `avm1_debug_worker` shares NativeSwfRunner's opt-in timing surfaces, so a route
 can be measured on both engines without changing the probe script:
 
