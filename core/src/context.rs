@@ -25,6 +25,7 @@ use crate::focus_tracker::FocusTracker;
 use crate::frame_lifecycle::FramePhase;
 use crate::input::InputManager;
 use crate::library::Library;
+use crate::logger;
 use crate::loader::LoadManager;
 use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
@@ -556,9 +557,30 @@ impl<'gc> ActionQueue<'gc> {
     /// Sorts and drains the actions from the queue.
     pub fn pop_action(&mut self) -> Option<QueuedAction<'gc>> {
         // The correct order of iteration of `EnumMap::iter_mut` is guaranteed by the comment on the `enum_map::Enum` macro.
-        self.action_queue
+        let action = self
+            .action_queue
             .iter_mut()
-            .find_map(|(_, v)| v.pop_front())
+            .find_map(|(_, v)| v.pop_front());
+        if logger::avm1_exec_list_trace_active() {
+            if let Some(action) = &action {
+                if let Some(clip) = action.clip.as_movie_clip() {
+                    let name = clip
+                        .name()
+                        .map(|name| name.to_string())
+                        .unwrap_or_else(|| "<unnamed>".to_string());
+                    if logger::avm1_exec_list_trace_matches(&name) {
+                        eprintln!(
+                            "[ruffle.actionqueue] pop id={} name={} frame={:?} entries={}",
+                            clip.id(),
+                            name,
+                            clip.current_frame(),
+                            clip.avm1_frame_entries()
+                        );
+                    }
+                }
+            }
+        }
+        action
     }
 }
 
