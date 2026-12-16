@@ -7,7 +7,7 @@
 //! flipping the AVM1 opcode gate on the mouse-up that completes a puzzle.
 //! Line format keeps the legacy `[ruffle.<area>]` prefix so existing greps match.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use std::env;
 
@@ -16,6 +16,34 @@ static avm1OpcodeCostGate: AtomicBool = AtomicBool::new(false);
 static displayPlaceGate: AtomicBool = AtomicBool::new(false);
 static timingGate: AtomicBool = AtomicBool::new(false);
 static rabbitGate: AtomicBool = AtomicBool::new(false);
+static AVM1_EXEC_LIST_TRACE_FILTER: OnceLock<Option<Vec<String>>> = OnceLock::new();
+
+fn avm1_exec_list_trace_filter() -> &'static Option<Vec<String>> {
+    AVM1_EXEC_LIST_TRACE_FILTER.get_or_init(|| {
+        env::var_os("RUFFLE_TRACE_AVM1_EXEC_LIST")?;
+        let filter = env::var("RUFFLE_TRACE_AVM1_EXEC_LIST_FILTER").unwrap_or_default();
+        Some(
+            filter
+                .split(',')
+                .filter(|candidate| !candidate.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    })
+}
+
+/// Whether AVM1 execution-list diagnostics were enabled when the process started.
+pub fn avm1_exec_list_trace_active() -> bool {
+    avm1_exec_list_trace_filter().is_some()
+}
+
+/// Whether an AVM1 execution-list trace should emit a clip with this name.
+pub fn avm1_exec_list_trace_matches(name: &str) -> bool {
+    let Some(filter) = avm1_exec_list_trace_filter() else {
+        return false;
+    };
+    filter.is_empty() || filter.iter().any(|candidate| candidate == name)
+}
 
 /// Per-opcode interpreter cost, collected only while the cost gate is open.
 struct Avm1OpcodeCosts {

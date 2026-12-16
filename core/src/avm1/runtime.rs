@@ -11,6 +11,7 @@ use crate::display_object::{
     DisplayObject, MovieClip, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
 };
 use crate::frame_lifecycle::FramePhase;
+use crate::logger;
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfSlice;
 use gc_arena::{Collect, Gc, Mutation};
@@ -509,6 +510,7 @@ impl<'gc> Avm1<'gc> {
         // AVM1 execution order is determined by the global execution list, based on instantiation order.
         let mut prev: Option<MovieClip<'gc>> = None;
         let mut next = context.avm1.clip_exec_list;
+        let mut execution_order = 0usize;
         while let Some(clip) = next {
             next = clip.next_avm1_clip();
             if clip.avm1_removed() {
@@ -520,6 +522,23 @@ impl<'gc> Avm1<'gc> {
                 }
                 clip.set_next_avm1_clip(context.gc(), None);
             } else {
+                if logger::avm1_exec_list_trace_active() {
+                    let name = clip
+                        .name()
+                        .map(|name| name.to_string())
+                        .unwrap_or_else(|| "<unnamed>".to_string());
+                    if logger::avm1_exec_list_trace_matches(&name) {
+                        eprintln!(
+                            "[ruffle.exec] order={} id={} name={} frame={:?} entries={}",
+                            execution_order,
+                            clip.id(),
+                            name,
+                            clip.current_frame(),
+                            clip.avm1_frame_entries()
+                        );
+                    }
+                }
+                execution_order += 1;
                 clip.run_frame_avm1(context);
                 prev = Some(clip);
             }
