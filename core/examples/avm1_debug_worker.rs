@@ -581,7 +581,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // the executor drives them, so release, drive, and re-acquire around the run.
         executor.run();
         player = playerArc.lock().map_err(|_| "player lock poisoned")?;
-            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing()}));
+            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total()}));
+            continue;
+        }
+
+        if name == "frame" {
+            // Advance by exactly the remainder of one movie frame. This uses Ruffle's
+            // normal scheduler and preserves Play/Stop state changes made by the frame.
+            let frame_rate = player.frame_rate();
+            if frame_rate > 0.0 && player.is_playing() {
+                let (accumulator_ms, _time_offset, _max_frames) = player.frame_scheduler_state();
+                let frame_duration_ms = 1000.0 / frame_rate;
+                let step_ms = (frame_duration_ms - accumulator_ms).max(0.0);
+                player.tick(FloatDuration::from_millis(step_ms));
+                drop(player);
+                // Loader futures take the Player lock; release, drive, and re-acquire
+                // around the run, matching the normal `tick` path.
+                executor.run();
+                player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+            }
+            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total()}));
             continue;
         }
 
