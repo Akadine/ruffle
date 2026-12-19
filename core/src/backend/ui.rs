@@ -10,8 +10,30 @@ use ruffle_macros::Avm2Enum;
 use std::{any::Any, borrow::Cow};
 use url::Url;
 
+#[cfg(feature = "default_font")]
+use flate2::read::DeflateDecoder;
+#[cfg(feature = "default_font")]
+use std::io::Read;
+#[cfg(feature = "default_font")]
+use std::sync::{Arc, OnceLock};
+
 pub type FullscreenError = Cow<'static, str>;
 pub static US_ENGLISH: LanguageIdentifier = langid!("en-US");
+
+/// Loads Ruffle's bundled fallback font once for headless UI backends.
+#[cfg(feature = "default_font")]
+fn bundled_device_font() -> FontFileData {
+    static FONT_DATA: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    let data = FONT_DATA.get_or_init(|| {
+        let mut decoded = Vec::new();
+        let mut decoder = DeflateDecoder::new(crate::player::FALLBACK_DEVICE_FONT);
+        decoder
+            .read_to_end(&mut decoded)
+            .expect("bundled fallback font must decompress");
+        Arc::new(decoded)
+    });
+    FontFileData::new_shared(data.clone())
+}
 
 pub enum FontDefinition<'a> {
     /// A singular DefineFont tag extracted from a swf.
@@ -245,7 +267,18 @@ impl UiBackend for NullUiBackend {
 
     fn display_unsupported_video(&self, _url: Url) {}
 
-    fn load_device_font(&self, _query: &FontQuery, _register: &mut dyn FnMut(FontDefinition)) {}
+    fn load_device_font(&self, query: &FontQuery, register: &mut dyn FnMut(FontDefinition)) {
+        #[cfg(feature = "default_font")]
+        register(FontDefinition::FontFile {
+            name: query.name.clone(),
+            is_bold: query.is_bold,
+            is_italic: query.is_italic,
+            data: bundled_device_font(),
+            index: 0,
+        });
+        #[cfg(not(feature = "default_font"))]
+        let _ = (query, register);
+    }
 
     fn sort_device_fonts(
         &self,

@@ -30,7 +30,10 @@ queueing, and action-queue pops. Set
 instance names; omit the filter to record every clip. This trace is useful for
 separating clip-list order from the later frame-action dispatch order.
 
-`avm1_debug_worker` shares NativeSwfRunner's opt-in timing surfaces, so a route
+`avm1_debug_worker` is built with `--features default_font`; that makes
+`NullUiBackend` provide Ruffle's bundled fallback font for headless device-font
+requests, so captured EditText fields include their text. It shares
+NativeSwfRunner's opt-in timing surfaces, so a route
 can be measured on both engines without changing the probe script:
 
 - `RUFFLE_TRACE_TIMING=1` prints one-second `[ruffle.timing]` windows with
