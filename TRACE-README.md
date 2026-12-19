@@ -22,6 +22,13 @@ with `RUFFLE_TRACE_AVM2_CLASS` and `RUFFLE_TRACE_AVM2_ABC`. The trace lines
 include both values. The headless runner uses null backends and
 `NetworkingAccessMode::None`.
 
+## Sound cues
+
+Set `RUFFLE_TRACE_AUDIO=1` to log resolved StartSound and button cues on stderr.
+Each `[ruffle.audio]` record gives the action, sound asset ID, owner character ID,
+local frame (zero for buttons), and SyncNoMultiple flag. This records requests
+before playback policy, including when the headless worker uses null audio.
+
 ## AVM1 timing and opcode costs
 
 `RUFFLE_TRACE_AVM1_EXEC_LIST=1` records AVM1 clip-list visits, frame-action
