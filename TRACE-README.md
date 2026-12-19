@@ -29,6 +29,12 @@ Each `[ruffle.audio]` record gives the action, sound asset ID, owner character I
 local frame (zero for buttons), and SyncNoMultiple flag. This records requests
 before playback policy, including when the headless worker uses null audio.
 
+## AVM1 stage quality
+
+The debug worker publishes `avm1.player.quality_samples` from the current stage
+quality. Low requests one sample, Medium two, and High and Best four. This
+tracks script changes even on a backend that uses one fixed rasterizer.
+
 ## AVM1 timing and opcode costs
 
 `RUFFLE_TRACE_AVM1_EXEC_LIST=1` records AVM1 clip-list visits, frame-action
