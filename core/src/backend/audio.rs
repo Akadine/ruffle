@@ -809,6 +809,22 @@ impl<'gc> AudioManager<'gc> {
             .get_sound(character_id)
         {
             use swf::SoundEvent;
+            // Trace the authored cue before the backend decides whether it can play.
+            // The headless worker has no output device or playback position.
+            if std::env::var_os("RUFFLE_TRACE_AUDIO").is_some() {
+                let action = match sound_info.event {
+                    SoundEvent::Stop => "stop",
+                    SoundEvent::Event | SoundEvent::Start => "start",
+                };
+                let frame = display_object
+                    .as_movie_clip()
+                    .map_or(0, |clip| clip.current_frame());
+                eprintln!(
+                    "[ruffle.audio] action={action} asset={character_id} owner={} frame={frame} syncNoMultiple={}",
+                    display_object.id(),
+                    u8::from(sound_info.event == SoundEvent::Start),
+                );
+            }
             // The sound event type is controlled by the "Sync" setting in the Flash IDE.
             match sound_info.event {
                 // "Event" sounds always play, independent of the timeline.
