@@ -94,6 +94,7 @@ struct GradientSurface {
 
 pub struct SwBackend {
     dimensions: ViewportDimensions,
+    quality: StageQuality,
     capturePath: PathBuf,
     shapeMeshes: HashMap<usize, Mesh>,
     shapeKeepAlive: Vec<ShapeHandle>,
@@ -122,6 +123,18 @@ fn projectVertex(matrix: Matrix, x: f32, y: f32) -> (f64, f64) {
 /// Clamps a floating-point channel to the shader's normalized range.
 fn saturate(value: f64) -> f64 {
     value.clamp(0.0, 1.0)
+}
+
+/// Returns the rectangular supersampling grid used by the software surface.
+fn sampleDimensions(quality: StageQuality) -> (usize, usize) {
+    match quality.sample_count() {
+        1 => (1, 1),
+        2 => (2, 1),
+        4 => (2, 2),
+        8 => (4, 2),
+        16 => (4, 4),
+        _ => (1, 1),
+    }
 }
 
 /// Converts an SWF color into normalized sRGB channels.
@@ -465,9 +478,14 @@ fn shadeBitmap(
 
 impl SwBackend {
     /// Rasterizes a prepared draw with clipped bounds and top-left edge ownership.
-    fn paintPrepared(&mut self, draw: PreparedDraw) {
-        let width = self.dimensions.width as usize;
-        let height = self.dimensions.height as usize;
+    fn paintPrepared(&mut self, mut draw: PreparedDraw) {
+        let (samplesX, samplesY) = sampleDimensions(self.quality);
+        for (x, y) in &mut draw.xy {
+            *x *= samplesX as f64;
+            *y *= samplesY as f64;
+        }
+        let width = self.dimensions.width as usize * samplesX;
+        let height = self.dimensions.height as usize * samplesY;
         let (mut tested, mut painted) = (0usize, 0usize);
         let (mut covered, mut alphaZero, mut uvReject) = (0usize, 0usize, 0usize);
         let collecting = self.maskStack.iter().rposition(|layer| layer.collecting);
@@ -675,6 +693,7 @@ impl SwBackend {
     pub fn new(dimensions: ViewportDimensions, capturePath: PathBuf) -> Self {
         Self {
             dimensions,
+            quality: StageQuality::High,
             capturePath,
             shapeMeshes: HashMap::new(),
             shapeKeepAlive: Vec::new(),
@@ -696,10 +715,19 @@ fn le32(value: u32) -> [u8; 4] {
 }
 
 /// Encodes the premultiplied surface as a bottom-up, uncompressed BGR BMP.
-fn encodeBmp(width: u32, height: u32, clear: Color, premul: &[f64]) -> Vec<u8> {
+fn encodeBmp(
+    width: u32,
+    height: u32,
+    clear: Color,
+    premul: &[f64],
+    samplesX: usize,
+    samplesY: usize,
+) -> Vec<u8> {
     let rowBytes = width * 3;
     let stride = (rowBytes + 3) / 4 * 4;
     let background = rgbaOf(clear);
+    let sourceWidth = width as usize * samplesX;
+    let sampleCount = (samplesX * samplesY) as f64;
     let mut out = Vec::with_capacity((54 + stride * height) as usize);
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&le32(54 + stride * height));
@@ -720,11 +748,22 @@ fn encodeBmp(width: u32, height: u32, clear: Color, premul: &[f64]) -> Vec<u8> {
     out.extend_from_slice(&le32(0));
     for y in (0..height).rev() {
         for x in 0..width {
-            let offset = ((y * width + x) * 4) as usize;
-            let alpha = premul[offset + 3];
-            let r = saturate(premul[offset] + background.0 * (1.0 - alpha));
-            let g = saturate(premul[offset + 1] + background.1 * (1.0 - alpha));
-            let b = saturate(premul[offset + 2] + background.2 * (1.0 - alpha));
+            let mut resolved = [0.0; 4];
+            for sampleY in 0..samplesY {
+                for sampleX in 0..samplesX {
+                    let sourcePixel = (y as usize * samplesY + sampleY) * sourceWidth
+                        + x as usize * samplesX
+                        + sampleX;
+                    let source = sourcePixel * 4;
+                    for channel in 0..4 {
+                        resolved[channel] += premul[source + channel];
+                    }
+                }
+            }
+            let alpha = resolved[3] / sampleCount;
+            let r = saturate(resolved[0] / sampleCount + background.0 * (1.0 - alpha));
+            let g = saturate(resolved[1] / sampleCount + background.1 * (1.0 - alpha));
+            let b = saturate(resolved[2] / sampleCount + background.2 * (1.0 - alpha));
             out.push((b * 255.0).round() as u8);
             out.push((g * 255.0).round() as u8);
             out.push((r * 255.0).round() as u8);
@@ -743,8 +782,17 @@ impl RenderBackend for SwBackend {
     /// Replaces the viewport dimensions and resizes the surface if needed.
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
         self.dimensions = dimensions;
+        let (samplesX, samplesY) = sampleDimensions(self.quality);
         self.frame
-            .resize((dimensions.width * dimensions.height) as usize * 4, 0.0);
+            .resize(
+                dimensions.width as usize
+                    * samplesX
+                    * dimensions.height as usize
+                    * samplesY
+                    * 4,
+                0.0,
+            );
+        self.maskStack.clear();
     }
 
     /// Tessellates and retains a shape mesh and its registered bitmap handles.
@@ -792,9 +840,12 @@ impl RenderBackend for SwBackend {
     ) {
         let width = self.dimensions.width;
         let height = self.dimensions.height;
+        let (samplesX, samplesY) = sampleDimensions(self.quality);
+        let surfaceWidth = width as usize * samplesX;
+        let surfaceHeight = height as usize * samplesY;
         let background = premultiply(rgbaOf(clear));
-        self.frame = vec![0.0; (width * height) as usize * 4];
-        for pixel in 0..(width * height) as usize {
+        self.frame = vec![0.0; surfaceWidth * surfaceHeight * 4];
+        for pixel in 0..surfaceWidth * surfaceHeight {
             self.frame[pixel * 4] = background.0;
             self.frame[pixel * 4 + 1] = background.1;
             self.frame[pixel * 4 + 2] = background.2;
@@ -810,7 +861,7 @@ impl RenderBackend for SwBackend {
             );
         }
         commands.execute(self);
-        let bytes = encodeBmp(width, height, clear, &self.frame);
+        let bytes = encodeBmp(width, height, clear, &self.frame, samplesX, samplesY);
         if let Err(error) = std::fs::write(&self.capturePath, bytes) {
             eprintln!("swbackend: capture write failed: {error}");
         }
@@ -936,8 +987,12 @@ impl RenderBackend for SwBackend {
         "SwVirtualSurface"
     }
 
-    /// Accepts quality changes; the software rasterizer has one fixed quality.
-    fn set_quality(&mut self, _quality: StageQuality) {}
+    /// Applies the stage's requested sample count to the software surface.
+    fn set_quality(&mut self, quality: StageQuality) {
+        self.quality = quality;
+        self.frame.clear();
+        self.maskStack.clear();
+    }
 
     /// Counts and reports unsupported Pixel Bender shader compilation.
     fn compile_pixelbender_shader(
@@ -1341,7 +1396,11 @@ impl CommandHandler for SwBackend {
 
     /// Begins collecting alpha coverage for a new mask as in `render/wgpu/src/surface/commands.rs`.
     fn push_mask(&mut self) {
-        let count = (self.dimensions.width * self.dimensions.height) as usize;
+        let (samplesX, samplesY) = sampleDimensions(self.quality);
+        let count = self.dimensions.width as usize
+            * samplesX
+            * self.dimensions.height as usize
+            * samplesY;
         self.maskStack.push(MaskLayer {
             pixels: vec![0.0; count],
             collecting: true,
@@ -1493,5 +1552,61 @@ fn compositePixel(
                 sa + da * (1.0 - sa),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn triangleFrame(quality: StageQuality) -> Vec<u8> {
+        let dimensions = ViewportDimensions {
+            width: 8,
+            height: 8,
+            scale_factor: 1.0,
+        };
+        let mut backend = SwBackend::new(dimensions, PathBuf::new());
+        backend.set_quality(quality);
+        backend.set_viewport_dimensions(dimensions);
+        for pixel in backend.frame.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        }
+        backend.paintPrepared(PreparedDraw {
+            xy: vec![(0.2, 0.3), (7.4, 1.2), (1.1, 7.6)],
+            uvz: vec![],
+            indices: vec![0, 1, 2],
+            solid: (1.0, 1.0, 1.0, 1.0),
+            solidColors: vec![],
+            gradient: None,
+            pixels: None,
+            smoothed: false,
+            repeating: false,
+            mult: (1.0, 1.0, 1.0, 1.0),
+            add: (0.0, 0.0, 0.0, 0.0),
+        });
+        let (samplesX, samplesY) = sampleDimensions(quality);
+        encodeBmp(
+            dimensions.width,
+            dimensions.height,
+            Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            &backend.frame,
+            samplesX,
+            samplesY,
+        )
+    }
+
+    #[test]
+    fn stage_quality_changes_software_edge_coverage() {
+        assert_eq!(sampleDimensions(StageQuality::Low), (1, 1));
+        assert_eq!(sampleDimensions(StageQuality::High), (2, 2));
+        let low = triangleFrame(StageQuality::Low);
+        let high = triangleFrame(StageQuality::High);
+        assert_ne!(low, high);
+        assert!(high[54..].iter().any(|channel| *channel > 0 && *channel < 255));
     }
 }
