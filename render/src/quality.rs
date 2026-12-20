@@ -5,8 +5,10 @@ use std::str::FromStr;
 
 /// The quality setting of the `Stage`.
 ///
-/// In the Flash Player, this settings affects anti-aliasing and bitmap smoothing.
-/// These settings currently have no effect in Ruffle, but the active setting is still stored.
+/// In the Flash Player, this setting affects anti-aliasing and bitmap smoothing.
+/// The active value is stored by the stage and passed to the render backend;
+/// production Ruffle backends may ignore it, while the local debug worker's
+/// software backend uses its sample count for supersampling.
 /// [StageQuality in the AS3 Reference](https://help.adobe.com/en_US/FlashPlatform/reference/actionscript/3/flash/display/StageQuality.html)
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
