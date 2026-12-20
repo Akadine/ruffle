@@ -32,8 +32,11 @@ before playback policy, including when the headless worker uses null audio.
 ## AVM1 stage quality
 
 The debug worker publishes `avm1.player.quality_samples` from the current stage
-quality. Low requests one sample, Medium two, and High and Best four. This
-tracks script changes even on a backend that uses one fixed rasterizer.
+quality. Low requests one sample, Medium two, High and Best four, High8x8
+requests eight, and High16x16 requests sixteen. The worker's `SwBackend`
+uses that count as a supersampling grid and downsamples captures to the movie
+viewport, so a script's Low/High toggle changes vector-edge coverage as well as
+the debug scalar.
 
 ## AVM1 timing and opcode costs
 
