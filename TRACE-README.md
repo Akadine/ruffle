@@ -66,3 +66,5 @@ timing inflate the Ruffle interpreter enough to invalidate a clean tick-time
 comparison. The worker's `goto`, `navigated` reply and debug-scalar surface are
 also shared with NSR: `frame` is one-based, and `avm1.root.*`/`avm1.global.*`
 scalars are emitted alongside clip properties so one poll key works on both.
+Placed-instance scalars also expose the node's own color transform as
+`colorMul.r/g/b`, `colorAdd.r/g/b`, and signed `alphaAdd`.
