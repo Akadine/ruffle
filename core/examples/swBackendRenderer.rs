@@ -128,15 +128,12 @@ fn saturate(value: f64) -> f64 {
 /// Returns the rectangular supersampling grid used by the software surface.
 fn sampleDimensions(quality: StageQuality) -> (usize, usize) {
     match quality.sample_count() {
-        // Captures are presented at roughly 2x device scale in the desktop
-        // reference. Keep that base coverage in software, then apply the
-        // requested StageQuality sample grid on top of it.
-        1 => (2, 2),
-        2 => (4, 2),
-        4 => (4, 4),
-        8 => (8, 4),
-        16 => (8, 8),
-        _ => (2, 2),
+        1 => (1, 1),
+        2 => (2, 1),
+        4 => (2, 2),
+        8 => (4, 2),
+        16 => (4, 4),
+        _ => (1, 1),
     }
 }
 
@@ -1616,8 +1613,8 @@ mod tests {
 
     #[test]
     fn stage_quality_changes_software_edge_coverage() {
-        assert_eq!(sampleDimensions(StageQuality::Low), (2, 2));
-        assert_eq!(sampleDimensions(StageQuality::High), (4, 4));
+        assert_eq!(sampleDimensions(StageQuality::Low), (1, 1));
+        assert_eq!(sampleDimensions(StageQuality::High), (2, 2));
         let low = triangleFrame(StageQuality::Low);
         let high = triangleFrame(StageQuality::High);
         assert_ne!(low, high);
