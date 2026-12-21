@@ -523,6 +523,17 @@ impl SwBackend {
             }
             tested += (maxX as usize - minX as usize) * (maxY as usize - minY as usize);
             let side = if area > 0.0 { 1.0 } else { -1.0 };
+            // WebGPU uses the top-left fill convention in framebuffer
+            // coordinates. Normalize the edge direction for triangle winding
+            // first; otherwise opposite-winding glyph triangles choose
+            // opposite outer edges.
+            let includeTopLeft = |x0: f64, y0: f64, x1: f64, y1: f64| {
+                if side > 0.0 {
+                    y1 < y0 || (y1 == y0 && x1 > x0)
+                } else {
+                    y1 > y0 || (y1 == y0 && x1 < x0)
+                }
+            };
             for py in minY as usize..maxY as usize {
                 for px in minX as usize..maxX as usize {
                     let qx = px as f64 + 0.5;
@@ -533,13 +544,13 @@ impl SwBackend {
                     if e0 * side > 0.0 || e1 * side > 0.0 || e2 * side > 0.0 {
                         continue;
                     }
-                    if e0 == 0.0 && !(by > ay || (by == ay && bx < ax)) {
+                    if e0 == 0.0 && !includeTopLeft(ax, ay, bx, by) {
                         continue;
                     }
-                    if e1 == 0.0 && !(cy > by || (cy == by && cx < bx)) {
+                    if e1 == 0.0 && !includeTopLeft(bx, by, cx, cy) {
                         continue;
                     }
-                    if e2 == 0.0 && !(ay > cy || (ay == cy && ax < cx)) {
+                    if e2 == 0.0 && !includeTopLeft(cx, cy, ax, ay) {
                         continue;
                     }
                     let l0 = -e1 / area;
