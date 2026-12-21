@@ -336,6 +336,7 @@ fn emit_clips<'gc>(
             ("colorAdd.r", ct.r_add as f64),
             ("colorAdd.g", ct.g_add as f64),
             ("colorAdd.b", ct.b_add as f64),
+            ("alphaAdd", ct.a_add as f64),
             ("alpha", node.alpha()),
             ("characterId", f64::from(node.id())),
             ("visible", if node.visible() { 1.0 } else { 0.0 }),
