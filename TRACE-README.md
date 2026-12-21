@@ -34,9 +34,11 @@ before playback policy, including when the headless worker uses null audio.
 The debug worker publishes `avm1.player.quality_samples` from the current stage
 quality. Low requests one sample, Medium two, High and Best four, High8x8
 requests eight, and High16x16 requests sixteen. The worker's `SwBackend`
-uses that count as a supersampling grid and downsamples captures to the movie
-viewport, so a script's Low/High toggle changes vector-edge coverage as well as
-the debug scalar.
+uses that count as a supersampling grid. The worker captures at a 2.25x physical
+viewport scale by default, preserving one-sample Low edges at the desktop
+reference's pixel size; set `RUFFLE_SWBACKEND_SCALE_FACTOR` to match another
+display. Captured frame dimensions are physical pixels, while probe input
+coordinates remain stage pixels.
 
 ## AVM1 timing and opcode costs
 
