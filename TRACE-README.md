@@ -33,11 +33,10 @@ before playback policy, including when the headless worker uses null audio.
 
 The debug worker publishes `avm1.player.quality_samples` from the current stage
 quality. Low requests one sample, Medium two, High and Best four, High8x8
-requests eight, and High16x16 requests sixteen. The worker's `SwBackend` keeps
-a 2x2 base raster grid to preserve subpixel glyph details at the desktop
-reference's display scale, then applies that requested quality grid on top and
-downsamples back to the movie viewport. A script's Low/High toggle therefore
-still changes vector-edge coverage as well as the debug scalar.
+requests eight, and High16x16 requests sixteen. The worker's `SwBackend`
+uses that count as a supersampling grid and downsamples captures to the movie
+viewport, so a script's Low/High toggle changes vector-edge coverage as well as
+the debug scalar.
 
 ## AVM1 timing and opcode costs
 
