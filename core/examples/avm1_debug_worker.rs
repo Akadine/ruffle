@@ -481,6 +481,14 @@ fn emitFrame(path: &PathBuf) {
     }
 }
 
+fn swbackendViewport(width: u32, height: u32, scaleFactor: f64) -> ViewportDimensions {
+    ViewportDimensions {
+        width: (f64::from(width) * scaleFactor).round().max(1.0) as u32,
+        height: (f64::from(height) * scaleFactor).round().max(1.0) as u32,
+        scale_factor: scaleFactor,
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     // Absolute config path: the optional second argument names worker.json explicitly, so
@@ -514,18 +522,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The virtual surface rasterizes into this file; `render` replies stream its bytes to the
     // probe after the frame JSON and the `@FRAME <bytecount>` marker.
     let framePath = scratch.join("ruffle-frame.bmp");
+    // Match the desktop renderer's physical-pixel viewport so Low quality keeps
+    // its one-sample edges without collapsing subpixel glyph details into a
+    // logical-pixel capture. Override this for a different desktop scale.
+    let swBackendScaleFactor = env::var("RUFFLE_SWBACKEND_SCALE_FACTOR")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(2.25);
+    let initialViewport = swbackendViewport(550, 400, swBackendScaleFactor);
     let playerArc = PlayerBuilder::new()
         .with_movie(movie)
         .with_autoplay(true)
+        .with_viewport_dimensions(
+            initialViewport.width,
+            initialViewport.height,
+            initialViewport.scale_factor,
+        )
         .with_navigator(NullNavigatorBackend::with_base_path(&movieDir, &executor).unwrap())
         .with_allow_networking(NetworkingAccessMode::None)
-        .with_renderer(SwBackend::new(ViewportDimensions { width: 550u32, height: 400u32, scale_factor: 1.0 }, framePath.clone()))
+        .with_renderer(SwBackend::new(initialViewport, framePath.clone()))
         .build();
     let mut player = playerArc.lock().map_err(|_| "player lock poisoned")?;
     // Match the renderer's viewport to the movie size so the grab is the whole stage.
     let stageWidth = player.movie_width();
     let stageHeight = player.movie_height();
-    player.set_viewport_dimensions(ViewportDimensions { width: stageWidth, height: stageHeight, scale_factor: 1.0 });
+    player.set_viewport_dimensions(swbackendViewport(
+        stageWidth,
+        stageHeight,
+        swBackendScaleFactor,
+    ));
     // Autoplay only sets the run state: a real player displays frame 1 at load, while an
     // unprimed headless worker runs frame 1 on the FIRST tick, trailing every playhead by
     // one frame against the native worker's warmed first frame. Run frame 1 once here —
@@ -703,8 +729,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if name == "input" {
             let event = command["event"].as_str().unwrap_or("");
-            let x = command["x"].as_f64().unwrap_or(0.0);
-            let y = command["y"].as_f64().unwrap_or(0.0);
+            let x = command["x"].as_f64().unwrap_or(0.0) * swBackendScaleFactor;
+            let y = command["y"].as_f64().unwrap_or(0.0) * swBackendScaleFactor;
             let pressed = command["pressed"].as_bool().unwrap_or(false);
             if event == "mousemove" {
                 player.handle_event(PlayerEvent::MouseMove { x, y });
