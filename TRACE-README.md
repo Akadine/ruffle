@@ -29,6 +29,13 @@ Each `[ruffle.audio]` record gives the action, sound asset ID, owner character I
 local frame (zero for buttons), and SyncNoMultiple flag. This records requests
 before playback policy, including when the headless worker uses null audio.
 
+The same switch records timeline-stream boundaries as `[ruffle.audio.stream]`
+lines. `action=start` includes the owner display-object ID and one-based local
+frame containing the `SoundStreamBlock`; `action=stop` includes the owner,
+current local frame, and `startedAt` frame of the stream being stopped. Root
+streams use owner ID zero. These records expose stream restart behavior even
+when the headless worker has no audible output.
+
 ## AVM1 stage quality
 
 The debug worker publishes `avm1.player.quality_samples` from the current stage

@@ -516,6 +516,19 @@ impl<'gc> AudioManager<'gc> {
             .position(|other| other.instance == instance)
         {
             let instance = &self.sounds[i];
+            if instance.stream_start_frame.is_some()
+                && std::env::var_os("RUFFLE_TRACE_AUDIO").is_some()
+            {
+                let owner = instance.display_object.map_or(0, |object| object.id());
+                let frame = instance
+                    .display_object
+                    .and_then(|object| object.as_movie_clip())
+                    .map_or(0, |clip| clip.current_frame());
+                eprintln!(
+                    "[ruffle.audio.stream] action=stop owner={owner} frame={frame} startedAt={}",
+                    instance.stream_start_frame.unwrap_or(0),
+                );
+            }
             audio.stop_sound(instance.instance);
             self.sounds.swap_remove(i);
         }
@@ -602,6 +615,12 @@ impl<'gc> AudioManager<'gc> {
     ) -> Option<SoundInstanceHandle> {
         if self.sounds.len() < Self::MAX_SOUNDS {
             let handle = audio.start_stream(data, stream_info).ok()?;
+            if std::env::var_os("RUFFLE_TRACE_AUDIO").is_some() {
+                eprintln!(
+                    "[ruffle.audio.stream] action=start owner={} frame={clip_frame}",
+                    movie_clip.id(),
+                );
+            }
             let instance = SoundInstance {
                 sound: None,
                 instance: handle,
