@@ -69,8 +69,10 @@ they use the Player arena, temporary traced restore shells, the Player's
 AVM1 stack/register/constant-pool values and interpreter scalar flags. It does
 capture newly added own bindings in both AVM1 global environments, but not
 changes or deletions of baseline Playerglobal properties. The active clip list,
-display/AVM2/runtime roots, and complete Player reattachment remain outstanding.
-Route files retain the SWF hash, route
+is serialized as display-list child-index paths and restored against the current
+display tree; the tree itself is not serialized yet. Other display/AVM2/runtime
+roots and complete Player reattachment remain outstanding. Route files retain
+the SWF hash, route
 frame cursor, both playheads, requested route-time cursor, and the state-changing
 `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player
 by replaying that prefix; this avoids hand-replaying the route but is not an
