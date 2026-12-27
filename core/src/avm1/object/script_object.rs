@@ -4,16 +4,20 @@ use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
 use crate::avm1::object::{NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
-use crate::avm1::{ObjectPtr, Value};
+use crate::avm1::{Avm1ValueSnapshot, ObjectPtr, Value};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
-use crate::player_state::{NodeId, PlayerStateGraphBuilder, PlayerStateGraphError};
+use crate::player_state::{
+    NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateNodeCodec,
+    PlayerStateRestoreError, RestoredPlayerGraph, RuntimeNodeRecord, SnapshotString,
+};
 use crate::string::{AvmString, StringContext};
 use core::{fmt, mem};
 use gc_arena::lock::RefLock;
 use gc_arena::{Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable};
 use ruffle_macros::istr;
+use serde_json::json;
 use std::cell::Ref;
 
 use super::super_object::SuperObject;
@@ -126,12 +130,98 @@ impl fmt::Debug for Object<'_> {
 }
 
 impl<'gc> Object<'gc> {
-    /// Register this object as a strong graph edge.
-    pub(crate) fn snapshot_node_id(
+    /// Capture a plain AVM1 script object, recursively visiting its object edges.
+    /// Native wrappers are deliberately rejected until their native state has
+    /// an explicit codec of its own.
+    pub(crate) fn snapshot_node(
         self,
+        mc: &Mutation<'gc>,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<NodeId, PlayerStateGraphError> {
-        graph.strong_ref(self.0)
+        let (id, is_new) = graph.begin_node(self.0, OBJECT_SNAPSHOT_TYPE_TAG)?;
+        if !is_new {
+            return Ok(id);
+        }
+
+        let data = self.0.borrow();
+        if !matches!(data.native, NativeObject::None) {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+
+        let mut strong_refs = Vec::new();
+        let mut properties = Vec::new();
+        for (name, property) in data.properties.iter_in_insertion_order() {
+            let value = Avm1ValueSnapshot::capture(property.data(), mc, graph)?;
+            if let Some(node_id) = value.strong_node_id() {
+                strong_refs.push(node_id);
+            }
+            let getter = property
+                .getter()
+                .map(|object| object.snapshot_node(mc, graph))
+                .transpose()?;
+            if let Some(node_id) = getter {
+                strong_refs.push(node_id);
+            }
+            let setter = property
+                .setter()
+                .map(|object| object.snapshot_node(mc, graph))
+                .transpose()?;
+            if let Some(node_id) = setter {
+                strong_refs.push(node_id);
+            }
+            let name = SnapshotString::from_wstr(name.as_wstr());
+            properties.push(json!({
+                "name": {"wide": name.wide, "units": name.units},
+                "value": value.to_json_value(),
+                "getter": getter.map(NodeId::get),
+                "setter": setter.map(NodeId::get),
+                "attributes": property.attributes().bits(),
+            }));
+        }
+
+        let interfaces = data
+            .interfaces
+            .as_ref()
+            .map(|interfaces| {
+                interfaces
+                    .iter()
+                    .map(|object| {
+                        let id = object.snapshot_node(mc, graph)?;
+                        strong_refs.push(id);
+                        Ok(id.get())
+                    })
+                    .collect::<Result<Vec<_>, PlayerStateGraphError>>()
+            })
+            .transpose()?;
+
+        let mut watchers = Vec::new();
+        for (name, watcher) in data.watchers.iter_in_insertion_order() {
+            let callback = watcher.callback.snapshot_node(mc, graph)?;
+            strong_refs.push(callback);
+            let user_data = Avm1ValueSnapshot::capture(watcher.user_data, mc, graph)?;
+            if let Some(node_id) = user_data.strong_node_id() {
+                strong_refs.push(node_id);
+            }
+            let name = SnapshotString::from_wstr(name.as_wstr());
+            watchers.push(json!({
+                "name": {"wide": name.wide, "units": name.units},
+                "callback": callback.get(),
+                "user_data": user_data.to_json_value(),
+            }));
+        }
+
+        graph.complete_node(
+            id,
+            json!({
+                "native": "none",
+                "properties": properties,
+                "interfaces": interfaces,
+                "watchers": watchers,
+            }),
+            strong_refs,
+            Vec::new(),
+        )?;
+        Ok(id)
     }
 
     /// Resolve a restored shell as an AVM1 object after checking its codec tag.
@@ -1100,4 +1190,270 @@ fn parse_array_index(name: AvmString<'_>) -> Option<i32> {
     });
 
     name.parse::<std::num::Wrapping<i32>>().ok().map(|i| i.0)
+}
+
+/// Codec for ordinary AVM1 script objects and their ordered property state.
+/// Native wrappers require their own type-specific codecs and are rejected.
+pub(crate) struct Avm1ObjectSnapshotCodec;
+
+fn snapshot_string_from_json<'gc>(
+    mc: &Mutation<'gc>,
+    value: &serde_json::Value,
+) -> Result<AvmString<'gc>, PlayerStateRestoreError> {
+    let wide = value["wide"]
+        .as_bool()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let units = value["units"]
+        .as_array()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+        .iter()
+        .map(|unit| {
+            unit.as_u64()
+                .and_then(|unit| u16::try_from(unit).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let value = SnapshotString { wide, units }
+        .to_wstring()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    Ok(AvmString::new(mc, value))
+}
+
+fn snapshot_node_id_from_json(
+    value: &serde_json::Value,
+) -> Result<NodeId, PlayerStateRestoreError> {
+    value
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .and_then(NodeId::from_u32)
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)
+}
+
+impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        OBJECT_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["native"].as_str() != Some("none") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(Gc::new(
+            mc,
+            RefLock::new(ObjectData {
+                native: NativeObject::None,
+                properties: PropertyMap::new(),
+                interfaces: None,
+                watchers: PropertyMap::new(),
+            }),
+        )))
+    }
+
+    fn restore_edges<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        let mut properties = Vec::new();
+        let encoded_properties = record.payload["properties"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        for encoded in encoded_properties {
+            let name = snapshot_string_from_json(mc, &encoded["name"])?;
+            let value = Avm1ValueSnapshot::from_json_value(&encoded["value"])?;
+            if let Some(id) = value.strong_node_id() {
+                expected_refs.push(id);
+            }
+            let data = value.restore(mc, graph)?;
+            let getter = if encoded["getter"].is_null() {
+                None
+            } else {
+                let id = snapshot_node_id_from_json(&encoded["getter"])?;
+                expected_refs.push(id);
+                Some(Object::from_snapshot_node(graph, id)?)
+            };
+            let setter = if encoded["setter"].is_null() {
+                None
+            } else {
+                let id = snapshot_node_id_from_json(&encoded["setter"])?;
+                expected_refs.push(id);
+                Some(Object::from_snapshot_node(graph, id)?)
+            };
+            let attributes = encoded["attributes"]
+                .as_u64()
+                .and_then(|bits| u16::try_from(bits).ok())
+                .map(Attribute::from_bits_retain)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            properties.push((
+                name,
+                Property::from_snapshot(data, getter, setter, attributes),
+            ));
+        }
+
+        let interfaces = if record.payload["interfaces"].is_null() {
+            None
+        } else {
+            Some(
+                record.payload["interfaces"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|encoded| {
+                        let id = snapshot_node_id_from_json(encoded)?;
+                        expected_refs.push(id);
+                        Object::from_snapshot_node(graph, id)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        };
+
+        let mut watchers = Vec::new();
+        let encoded_watchers = record.payload["watchers"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        for encoded in encoded_watchers {
+            let name = snapshot_string_from_json(mc, &encoded["name"])?;
+            let callback_id = snapshot_node_id_from_json(&encoded["callback"])?;
+            expected_refs.push(callback_id);
+            let callback = Object::from_snapshot_node(graph, callback_id)?;
+            let user_data = Avm1ValueSnapshot::from_json_value(&encoded["user_data"])?;
+            if let Some(id) = user_data.strong_node_id() {
+                expected_refs.push(id);
+            }
+            watchers.push((name, Watcher::new(callback, user_data.restore(mc, graph)?)));
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+
+        // SAFETY: the restorer dispatched this record to its registered object codec.
+        let object = unsafe { Gc::cast::<RefLock<ObjectData<'gc>>>(shell) };
+        let mut data = object.borrow_mut(mc);
+        data.properties = PropertyMap::new();
+        for (name, property) in properties {
+            data.properties.insert(name, property, true);
+        }
+        data.interfaces = interfaces;
+        data.watchers = PropertyMap::new();
+        for (name, watcher) in watchers {
+            data.watchers.insert(name, watcher, true);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::player_state::{
+        AvmRngState, PLAYER_STATE_HEADER_VERSION, PlayerStateGraphBuilder, PlayerStateHeader,
+        restore_player_state_graph,
+    };
+    use gc_arena::{Arena, Rootable};
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct TestRoot<'gc> {
+        restore_shells: Gc<'gc, RefLock<Vec<Gc<'gc, ()>>>>,
+    }
+
+    #[test]
+    fn script_object_codec_restores_ordered_properties_and_cycles() {
+        let arena = Arena::<Rootable![TestRoot<'_>]>::new(|mc| TestRoot {
+            restore_shells: Gc::new(mc, RefLock::new(Vec::new())),
+        });
+        arena.mutate(|mc, root| {
+            let first = Object::new_without_proto(mc);
+            let second = Object::new_without_proto(mc);
+            {
+                let mut data = first.0.borrow_mut(mc);
+                data.properties.insert(
+                    AvmString::new_utf8(mc, "next"),
+                    Property::new_stored(Value::Object(second), Attribute::DONT_ENUM),
+                    true,
+                );
+                data.properties.insert(
+                    AvmString::new_utf8(mc, "count"),
+                    Property::new_stored(Value::Number(42.0), Attribute::READ_ONLY),
+                    true,
+                );
+            }
+            second.0.borrow_mut(mc).properties.insert(
+                AvmString::new_utf8(mc, "back"),
+                Property::new_stored(Value::Object(first), Attribute::empty()),
+                true,
+            );
+
+            let mut writer = PlayerStateGraphBuilder::new(
+                "3".repeat(64),
+                PlayerStateHeader {
+                    version: PLAYER_STATE_HEADER_VERSION,
+                    frames_advanced_total: 8,
+                    current_frame: Some(3),
+                    frame_rate: 12.0,
+                    frame_accumulator_ms: 0.0,
+                    time_offset: 0,
+                    wall_clock_elapsed_ms: 10,
+                    forced_frame_rate: false,
+                    time_til_next_timer_ms: None,
+                    actions_since_timeout_check: 0,
+                    rng: AvmRngState::default(),
+                },
+            );
+            let root_id = first.snapshot_node(mc, &mut writer).unwrap();
+            writer.add_root(root_id);
+            let archive = writer.finish().unwrap();
+
+            let codecs = crate::avm1::player_state_node_codecs();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = root.restore_shells.borrow_mut(mc);
+            let graph =
+                restore_player_state_graph(&archive, mc, &mut restore_shells, &codec_refs).unwrap();
+            let restored_first = Object::from_snapshot_node(&graph, root_id).unwrap();
+            let restored_first_data = restored_first.0.borrow();
+            let entries = restored_first_data
+                .properties
+                .iter_in_insertion_order()
+                .collect::<Vec<_>>();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].0.to_utf8_lossy(), "next");
+            assert_eq!(
+                entries[0].1.attributes().bits(),
+                Attribute::DONT_ENUM.bits()
+            );
+            assert_eq!(entries[1].0.to_utf8_lossy(), "count");
+            assert_eq!(
+                entries[1].1.attributes().bits(),
+                Attribute::READ_ONLY.bits()
+            );
+
+            let Value::Object(restored_second) = entries[0].1.data() else {
+                panic!("next property should retain its object reference");
+            };
+            let Value::Object(restored_back) = restored_second
+                .0
+                .borrow()
+                .properties
+                .get(AvmString::new_utf8(mc, "back"), true)
+                .unwrap()
+                .data()
+            else {
+                panic!("back property should retain its object reference");
+            };
+            assert!(Object::ptr_eq(restored_first, restored_back));
+        });
+    }
 }

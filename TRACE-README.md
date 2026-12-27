@@ -59,8 +59,10 @@ now snapshots/restores AVM1 `MovieClipReference` paths as exact narrow/wide
 code units, including an optional cached weak object edge; its test covers an
 unpaired UTF-16 surrogate. AVM1 values now have a record codec for exact number
 bits, strings, and object/MovieClip node references. Full AVM1 object/property,
-AVM2/display/runtime graph coverage and Player integration are still absent,
-and the worker rejects `saveState` rather than writing a misleading partial
+plain AVM1 script objects now capture ordered properties, attributes,
+interfaces, watchers, and cyclic object references. Native AVM1 wrappers and
+AVM2/display/runtime graph coverage plus Player integration remain absent, and
+the worker rejects `saveState` rather than writing a misleading partial
 snapshot. Route files retain the SWF hash, route
 frame cursor, both playheads, requested route-time cursor, and the state-changing
 `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player

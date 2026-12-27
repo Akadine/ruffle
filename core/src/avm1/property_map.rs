@@ -94,6 +94,11 @@ impl<'gc, V> PropertyMap<'gc, V> {
         self.0.iter().rev().map(|(k, v)| (k.0, v))
     }
 
+    /// Returns key-value tuples in underlying insertion order for snapshots.
+    pub fn iter_in_insertion_order(&self) -> impl Iterator<Item = (AvmString<'gc>, &V)> {
+        self.0.iter().map(|(k, v)| (k.0, v))
+    }
+
     /// Returns the key-value tuples in Flash's iteration order (most recently added first).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (AvmString<'gc>, &mut V)> {
         self.0.iter_mut().rev().map(|(k, v)| (k.0, v))
