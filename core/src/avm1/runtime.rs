@@ -259,6 +259,8 @@ pub struct Avm1RuntimeSnapshot {
     constant_pool: Vec<Avm1ValueSnapshot>,
     global_case_sensitive: Vec<Avm1GlobalBindingSnapshot>,
     global_case_insensitive: Vec<Avm1GlobalBindingSnapshot>,
+    /// Display-list child-index paths in AVM1 execution order.
+    clip_exec_paths: Vec<Vec<u32>>,
     halted: bool,
     max_recursion_depth: u16,
     has_mouse_listener: bool,
@@ -269,6 +271,7 @@ impl Avm1RuntimeSnapshot {
     /// Capture AVM1 values and register any referenced nodes in the graph.
     pub fn capture<'gc>(
         avm1: &Avm1<'gc>,
+        stage: DisplayObject<'gc>,
         mc: &Mutation<'gc>,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<Self, PlayerStateGraphError> {
@@ -293,6 +296,7 @@ impl Avm1RuntimeSnapshot {
                 .collect::<Result<_, _>>()?,
             global_case_sensitive: avm1.env_case_sensitive.snapshot_user_globals(mc, graph)?,
             global_case_insensitive: avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?,
+            clip_exec_paths: snapshot_clip_exec_paths(avm1, stage)?,
             halted: avm1.halted,
             max_recursion_depth: avm1.max_recursion_depth,
             has_mouse_listener: avm1.has_mouse_listener,
@@ -326,6 +330,7 @@ impl Avm1RuntimeSnapshot {
     pub(crate) fn restore_into<'gc>(
         &self,
         avm1: &mut Avm1<'gc>,
+        stage: DisplayObject<'gc>,
         mc: &Mutation<'gc>,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Result<(), PlayerStateRestoreError> {
@@ -358,8 +363,72 @@ impl Avm1RuntimeSnapshot {
             .restore_user_globals(mc, &self.global_case_sensitive, graph)?;
         avm1.env_case_insensitive
             .restore_user_globals(mc, &self.global_case_insensitive, graph)?;
+        avm1.restore_clip_exec_list(mc, stage, &self.clip_exec_paths)?;
         Ok(())
     }
+}
+
+fn find_display_path<'gc>(
+    current: DisplayObject<'gc>,
+    target: DisplayObject<'gc>,
+    path: &mut Vec<u32>,
+) -> bool {
+    if DisplayObject::ptr_eq(current, target) {
+        return true;
+    }
+    let Some(container) = current.as_container() else {
+        return false;
+    };
+    for (index, child) in container.iter_render_list().enumerate() {
+        let Ok(index) = u32::try_from(index) else {
+            return false;
+        };
+        path.push(index);
+        if find_display_path(child, target, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+fn resolve_display_path<'gc>(
+    mut current: DisplayObject<'gc>,
+    path: &[u32],
+) -> Option<DisplayObject<'gc>> {
+    for index in path {
+        current = current
+            .as_container()?
+            .iter_render_list()
+            .nth(usize::try_from(*index).ok()?)?;
+    }
+    Some(current)
+}
+
+fn snapshot_clip_exec_paths<'gc>(
+    avm1: &Avm1<'gc>,
+    stage: DisplayObject<'gc>,
+) -> Result<Vec<Vec<u32>>, PlayerStateGraphError> {
+    let mut paths = Vec::new();
+    let mut seen = Vec::new();
+    let mut next = avm1.clip_exec_list;
+    while let Some(clip) = next {
+        let display_object = DisplayObject::from(clip);
+        if seen
+            .iter()
+            .any(|seen_clip| DisplayObject::ptr_eq(*seen_clip, display_object))
+        {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        seen.push(display_object);
+        let mut path = Vec::new();
+        if !find_display_path(stage, display_object, &mut path) {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        paths.push(path);
+        next = clip.next_avm1_clip();
+    }
+    Ok(paths)
 }
 
 impl<'gc> Avm1<'gc> {
@@ -818,6 +887,48 @@ impl<'gc> Avm1<'gc> {
             clip.set_next_avm1_clip(gc_context, self.clip_exec_list);
             self.clip_exec_list = Some(clip);
         }
+    }
+
+    fn restore_clip_exec_list(
+        &mut self,
+        mc: &Mutation<'gc>,
+        stage: DisplayObject<'gc>,
+        paths: &[Vec<u32>],
+    ) -> Result<(), PlayerStateRestoreError> {
+        let mut clips = Vec::with_capacity(paths.len());
+        for path in paths {
+            let clip = resolve_display_path(stage, path)
+                .and_then(DisplayObject::as_movie_clip)
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            let display_object = DisplayObject::from(clip);
+            if clips.iter().any(|previous| {
+                DisplayObject::ptr_eq(DisplayObject::from(*previous), display_object)
+            }) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            clips.push(clip);
+        }
+
+        let mut old_next = self.clip_exec_list;
+        let mut old_clips = Vec::new();
+        while let Some(clip) = old_next {
+            let display_object = DisplayObject::from(clip);
+            if old_clips
+                .iter()
+                .any(|previous| DisplayObject::ptr_eq(*previous, display_object))
+            {
+                break;
+            }
+            old_clips.push(display_object);
+            old_next = clip.next_avm1_clip();
+            clip.set_next_avm1_clip(mc, None);
+        }
+
+        for (index, clip) in clips.iter().copied().enumerate() {
+            clip.set_next_avm1_clip(mc, clips.get(index + 1).copied());
+        }
+        self.clip_exec_list = clips.first().copied();
+        Ok(())
     }
 
     pub fn get_registered_constructor(

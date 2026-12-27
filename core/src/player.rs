@@ -2261,8 +2261,12 @@ impl Player {
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
             let root_id = object.snapshot_node(mc, &mut graph)?;
             graph.add_root(root_id);
-            let avm1_runtime =
-                crate::avm1::Avm1RuntimeSnapshot::capture(&root.avm1, mc, &mut graph)?;
+            let avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
+                &root.avm1,
+                DisplayObject::Stage(root.stage),
+                mc,
+                &mut graph,
+            )?;
             for id in avm1_runtime.root_node_ids() {
                 graph.add_root(id);
             }
@@ -2298,7 +2302,12 @@ impl Player {
                 let graph =
                     restore_player_state_graph(archive, mc, &mut root.restore_shells, &codec_refs)?;
                 if let Some(avm1_runtime) = &archive.avm1_runtime {
-                    avm1_runtime.restore_into(&mut root.avm1, mc, &graph)?;
+                    avm1_runtime.restore_into(
+                        &mut root.avm1,
+                        DisplayObject::Stage(root.stage),
+                        mc,
+                        &graph,
+                    )?;
                 }
                 let root_id = graph
                     .roots()
