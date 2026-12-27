@@ -50,6 +50,7 @@ use crate::loader::{LoadBehavior, LoadManager};
 use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
+use crate::player_state::{PLAYER_STATE_HEADER_VERSION, PlayerStateHeader, PlayerStateHeaderError};
 use crate::prelude::*;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
@@ -2113,6 +2114,91 @@ impl Player {
             self.time_offset,
             self.max_frames_per_tick(),
         )
+    }
+
+    /// Capture deterministic non-GC state at an idle frame boundary.
+    ///
+    /// This is the scalar header for a complete runtime snapshot. It does not
+    /// serialize the AVM/display-object graph or pending runtime queues.
+    pub fn snapshot_state_header(&self) -> Result<PlayerStateHeader, PlayerStateHeaderError> {
+        if self.frame_phase != FramePhase::Idle {
+            return Err(PlayerStateHeaderError::NotAtFrameBoundary);
+        }
+        if self.is_playing() {
+            return Err(PlayerStateHeaderError::NotPaused);
+        }
+        let frame_accumulator_ms = self.frame_accumulator.as_millis();
+        let time_til_next_timer_ms = self.time_til_next_timer;
+        if !self.frame_rate.is_finite()
+            || self.frame_rate <= 0.0
+            || !frame_accumulator_ms.is_finite()
+        {
+            return Err(PlayerStateHeaderError::InvalidSchedulerState);
+        }
+        if time_til_next_timer_ms.is_some_and(|value| !value.is_finite()) {
+            return Err(PlayerStateHeaderError::InvalidTimerState);
+        }
+
+        Ok(PlayerStateHeader {
+            version: PLAYER_STATE_HEADER_VERSION,
+            frames_advanced_total: self.frames_advanced_total,
+            current_frame: self.current_frame,
+            frame_rate: self.frame_rate,
+            frame_accumulator_ms,
+            time_offset: self.time_offset,
+            wall_clock_elapsed_ms: u64::try_from(self.start_time.elapsed().as_millis())
+                .unwrap_or(u64::MAX),
+            forced_frame_rate: self.forced_frame_rate,
+            time_til_next_timer_ms,
+            actions_since_timeout_check: self.actions_since_timeout_check,
+            rng: self.rng.snapshot_state(),
+        })
+    }
+
+    /// Restore deterministic scalar state while the player is paused at a frame boundary.
+    ///
+    /// The caller must restore the GC graph before setting the player running.
+    pub fn restore_state_header(
+        &mut self,
+        header: &PlayerStateHeader,
+    ) -> Result<(), PlayerStateHeaderError> {
+        if self.frame_phase != FramePhase::Idle {
+            return Err(PlayerStateHeaderError::NotAtFrameBoundary);
+        }
+        if header.version != PLAYER_STATE_HEADER_VERSION {
+            return Err(PlayerStateHeaderError::UnsupportedVersion);
+        }
+        if !header.frame_rate.is_finite()
+            || header.frame_rate <= 0.0
+            || !header.frame_accumulator_ms.is_finite()
+        {
+            return Err(PlayerStateHeaderError::InvalidSchedulerState);
+        }
+        if header
+            .time_til_next_timer_ms
+            .is_some_and(|value| !value.is_finite())
+        {
+            return Err(PlayerStateHeaderError::InvalidTimerState);
+        }
+        let elapsed = Duration::from_millis(header.wall_clock_elapsed_ms);
+        let restored_start_time = Instant::now()
+            .checked_sub(elapsed)
+            .ok_or(PlayerStateHeaderError::InvalidSchedulerState)?;
+
+        self.set_run_state(RunState::Suspended);
+        self.frames_advanced_total = header.frames_advanced_total;
+        self.current_frame = header.current_frame;
+        self.frame_rate = header.frame_rate;
+        self.frame_accumulator = FloatDuration::from_millis(header.frame_accumulator_ms);
+        self.time_offset = header.time_offset;
+        self.forced_frame_rate = header.forced_frame_rate;
+        self.time_til_next_timer = header.time_til_next_timer_ms;
+        self.actions_since_timeout_check = header.actions_since_timeout_check;
+        self.start_time = restored_start_time;
+        self.rng.restore_state(header.rng);
+        self.frame_phase = FramePhase::Idle;
+        self.needs_render = true;
+        Ok(())
     }
 
     pub fn audio(&self) -> &dyn AudioBackend {

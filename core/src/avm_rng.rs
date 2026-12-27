@@ -1,4 +1,5 @@
 use crate::backend::locale::LocaleBackend;
+use crate::player_state::AvmRngState;
 
 // https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/MathUtils.cpp#L1546
 const C1: i32 = 1376312589;
@@ -64,6 +65,17 @@ impl AvmRng {
     /// Return deterministic generator state for the opt-in debug worker.
     pub fn debug_state(&self) -> (u64, u32) {
         (self.draw_count, self.u_value)
+    }
+
+    /// Capture the deterministic generator fields needed by a runtime snapshot.
+    pub(crate) fn snapshot_state(&self) -> AvmRngState {
+        AvmRngState::new(self.u_value, self.draw_count)
+    }
+
+    /// Restore the deterministic generator fields from a validated snapshot.
+    pub(crate) fn restore_state(&mut self, state: AvmRngState) {
+        self.u_value = state.value;
+        self.draw_count = state.draw_count;
     }
 }
 

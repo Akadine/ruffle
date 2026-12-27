@@ -42,6 +42,7 @@ mod net_connection;
 mod orphan_manager;
 pub mod pixel_bender;
 mod player;
+pub mod player_state;
 mod prelude;
 pub mod socket;
 mod streams;
