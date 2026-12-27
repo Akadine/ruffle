@@ -8,8 +8,12 @@ use crate::ecma_conversions::{
     f64_to_wrapping_i16, f64_to_wrapping_i32, f64_to_wrapping_u8, f64_to_wrapping_u16,
     f64_to_wrapping_u32,
 };
+use crate::player_state::{
+    NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
+    RestoredPlayerGraph, SnapshotString,
+};
 use crate::string::{AvmAtom, AvmString, Integer, WStr};
-use gc_arena::Collect;
+use gc_arena::{Collect, Mutation};
 use ruffle_macros::istr;
 use std::{io::Write, mem::size_of, num::Wrapping};
 
@@ -25,6 +29,69 @@ pub enum Value<'gc> {
     String(AvmString<'gc>),
     Object(Object<'gc>),
     MovieClip(MovieClipReference<'gc>),
+}
+
+/// Lossless serialized representation of one AVM1 value.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Avm1ValueSnapshot {
+    /// Undefined value.
+    Undefined,
+    /// Null value.
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// Exact IEEE-754 payload bits, including NaN payloads.
+    Number(u64),
+    /// Exact narrow/wide string code units.
+    String(SnapshotString),
+    /// Strong edge to an AVM1 object node.
+    Object(NodeId),
+    /// Strong edge to a MovieClipReference node.
+    MovieClip(NodeId),
+}
+
+impl Avm1ValueSnapshot {
+    /// Capture an AVM1 value and register its graph edges.
+    pub fn capture<'gc>(
+        value: Value<'gc>,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<Self, PlayerStateGraphError> {
+        Ok(match value {
+            Value::Undefined => Self::Undefined,
+            Value::Null => Self::Null,
+            Value::Bool(value) => Self::Bool(value),
+            Value::Number(value) => Self::Number(value.to_bits()),
+            Value::String(value) => Self::String(SnapshotString::from_wstr(value.as_wstr())),
+            Value::Object(value) => Self::Object(value.snapshot_node_id(graph)?),
+            Value::MovieClip(value) => Self::MovieClip(value.snapshot_node(mc, graph)?),
+        })
+    }
+
+    /// Rebuild the AVM1 value after graph shells and references have been restored.
+    pub fn restore<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<Value<'gc>, PlayerStateRestoreError> {
+        Ok(match self {
+            Self::Undefined => Value::Undefined,
+            Self::Null => Value::Null,
+            Self::Bool(value) => Value::Bool(*value),
+            Self::Number(bits) => Value::Number(f64::from_bits(*bits)),
+            Self::String(value) => Value::String(AvmString::new(
+                mc,
+                value
+                    .to_wstring()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )),
+            Self::Object(id) => Value::Object(Object::from_snapshot_node(graph, *id)?),
+            Self::MovieClip(id) => {
+                Value::MovieClip(MovieClipReference::from_snapshot_node(graph, *id)?)
+            }
+        })
+    }
 }
 
 // This type is used very frequently, so make sure it doesn't unexpectedly grow.
@@ -1013,15 +1080,64 @@ fn string_to_f64(mut s: &WStr, swf_version: u8) -> f64 {
 #[cfg(test)]
 #[expect(clippy::unreadable_literal)] // Large numeric literals in tests
 mod test {
-    use crate::avm1::Value;
     use crate::avm1::error::Error;
     use crate::avm1::function::FunctionObject;
     use crate::avm1::globals::create_globals;
     use crate::avm1::object::Object;
     use crate::avm1::property::Attribute;
     use crate::avm1::test_utils::with_avm;
+    use crate::avm1::{Avm1ValueSnapshot, Value};
+    use crate::player_state::{
+        AvmRngState, PLAYER_STATE_HEADER_VERSION, PlayerStateGraphBuilder, PlayerStateHeader,
+        SnapshotString,
+    };
     use crate::string::AvmString;
     use ruffle_macros::istr;
+    use ruffle_wstr::{Units, WString};
+
+    #[test]
+    fn snapshot_preserves_number_bits_and_wide_string_units() {
+        with_avm(8, |activation, _this| -> Result<(), Error> {
+            let mut graph = PlayerStateGraphBuilder::new(
+                "2".repeat(64),
+                PlayerStateHeader {
+                    version: PLAYER_STATE_HEADER_VERSION,
+                    frames_advanced_total: 0,
+                    current_frame: Some(1),
+                    frame_rate: 12.0,
+                    frame_accumulator_ms: 0.0,
+                    time_offset: 0,
+                    wall_clock_elapsed_ms: 0,
+                    forced_frame_rate: false,
+                    time_til_next_timer_ms: None,
+                    actions_since_timeout_check: 0,
+                    rng: AvmRngState::default(),
+                },
+            );
+            let number_bits = 0x7ff8_0000_0000_0321;
+            assert_eq!(
+                Avm1ValueSnapshot::capture(
+                    Value::Number(f64::from_bits(number_bits)),
+                    activation.gc(),
+                    &mut graph,
+                )
+                .unwrap(),
+                Avm1ValueSnapshot::Number(number_bits),
+            );
+
+            let units = vec![0x0041, 0xD800, 0x0042];
+            let string = AvmString::new(
+                activation.gc(),
+                WString::from_buf(Units::Wide(units.clone())),
+            );
+            assert_eq!(
+                Avm1ValueSnapshot::capture(Value::String(string), activation.gc(), &mut graph,)
+                    .unwrap(),
+                Avm1ValueSnapshot::String(SnapshotString { wide: true, units }),
+            );
+            Ok(())
+        });
+    }
 
     #[test]
     fn to_primitive_num() {

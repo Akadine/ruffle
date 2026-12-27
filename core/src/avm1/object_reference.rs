@@ -106,6 +106,19 @@ impl<'gc> MovieClipReference<'gc> {
         Ok(id)
     }
 
+    /// Resolve a restored MovieClipReference shell after checking its type tag.
+    pub(crate) fn from_snapshot_node(
+        graph: &RestoredPlayerGraph<'gc>,
+        id: NodeId,
+    ) -> Result<Self, PlayerStateRestoreError> {
+        if graph.type_tag(id) != Some(MOVIE_CLIP_REFERENCE_SNAPSHOT_TYPE_TAG) {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        let pointer = graph.get_erased(id)?;
+        // SAFETY: the checked tag is assigned by MovieClipReferenceSnapshotCodec.
+        Ok(Self(unsafe { Gc::cast(pointer) }))
+    }
+
     pub fn try_from_stage_object(
         activation: &mut Activation<'_, 'gc>,
         object: Object<'gc>,
@@ -298,8 +311,7 @@ impl PlayerStateNodeCodec for MovieClipReferenceSnapshotCodec {
             if graph.type_tag(id) != Some(OBJECT_SNAPSHOT_TYPE_TAG) {
                 return Err(PlayerStateRestoreError::NodeTypeMismatch);
             }
-            // SAFETY: the archive tag above guarantees this is an AVM1 object shell.
-            let object = unsafe { Object::from_snapshot_gc(graph.get_erased(id)?) };
+            let object = Object::from_snapshot_node(graph, id)?;
             Some(object.as_weak())
         } else {
             None
@@ -317,6 +329,7 @@ impl PlayerStateNodeCodec for MovieClipReferenceSnapshotCodec {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+    use crate::avm1::{Avm1ValueSnapshot, Value};
     use crate::player_state::{
         AvmRngState, PLAYER_STATE_HEADER_VERSION, PlayerStateGraphBuilder, PlayerStateHeader,
         restore_player_state_graph,
@@ -360,27 +373,29 @@ mod snapshot_tests {
                     rng: AvmRngState::default(),
                 },
             );
-            let id = reference.snapshot_node(mc, &mut archive_writer).unwrap();
+            let value_snapshot =
+                Avm1ValueSnapshot::capture(Value::MovieClip(reference), mc, &mut archive_writer)
+                    .unwrap();
+            let id = match &value_snapshot {
+                Avm1ValueSnapshot::MovieClip(id) => *id,
+                _ => panic!("MovieClip values must point to a typed reference node"),
+            };
             archive_writer.add_root(id);
             let archive = archive_writer.finish().unwrap();
 
             let mut rooted_shells = shell_roots.borrow_mut(mc);
-            let restored = restore_player_state_graph(
-                &archive,
-                mc,
-                &mut rooted_shells,
-                &[&MovieClipReferenceSnapshotCodec],
-            )
-            .unwrap();
-            // SAFETY: the record was written and restored with this codec.
-            let restored_data = unsafe {
-                restored.resolve_typed::<MovieClipReferenceData<'_>>(
-                    id,
-                    MOVIE_CLIP_REFERENCE_SNAPSHOT_TYPE_TAG,
-                )
-            }
-            .unwrap();
-            let restored_reference = MovieClipReference(restored_data);
+            let codecs = crate::avm1::player_state_node_codecs();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let restored =
+                restore_player_state_graph(&archive, mc, &mut rooted_shells, &codec_refs).unwrap();
+            let Value::MovieClip(restored_reference) =
+                value_snapshot.restore(mc, &restored).unwrap()
+            else {
+                panic!("MovieClip snapshot must restore to an AVM1 MovieClip value");
+            };
             assert_eq!(restored_reference.path().as_wstr(), path);
         });
     }

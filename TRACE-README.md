@@ -57,9 +57,11 @@ path allocates all typed shells before resolving edges and requires the caller
 to retain temporary shells in a GC-rooted vector. The first production adapter
 now snapshots/restores AVM1 `MovieClipReference` paths as exact narrow/wide
 code units, including an optional cached weak object edge; its test covers an
-unpaired UTF-16 surrogate. Full AVM/display/runtime graph coverage and Player
-integration are still absent, and the worker rejects `saveState` rather than
-writing a misleading partial snapshot. Route files retain the SWF hash, route
+unpaired UTF-16 surrogate. AVM1 values now have a record codec for exact number
+bits, strings, and object/MovieClip node references. Full AVM1 object/property,
+AVM2/display/runtime graph coverage and Player integration are still absent,
+and the worker rejects `saveState` rather than writing a misleading partial
+snapshot. Route files retain the SWF hash, route
 frame cursor, both playheads, requested route-time cursor, and the state-changing
 `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player
 by replaying that prefix; this avoids hand-replaying the route but is not an
