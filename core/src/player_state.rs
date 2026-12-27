@@ -650,6 +650,9 @@ pub enum PlayerStateRestoreError {
     /// A codec rejected a payload or edge layout.
     #[error("runtime-node payload or references are invalid")]
     InvalidNodeData,
+    /// Restore would overwrite or lose unsupported baseline runtime state.
+    #[error("restore target has unsupported runtime state changes")]
+    UnsupportedRuntimeNode,
 }
 
 /// Validation failures for a Ruffle-native state archive.

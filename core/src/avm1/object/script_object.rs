@@ -239,6 +239,64 @@ impl<'gc> Object<'gc> {
         Ok(id)
     }
 
+    /// Copy all own properties in insertion order for a global-scope baseline.
+    pub(crate) fn snapshot_properties(self) -> Vec<(AvmString<'gc>, Property<'gc>)> {
+        self.0
+            .borrow()
+            .properties
+            .iter_in_insertion_order()
+            .map(|(name, property)| (name, property.clone()))
+            .collect()
+    }
+
+    /// Replace only non-baseline bindings on an existing global object.
+    pub(crate) fn restore_snapshot_additions(
+        self,
+        mc: &Mutation<'gc>,
+        baseline_names: &[AvmString<'gc>],
+        additions: Vec<(AvmString<'gc>, Property<'gc>)>,
+    ) {
+        let mut data = self.0.borrow_mut(mc);
+        let extra_names = data
+            .properties
+            .iter_in_insertion_order()
+            .map(|(name, _)| name)
+            .filter(|name| !baseline_names.iter().any(|baseline| baseline == name))
+            .collect::<Vec<_>>();
+        for name in extra_names {
+            data.properties.remove(name, true);
+        }
+        for (name, property) in additions {
+            data.properties.insert(name, property, true);
+        }
+    }
+
+    /// Set a data binding directly for state restoration and snapshot tests.
+    #[cfg(test)]
+    pub(crate) fn set_snapshot_property(
+        self,
+        mc: &Mutation<'gc>,
+        name: AvmString<'gc>,
+        value: Value<'gc>,
+        attributes: Attribute,
+    ) {
+        self.0.borrow_mut(mc).properties.insert(
+            name,
+            Property::new_stored(value, attributes),
+            true,
+        );
+    }
+
+    /// Read one own stored binding without invoking AVM1 accessors.
+    #[cfg(test)]
+    pub(crate) fn get_snapshot_property(self, name: AvmString<'gc>) -> Option<Value<'gc>> {
+        self.0
+            .borrow()
+            .properties
+            .get(name, true)
+            .map(Property::data)
+    }
+
     /// Resolve a restored shell as an AVM1 object after checking its codec tag.
     pub(crate) fn from_snapshot_node(
         graph: &crate::player_state::RestoredPlayerGraph<'gc>,

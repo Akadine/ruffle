@@ -3,6 +3,7 @@ use crate::avm1::function::ExecutionReason;
 use crate::avm1::globals::create_globals;
 use crate::avm1::globals::object::broadcast_internal;
 use crate::avm1::object::{ObjectWeak, stage_object};
+use crate::avm1::property::Property;
 use crate::avm1::property_map::PropertyMap;
 use crate::avm1::scope::Scope;
 use crate::avm1::{
@@ -16,7 +17,7 @@ use crate::frame_lifecycle::FramePhase;
 use crate::logger;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
-    RestoredPlayerGraph,
+    RestoredPlayerGraph, SnapshotString,
 };
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfSlice;
@@ -42,6 +43,11 @@ struct GlobalEnv<'gc> {
     /// The mappings between symbol names and constructors registered
     /// with `Object.registerClass()`. This is either case-sensitive or case-insensitive.
     constructor_registry: PropertyMap<'gc, Object<'gc>>,
+
+    /// Initial own properties supplied by Playerglobal. Added variables are
+    /// archived separately so native built-ins need no pointer serialization.
+    baseline_properties: Vec<(AvmString<'gc>, Property<'gc>)>,
+    baseline_initialized: bool,
 }
 
 impl<'gc> GlobalEnv<'gc> {
@@ -51,8 +57,135 @@ impl<'gc> GlobalEnv<'gc> {
             global_scope: Gc::new(context.gc(), Scope::from_global_object(globals)),
             prototypes,
             constructor_registry: PropertyMap::new(),
+            baseline_properties: Vec::new(),
+            baseline_initialized: false,
         }
     }
+
+    fn initialize_baseline(&mut self) {
+        if !self.baseline_initialized {
+            self.baseline_properties = self.global_scope.locals_cell().snapshot_properties();
+            self.baseline_initialized = true;
+        }
+    }
+
+    fn baseline_is_intact(&self, current: &[(AvmString<'gc>, Property<'gc>)]) -> bool {
+        self.baseline_properties
+            .iter()
+            .all(|(baseline_name, baseline)| {
+                let Some((_, property)) = current.iter().find(|(name, _)| name == baseline_name)
+                else {
+                    return false;
+                };
+                let same_getter = match (baseline.getter(), property.getter()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Object::ptr_eq(a, b),
+                    _ => false,
+                };
+                let same_setter = match (baseline.setter(), property.setter()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Object::ptr_eq(a, b),
+                    _ => false,
+                };
+                baseline.id() == property.id()
+                    && baseline.data() == property.data()
+                    && baseline.attributes().bits() == property.attributes().bits()
+                    && same_getter
+                    && same_setter
+            })
+    }
+
+    fn snapshot_user_globals(
+        &self,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<Vec<Avm1GlobalBindingSnapshot>, PlayerStateGraphError> {
+        let globals = self.global_scope.locals_cell();
+        let current = globals.snapshot_properties();
+        if !self.baseline_is_intact(&current) {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+
+        current
+            .into_iter()
+            .filter(|(name, _)| {
+                !self
+                    .baseline_properties
+                    .iter()
+                    .any(|(baseline_name, _)| baseline_name == name)
+            })
+            .map(|(name, property)| {
+                let value = Avm1ValueSnapshot::capture(property.data(), mc, graph)?;
+                let getter = property
+                    .getter()
+                    .map(|object| object.snapshot_node(mc, graph))
+                    .transpose()?;
+                let setter = property
+                    .setter()
+                    .map(|object| object.snapshot_node(mc, graph))
+                    .transpose()?;
+                Ok(Avm1GlobalBindingSnapshot {
+                    name: SnapshotString::from_wstr(name.as_wstr()),
+                    value,
+                    getter,
+                    setter,
+                    attributes: property.attributes().bits(),
+                })
+            })
+            .collect()
+    }
+
+    fn restore_user_globals(
+        &self,
+        mc: &Mutation<'gc>,
+        bindings: &[Avm1GlobalBindingSnapshot],
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        let current = self.global_scope.locals_cell().snapshot_properties();
+        if !self.baseline_is_intact(&current) {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+        }
+        let mut additions = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let name = binding
+                .name
+                .to_wstring()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let data = binding.value.restore(mc, graph)?;
+            let getter = binding
+                .getter
+                .map(|id| Object::from_snapshot_node(graph, id))
+                .transpose()?;
+            let setter = binding
+                .setter
+                .map(|id| Object::from_snapshot_node(graph, id))
+                .transpose()?;
+            let attributes = crate::avm1::Attribute::from_bits_retain(binding.attributes);
+            additions.push((
+                AvmString::new(mc, name),
+                Property::from_snapshot(data, getter, setter, attributes),
+            ));
+        }
+        let baseline_names = self
+            .baseline_properties
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>();
+        self.global_scope
+            .locals_cell()
+            .restore_snapshot_additions(mc, &baseline_names, additions);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct Avm1GlobalBindingSnapshot {
+    name: SnapshotString,
+    value: Avm1ValueSnapshot,
+    getter: Option<NodeId>,
+    setter: Option<NodeId>,
+    attributes: u16,
 }
 
 #[derive(Collect)]
@@ -124,6 +257,8 @@ pub struct Avm1RuntimeSnapshot {
     stack: Vec<Avm1ValueSnapshot>,
     registers: Vec<Avm1ValueSnapshot>,
     constant_pool: Vec<Avm1ValueSnapshot>,
+    global_case_sensitive: Vec<Avm1GlobalBindingSnapshot>,
+    global_case_insensitive: Vec<Avm1GlobalBindingSnapshot>,
     halted: bool,
     max_recursion_depth: u16,
     has_mouse_listener: bool,
@@ -156,6 +291,8 @@ impl Avm1RuntimeSnapshot {
                 .copied()
                 .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
                 .collect::<Result<_, _>>()?,
+            global_case_sensitive: avm1.env_case_sensitive.snapshot_user_globals(mc, graph)?,
+            global_case_insensitive: avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?,
             halted: avm1.halted,
             max_recursion_depth: avm1.max_recursion_depth,
             has_mouse_listener: avm1.has_mouse_listener,
@@ -170,6 +307,19 @@ impl Avm1RuntimeSnapshot {
             .chain(self.registers.iter())
             .chain(self.constant_pool.iter())
             .filter_map(Avm1ValueSnapshot::strong_node_id)
+            .chain(
+                self.global_case_sensitive
+                    .iter()
+                    .chain(self.global_case_insensitive.iter())
+                    .flat_map(|binding| {
+                        binding
+                            .value
+                            .strong_node_id()
+                            .into_iter()
+                            .chain(binding.getter)
+                            .chain(binding.setter)
+                    }),
+            )
     }
 
     /// Restore these values after all referenced graph shells have been allocated.
@@ -204,6 +354,10 @@ impl Avm1RuntimeSnapshot {
         avm1.max_recursion_depth = self.max_recursion_depth;
         avm1.has_mouse_listener = self.has_mouse_listener;
         avm1.use_new_invalid_bounds_value = self.use_new_invalid_bounds_value;
+        avm1.env_case_sensitive
+            .restore_user_globals(mc, &self.global_case_sensitive, graph)?;
+        avm1.env_case_insensitive
+            .restore_user_globals(mc, &self.global_case_insensitive, graph)?;
         Ok(())
     }
 }
@@ -232,6 +386,8 @@ impl<'gc> Avm1<'gc> {
 
     pub fn load_player_globals(context: &mut UpdateContext<'gc>) {
         avm1::globals::load_playerglobal(context);
+        context.avm1.env_case_sensitive.initialize_baseline();
+        context.avm1.env_case_insensitive.initialize_baseline();
     }
 
     /// Add a stack frame that executes code in timeline scope

@@ -67,8 +67,10 @@ snapshot. `Player` now has scoped AVM1 object-subgraph capture/restore APIs;
 they use the Player arena, temporary traced restore shells, the Player's
 `DynamicRootSet`, and a JSON archive round-trip test. The archive also carries
 AVM1 stack/register/constant-pool values and interpreter scalar flags. It does
-not yet capture global scopes, the active clip list, display/AVM2/runtime roots,
-or reattach a complete Player. Route files retain the SWF hash, route
+capture newly added own bindings in both AVM1 global environments, but not
+changes or deletions of baseline Playerglobal properties. The active clip list,
+display/AVM2/runtime roots, and complete Player reattachment remain outstanding.
+Route files retain the SWF hash, route
 frame cursor, both playheads, requested route-time cursor, and the state-changing
 `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player
 by replaying that prefix; this avoids hand-replaying the route but is not an
