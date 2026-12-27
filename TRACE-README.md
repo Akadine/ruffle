@@ -70,8 +70,10 @@ AVM1 stack/register/constant-pool values and interpreter scalar flags. It does
 capture newly added own bindings in both AVM1 global environments, but not
 changes or deletions of baseline Playerglobal properties. The active clip list,
 is serialized as display-list child-index paths and restored against the current
-display tree; the tree itself is not serialized yet. Other display/AVM2/runtime
-roots and complete Player reattachment remain outstanding. Route files retain
+display tree; a per-node manifest records character/depth/name/visibility,
+transform, and MovieClip playhead state and rejects a mismatched target. It is
+not yet a display-tree restore codec. Other display/AVM2/runtime roots and
+complete Player reattachment remain outstanding. Route files retain
 the SWF hash, route
 frame cursor, both playheads, requested route-time cursor, and the state-changing
 `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player
