@@ -40,7 +40,15 @@ pub use property_map::PropertyMap;
 use ruffle_common::avm_string::AvmString;
 use ruffle_wstr::WStr;
 pub use runtime::Avm1;
-pub use value::Value;
+pub use value::{Avm1ValueSnapshot, Value};
+
+/// Return the AVM1 node codecs currently available to the player-state archive.
+///
+/// This registry is intentionally explicit: adding a runtime node kind requires
+/// both a stable archive tag and a two-phase codec before it can be restored.
+pub fn player_state_node_codecs() -> Vec<Box<dyn crate::player_state::PlayerStateNodeCodec>> {
+    vec![Box::new(object_reference::MovieClipReferenceSnapshotCodec)]
+}
 
 #[macro_export]
 macro_rules! avm_warn {
