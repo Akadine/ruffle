@@ -4,7 +4,7 @@
 //! only interns GC identities; each owning runtime type still needs to encode
 //! its semantic fields and reference edges explicitly.
 
-use gc_arena::{Gc, GcWeak};
+use gc_arena::{Gc, GcWeak, Mutation};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
@@ -425,6 +425,144 @@ pub enum PlayerStateGraphError {
     InvalidArchive(#[from] PlayerStateArchiveError),
 }
 
+/// Type-specific hooks used by the two-pass graph restorer.
+///
+/// `allocate_shell` must create a valid instance with all graph edges empty.
+/// `restore_edges` runs only after every shell has been allocated and may then
+/// resolve cyclic references through `RestoredPlayerGraph`.
+pub trait PlayerStateNodeCodec {
+    /// Stable archive tag for the runtime node kind.
+    fn type_tag(&self) -> &'static str;
+
+    /// Allocate one valid, edge-empty GC shell from its scalar payload.
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError>;
+
+    /// Populate references after all node shells exist.
+    fn restore_edges<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError>;
+}
+
+/// Typed shell table returned by the two-pass restorer.
+pub struct RestoredPlayerGraph<'gc> {
+    nodes: HashMap<NodeId, Gc<'gc, ()>>,
+    type_tags: HashMap<NodeId, &'static str>,
+    roots: Vec<NodeId>,
+}
+
+impl<'gc> RestoredPlayerGraph<'gc> {
+    /// Return the strong root IDs in archive order.
+    pub fn roots(&self) -> &[NodeId] {
+        &self.roots
+    }
+
+    /// Return an erased shell by snapshot ID.
+    pub fn get_erased(&self, id: NodeId) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        self.nodes
+            .get(&id)
+            .copied()
+            .ok_or(PlayerStateRestoreError::MissingNode)
+    }
+
+    /// Cast a shell to the type registered by its codec.
+    ///
+    /// # Safety
+    ///
+    /// `T` must be the exact allocation type used by the codec whose tag is
+    /// `expected_tag`. The tag check prevents accidental mismatches between
+    /// archive records and registered codecs, but cannot prove a caller chose
+    /// the correct Rust `T` for that tag.
+    pub unsafe fn resolve_typed<T: 'gc>(
+        &self,
+        id: NodeId,
+        expected_tag: &'static str,
+    ) -> Result<Gc<'gc, T>, PlayerStateRestoreError> {
+        if self.type_tags.get(&id).copied() != Some(expected_tag) {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        let erased = self.get_erased(id)?;
+        // SAFETY: the caller guarantees `T` is the allocation type associated
+        // with `expected_tag`; the per-node tag was validated above.
+        Ok(unsafe { Gc::cast(erased) })
+    }
+}
+
+/// Allocate all shells, then resolve every strong and weak edge in a second pass.
+///
+/// `rooted_shells` must be a vector stored in a live GC root (normally a
+/// temporary field on `GcRootData`) for the duration of this call. Keeping the
+/// shells there prevents collection while the first pass allocates later nodes.
+pub fn restore_player_state_graph<'gc>(
+    archive: &PlayerStateArchive,
+    mc: &Mutation<'gc>,
+    rooted_shells: &mut Vec<Gc<'gc, ()>>,
+    codecs: &[&dyn PlayerStateNodeCodec],
+) -> Result<RestoredPlayerGraph<'gc>, PlayerStateRestoreError> {
+    archive.validate()?;
+    let mut codec_by_tag = HashMap::with_capacity(codecs.len());
+    for codec in codecs {
+        if codec_by_tag.insert(codec.type_tag(), *codec).is_some() {
+            return Err(PlayerStateRestoreError::DuplicateCodecTag);
+        }
+    }
+
+    let mut nodes = HashMap::with_capacity(archive.nodes.len());
+    let mut type_tags = HashMap::with_capacity(archive.nodes.len());
+    for record in &archive.nodes {
+        let codec = codec_by_tag
+            .get(record.type_tag.as_str())
+            .ok_or(PlayerStateRestoreError::UnknownNodeType)?;
+        let shell = codec.allocate_shell(mc, &record.payload)?;
+        rooted_shells.push(shell);
+        nodes.insert(record.id, shell);
+        type_tags.insert(record.id, codec.type_tag());
+    }
+
+    let graph = RestoredPlayerGraph {
+        nodes,
+        type_tags,
+        roots: archive.root_nodes.clone(),
+    };
+    for record in &archive.nodes {
+        let codec = codec_by_tag
+            .get(record.type_tag.as_str())
+            .ok_or(PlayerStateRestoreError::UnknownNodeType)?;
+        codec.restore_edges(mc, graph.get_erased(record.id)?, record, &graph)?;
+    }
+    Ok(graph)
+}
+
+/// Failure while restoring a typed runtime graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PlayerStateRestoreError {
+    /// Archive validation failed.
+    #[error(transparent)]
+    InvalidArchive(#[from] PlayerStateArchiveError),
+    /// No codec was registered for a node's type tag.
+    #[error("unknown runtime-node codec tag")]
+    UnknownNodeType,
+    /// Multiple codecs registered the same tag.
+    #[error("duplicate runtime-node codec tag")]
+    DuplicateCodecTag,
+    /// Codec asked for a node ID absent from the validated archive.
+    #[error("runtime graph is missing a referenced node")]
+    MissingNode,
+    /// A typed cast was requested with a tag different from the node's codec tag.
+    #[error("runtime-node type tag does not match requested restore type")]
+    NodeTypeMismatch,
+    /// A codec rejected a payload or edge layout.
+    #[error("runtime-node payload or references are invalid")]
+    InvalidNodeData,
+}
+
 /// Validation failures for a Ruffle-native state archive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PlayerStateArchiveError {
@@ -462,8 +600,8 @@ mod tests {
     use super::*;
     use crate::PlayerBuilder;
     use crate::tag_utils::SwfMovieData;
-    use gc_arena::Gc;
     use gc_arena::arena::rootless_mutate;
+    use gc_arena::{Arena, Collect, Gc, RefLock, Rootable};
 
     #[test]
     fn strong_and_weak_references_share_snapshot_identity() {
@@ -664,6 +802,134 @@ mod tests {
             let (id, _) = graph.begin_node(node, "test.u8.v1").unwrap();
             graph.add_root(id);
             assert_eq!(graph.finish(), Err(PlayerStateGraphError::IncompleteNodes));
+        });
+    }
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct RestoreTestRoot<'gc> {
+        shell_roots: Gc<'gc, RefLock<Vec<Gc<'gc, ()>>>>,
+    }
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct RestoreTestNode<'gc> {
+        value: u32,
+        next: Option<Gc<'gc, RefLock<RestoreTestNode<'gc>>>>,
+    }
+
+    struct RestoreTestCodec;
+
+    impl PlayerStateNodeCodec for RestoreTestCodec {
+        fn type_tag(&self) -> &'static str {
+            "test.restore-node.v1"
+        }
+
+        fn allocate_shell<'gc>(
+            &self,
+            mc: &Mutation<'gc>,
+            payload: &serde_json::Value,
+        ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+            let value = payload["value"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            Ok(Gc::erase(Gc::new(
+                mc,
+                RefLock::new(RestoreTestNode { value, next: None }),
+            )))
+        }
+
+        fn restore_edges<'gc>(
+            &self,
+            mc: &Mutation<'gc>,
+            shell: Gc<'gc, ()>,
+            record: &RuntimeNodeRecord,
+            graph: &RestoredPlayerGraph<'gc>,
+        ) -> Result<(), PlayerStateRestoreError> {
+            if record.strong_refs.len() != 1 || !record.weak_refs.is_empty() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            // SAFETY: this codec allocated the shell as RefLock<RestoreTestNode>.
+            let node = unsafe { Gc::cast::<RefLock<RestoreTestNode<'gc>>>(shell) };
+            // SAFETY: every strong edge in these test records uses this codec's tag.
+            let next = unsafe {
+                graph.resolve_typed::<RefLock<RestoreTestNode<'gc>>>(
+                    record.strong_refs[0],
+                    self.type_tag(),
+                )?
+            };
+            node.borrow_mut(mc).next = Some(next);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn two_pass_restorer_rebuilds_cyclic_typed_nodes() {
+        let header = PlayerStateHeader {
+            version: PLAYER_STATE_HEADER_VERSION,
+            frames_advanced_total: 9,
+            current_frame: Some(4),
+            frame_rate: 12.0,
+            frame_accumulator_ms: 0.0,
+            time_offset: 0,
+            wall_clock_elapsed_ms: 500,
+            forced_frame_rate: false,
+            time_til_next_timer_ms: None,
+            actions_since_timeout_check: 0,
+            rng: AvmRngState::default(),
+        };
+        let first_id = NodeId(1);
+        let second_id = NodeId(2);
+        let mut archive = PlayerStateArchive::new("f".repeat(64), header);
+        archive.root_nodes.push(first_id);
+        archive.nodes = vec![
+            RuntimeNodeRecord {
+                id: first_id,
+                type_tag: RestoreTestCodec.type_tag().to_owned(),
+                payload: serde_json::json!({"value": 11}),
+                strong_refs: vec![second_id],
+                weak_refs: Vec::new(),
+            },
+            RuntimeNodeRecord {
+                id: second_id,
+                type_tag: RestoreTestCodec.type_tag().to_owned(),
+                payload: serde_json::json!({"value": 22}),
+                strong_refs: vec![first_id],
+                weak_refs: Vec::new(),
+            },
+        ];
+
+        let arena = Arena::<Rootable![RestoreTestRoot<'_>]>::new(|mc| RestoreTestRoot {
+            shell_roots: Gc::new(mc, RefLock::new(Vec::new())),
+        });
+        arena.mutate(|mc, root| {
+            let mut shell_roots = root.shell_roots.borrow_mut(mc);
+            let graph =
+                restore_player_state_graph(&archive, mc, &mut shell_roots, &[&RestoreTestCodec])
+                    .unwrap();
+            assert_eq!(graph.roots(), &[first_id]);
+            // SAFETY: both archive records were produced with RestoreTestCodec.
+            let first = unsafe {
+                graph.resolve_typed::<RefLock<RestoreTestNode<'_>>>(
+                    first_id,
+                    RestoreTestCodec.type_tag(),
+                )
+            }
+            .unwrap();
+            // SAFETY: both archive records were produced with RestoreTestCodec.
+            let second = unsafe {
+                graph.resolve_typed::<RefLock<RestoreTestNode<'_>>>(
+                    second_id,
+                    RestoreTestCodec.type_tag(),
+                )
+            }
+            .unwrap();
+            assert_eq!(first.borrow().value, 11);
+            assert_eq!(second.borrow().value, 22);
+            assert!(Gc::ptr_eq(first.borrow().next.unwrap(), second));
+            assert!(Gc::ptr_eq(second.borrow().next.unwrap(), first));
+            assert_eq!(shell_roots.len(), 2);
         });
     }
 }
