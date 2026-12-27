@@ -53,11 +53,13 @@ and wall-clock elapsed time), a stable GC NodeId interner, and a validated
 JSON archive envelope with roots plus typed node records and separate
 strong/weak edges. Its graph builder emits placeholders before recursive field
 visits, supporting cycles without raw memory copies. A generic two-pass restore
-path now allocates all typed shells before resolving edges and requires the
-caller to retain temporary shells in a GC-rooted vector; a test codec restores
-a cycle. These are framework primitives only: no AVM/display/runtime graph
-adapters or Player integration exist, and the worker still rejects `saveState`
-rather than writing a misleading partial snapshot. Route files retain the SWF hash, route
+path allocates all typed shells before resolving edges and requires the caller
+to retain temporary shells in a GC-rooted vector. The first production adapter
+now snapshots/restores AVM1 `MovieClipReference` paths as exact narrow/wide
+code units, including an optional cached weak object edge; its test covers an
+unpaired UTF-16 surrogate. Full AVM/display/runtime graph coverage and Player
+integration are still absent, and the worker rejects `saveState` rather than
+writing a misleading partial snapshot. Route files retain the SWF hash, route
 frame cursor, both playheads, requested route-time cursor, and the state-changing
 `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player
 by replaying that prefix; this avoids hand-replaying the route but is not an

@@ -5,6 +5,7 @@
 //! its semantic fields and reference edges explicitly.
 
 use gc_arena::{Gc, GcWeak, Mutation};
+use ruffle_wstr::{Units, WStr, WString};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
@@ -42,6 +43,52 @@ pub struct PlayerStateHeader {
 
 /// Current version of [`PlayerStateHeader`].
 pub const PLAYER_STATE_HEADER_VERSION: u16 = 1;
+
+/// Lossless representation of a Flash string for snapshot payloads.
+///
+/// The code-unit vector preserves unpaired UTF-16 surrogates; `wide` preserves
+/// the narrow/wide storage distinction used by `WStr`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SnapshotString {
+    /// Whether the source `WStr` used 16-bit code units.
+    pub wide: bool,
+    /// Exact source code units, widened to `u16` for a single archive shape.
+    pub units: Vec<u16>,
+}
+
+impl SnapshotString {
+    /// Copy a `WStr` without lossy UTF-8 conversion.
+    pub fn from_wstr(value: &WStr) -> Self {
+        match value.units() {
+            Units::Bytes(bytes) => Self {
+                wide: false,
+                units: bytes.iter().map(|byte| u16::from(*byte)).collect(),
+            },
+            Units::Wide(units) => Self {
+                wide: true,
+                units: units.to_vec(),
+            },
+        }
+    }
+
+    /// Rebuild the exact narrow/wide code-unit buffer, rejecting invalid widths.
+    pub fn to_wstring(&self) -> Option<WString> {
+        if self.units.len() > WStr::MAX_LEN {
+            return None;
+        }
+        if self.wide {
+            Some(WString::from_buf(Units::Wide(self.units.clone())))
+        } else {
+            let bytes = self
+                .units
+                .iter()
+                .map(|unit| u8::try_from(*unit).ok())
+                .collect::<Option<Vec<_>>>()?;
+            Some(WString::from_buf(Units::Bytes(bytes)))
+        }
+    }
+}
 
 /// Serializable state of Ruffle's AVM random generator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -470,6 +517,11 @@ impl<'gc> RestoredPlayerGraph<'gc> {
             .get(&id)
             .copied()
             .ok_or(PlayerStateRestoreError::MissingNode)
+    }
+
+    /// Return the stable codec tag attached to a restored node.
+    pub fn type_tag(&self, id: NodeId) -> Option<&'static str> {
+        self.type_tags.get(&id).copied()
     }
 
     /// Cast a shell to the type registered by its codec.

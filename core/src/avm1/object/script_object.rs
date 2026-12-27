@@ -8,6 +8,7 @@ use crate::avm1::{ObjectPtr, Value};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
+use crate::player_state::{NodeId, PlayerStateGraphBuilder, PlayerStateGraphError};
 use crate::string::{AvmString, StringContext};
 use core::{fmt, mem};
 use gc_arena::lock::RefLock;
@@ -59,6 +60,9 @@ impl<'gc> Watcher<'gc> {
 #[collect(no_drop)]
 pub struct Object<'gc>(Gc<'gc, RefLock<ObjectData<'gc>>>);
 
+/// Stable snapshot tag shared by AVM1 script objects and native wrappers.
+pub(crate) const OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.object.v1";
+
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
 pub struct ObjectWeak<'gc>(GcWeak<'gc, RefLock<ObjectData<'gc>>>);
@@ -66,6 +70,19 @@ pub struct ObjectWeak<'gc>(GcWeak<'gc, RefLock<ObjectData<'gc>>>);
 impl<'gc> ObjectWeak<'gc> {
     pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<Object<'gc>> {
         self.0.upgrade(mc).map(Object)
+    }
+
+    /// Register a live weak object edge in a snapshot graph.
+    pub(crate) fn snapshot_node_id(
+        self,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<Option<NodeId>, PlayerStateGraphError> {
+        if self.0.upgrade(mc).is_some() {
+            graph.weak_ref(self.0)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -109,6 +126,17 @@ impl fmt::Debug for Object<'_> {
 }
 
 impl<'gc> Object<'gc> {
+    /// Reinterpret a restored erased shell as an AVM1 object.
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must have been allocated as `RefLock<ObjectData<'gc>>` by the
+    /// AVM1 object codec.
+    pub(crate) unsafe fn from_snapshot_gc(pointer: Gc<'gc, ()>) -> Self {
+        // SAFETY: guaranteed by the caller's codec tag validation.
+        Self(unsafe { Gc::cast(pointer) })
+    }
+
     pub fn as_weak(self) -> ObjectWeak<'gc> {
         ObjectWeak(Gc::downgrade(self.0))
     }
