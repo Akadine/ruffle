@@ -57,6 +57,22 @@ pub struct Property<'gc> {
 }
 
 impl<'gc> Property<'gc> {
+    /// Recreate the complete semantic state of a property from a snapshot.
+    pub(crate) fn from_snapshot(
+        data: Value<'gc>,
+        getter: Option<Object<'gc>>,
+        setter: Option<Object<'gc>>,
+        attributes: Attribute,
+    ) -> Self {
+        Self {
+            id: NEXT_PROPERTY_ID.fetch_add(1, Ordering::Relaxed),
+            data,
+            getter,
+            setter,
+            attributes,
+        }
+    }
+
     pub fn new_stored(data: Value<'gc>, attributes: Attribute) -> Self {
         Self {
             id: NEXT_PROPERTY_ID.fetch_add(1, Ordering::Relaxed),

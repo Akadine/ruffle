@@ -134,6 +134,11 @@ pub enum PlayerStateHeaderError {
 pub struct NodeId(u32);
 
 impl NodeId {
+    /// Construct an ID from an archive integer, rejecting the reserved zero ID.
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        if value == 0 { None } else { Some(Self(value)) }
+    }
+
     /// Return the positive, snapshot-local integer representation.
     pub const fn get(self) -> u32 {
         self.0
@@ -458,6 +463,9 @@ pub enum PlayerStateGraphError {
     /// The same GC allocation was visited through incompatible typed wrappers.
     #[error("one GC allocation was assigned conflicting snapshot type tags")]
     TypeTagMismatch,
+    /// This runtime-node kind does not have a complete serializer yet.
+    #[error("runtime node kind is not yet supported by the player-state serializer")]
+    UnsupportedRuntimeNode,
     /// A node was completed without a matching placeholder.
     #[error("runtime-node completion referenced an unknown node")]
     UnknownNode,
