@@ -5,13 +5,19 @@ use crate::avm1::globals::object::broadcast_internal;
 use crate::avm1::object::{ObjectWeak, stage_object};
 use crate::avm1::property_map::PropertyMap;
 use crate::avm1::scope::Scope;
-use crate::avm1::{Activation, ActivationIdentifier, Error, Object, Value, scope};
+use crate::avm1::{
+    Activation, ActivationIdentifier, Avm1ValueSnapshot, Error, Object, Value, scope,
+};
 use crate::context::UpdateContext;
 use crate::display_object::{
     DisplayObject, MovieClip, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
 };
 use crate::frame_lifecycle::FramePhase;
 use crate::logger;
+use crate::player_state::{
+    NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
+    RestoredPlayerGraph,
+};
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfSlice;
 use gc_arena::{Collect, Gc, Mutation};
@@ -109,6 +115,97 @@ pub struct Avm1<'gc> {
     /// class have already been defined on, see
     /// `avm1::property_decl::define_lazy_proto_properties`.
     lazy_initialized_prototypes: Vec<ObjectWeak<'gc>>,
+}
+
+/// Snapshot of AVM1 execution values and scalar interpreter flags.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Avm1RuntimeSnapshot {
+    stack: Vec<Avm1ValueSnapshot>,
+    registers: Vec<Avm1ValueSnapshot>,
+    constant_pool: Vec<Avm1ValueSnapshot>,
+    halted: bool,
+    max_recursion_depth: u16,
+    has_mouse_listener: bool,
+    use_new_invalid_bounds_value: bool,
+}
+
+impl Avm1RuntimeSnapshot {
+    /// Capture AVM1 values and register any referenced nodes in the graph.
+    pub fn capture<'gc>(
+        avm1: &Avm1<'gc>,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<Self, PlayerStateGraphError> {
+        Ok(Self {
+            stack: avm1
+                .stack
+                .iter()
+                .copied()
+                .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
+                .collect::<Result<_, _>>()?,
+            registers: avm1
+                .registers
+                .iter()
+                .copied()
+                .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
+                .collect::<Result<_, _>>()?,
+            constant_pool: avm1
+                .constant_pool
+                .iter()
+                .copied()
+                .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
+                .collect::<Result<_, _>>()?,
+            halted: avm1.halted,
+            max_recursion_depth: avm1.max_recursion_depth,
+            has_mouse_listener: avm1.has_mouse_listener,
+            use_new_invalid_bounds_value: avm1.use_new_invalid_bounds_value,
+        })
+    }
+
+    /// Strong graph edges owned directly by the interpreter values.
+    pub fn root_node_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.stack
+            .iter()
+            .chain(self.registers.iter())
+            .chain(self.constant_pool.iter())
+            .filter_map(Avm1ValueSnapshot::strong_node_id)
+    }
+
+    /// Restore these values after all referenced graph shells have been allocated.
+    pub(crate) fn restore_into<'gc>(
+        &self,
+        avm1: &mut Avm1<'gc>,
+        mc: &Mutation<'gc>,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        let stack = self
+            .stack
+            .iter()
+            .map(|value| value.restore(mc, graph))
+            .collect::<Result<Vec<_>, _>>()?;
+        let registers = self
+            .registers
+            .iter()
+            .map(|value| value.restore(mc, graph))
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        let constant_pool = self
+            .constant_pool
+            .iter()
+            .map(|value| value.restore(mc, graph))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        avm1.stack = stack;
+        avm1.registers = registers;
+        avm1.constant_pool = Gc::new(mc, constant_pool);
+        avm1.halted = self.halted;
+        avm1.max_recursion_depth = self.max_recursion_depth;
+        avm1.has_mouse_listener = self.has_mouse_listener;
+        avm1.use_new_invalid_bounds_value = self.use_new_invalid_bounds_value;
+        Ok(())
+    }
 }
 
 impl<'gc> Avm1<'gc> {
