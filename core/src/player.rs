@@ -2805,6 +2805,19 @@ mod player_state_tests {
             ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, object)
         });
         let swf_hash = "a".repeat(64);
+        let saved_stage_matrix = ruffle_render::matrix::Matrix {
+            a: 1.25,
+            b: 0.25,
+            c: -0.5,
+            d: 0.75,
+            tx: swf::Twips::new(120),
+            ty: swf::Twips::new(-80),
+        };
+        player.enter_arena_mut(|_, root, _| {
+            DisplayObject::Stage(root.stage)
+                .base()
+                .set_matrix(saved_stage_matrix);
+        });
 
         let archive = player
             .snapshot_avm1_object_archive(&object, &swf_hash)
@@ -2814,6 +2827,11 @@ mod player_state_tests {
 
         let encoded = archive.to_json().unwrap();
         let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
+        player.enter_arena_mut(|_, root, _| {
+            DisplayObject::Stage(root.stage)
+                .base()
+                .set_matrix(ruffle_render::matrix::Matrix::IDENTITY);
+        });
         let restored_handles = player
             .restore_avm1_object_archive(&decoded, &swf_hash)
             .unwrap();
@@ -2862,6 +2880,9 @@ mod player_state_tests {
         assert!(avm1_state.4);
         assert!(avm1_state.5);
         assert!(avm1_state.6);
+        let restored_stage_matrix =
+            player.enter_arena(|_, root, _| DisplayObject::Stage(root.stage).base().matrix());
+        assert_eq!(restored_stage_matrix, saved_stage_matrix);
     }
 }
 
