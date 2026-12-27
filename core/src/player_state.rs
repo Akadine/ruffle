@@ -127,6 +127,23 @@ pub enum PlayerStateHeaderError {
     InvalidTimerState,
 }
 
+/// Failure while capturing/restoring a Player-rooted AVM1 object subgraph.
+#[derive(Debug, thiserror::Error)]
+pub enum PlayerStateOperationError {
+    /// Scalar scheduler header is invalid or the Player is not at a safe boundary.
+    #[error(transparent)]
+    Header(#[from] PlayerStateHeaderError),
+    /// Graph traversal encountered an unsupported runtime value.
+    #[error(transparent)]
+    Graph(#[from] PlayerStateGraphError),
+    /// Archive metadata or source SWF identity is invalid.
+    #[error(transparent)]
+    Archive(#[from] PlayerStateArchiveError),
+    /// Typed graph restore failed.
+    #[error(transparent)]
+    Restore(#[from] PlayerStateRestoreError),
+}
+
 /// A snapshot-local identity for one `gc-arena` allocation.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
