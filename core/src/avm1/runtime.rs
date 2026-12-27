@@ -196,8 +196,43 @@ struct DisplayTreeNodeSnapshot {
     depth: String,
     name: Option<SnapshotString>,
     visible: bool,
-    transform: String,
+    matrix: DisplayMatrixSnapshot,
     movie_clip: Option<MovieClipTimelineSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct DisplayMatrixSnapshot {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    tx: i32,
+    ty: i32,
+}
+
+impl DisplayMatrixSnapshot {
+    fn from_matrix(matrix: ruffle_render::matrix::Matrix) -> Self {
+        Self {
+            a: matrix.a.to_bits(),
+            b: matrix.b.to_bits(),
+            c: matrix.c.to_bits(),
+            d: matrix.d.to_bits(),
+            tx: matrix.tx.get(),
+            ty: matrix.ty.get(),
+        }
+    }
+
+    fn to_matrix(self) -> ruffle_render::matrix::Matrix {
+        ruffle_render::matrix::Matrix {
+            a: f32::from_bits(self.a),
+            b: f32::from_bits(self.b),
+            c: f32::from_bits(self.c),
+            d: f32::from_bits(self.d),
+            tx: swf::Twips::new(self.tx),
+            ty: swf::Twips::new(self.ty),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,7 +275,7 @@ fn snapshot_display_tree(
                 .name()
                 .map(|name| SnapshotString::from_wstr(name.as_wstr())),
             visible: display_object.visible(),
-            transform: format!("{:?}", display_object.base().matrix()),
+            matrix: DisplayMatrixSnapshot::from_matrix(display_object.base().matrix()),
             movie_clip,
         });
         if let Some(container) = display_object.as_container() {
@@ -413,8 +448,33 @@ impl Avm1RuntimeSnapshot {
     ) -> Result<(), PlayerStateRestoreError> {
         let current_tree = snapshot_display_tree(stage)
             .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-        if self.display_tree != current_tree {
+        if self.display_tree.len() != current_tree.len()
+            || self
+                .display_tree
+                .iter()
+                .zip(&current_tree)
+                .any(|(saved, current)| {
+                    saved.path != current.path
+                        || saved.character_id != current.character_id
+                        || saved.depth != current.depth
+                        || saved.name != current.name
+                        || saved.visible != current.visible
+                        || saved.movie_clip != current.movie_clip
+                })
+        {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+        }
+        let display_objects = self
+            .display_tree
+            .iter()
+            .map(|saved| {
+                resolve_display_path(stage, &saved.path)
+                    .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (saved, display_object) in self.display_tree.iter().zip(display_objects) {
+            display_object.base().set_matrix(saved.matrix.to_matrix());
+            display_object.invalidate_cached_bitmap();
         }
         let stack = self
             .stack
