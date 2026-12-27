@@ -15,7 +15,7 @@ use crate::player_state::{
 use crate::string::{AvmString, StringContext};
 use core::{fmt, mem};
 use gc_arena::lock::RefLock;
-use gc_arena::{Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable};
+use gc_arena::{Collect, DynamicRoot, DynamicRootSet, Gc, GcWeak, Mutation, Rootable};
 use ruffle_macros::istr;
 use serde_json::json;
 use std::cell::Ref;
@@ -109,6 +109,21 @@ impl ObjectHandle {
 
     pub fn fetch<'gc>(&self, context: &UpdateContext<'gc>) -> Object<'gc> {
         Object(context.dynamic_root.fetch(&self.0))
+    }
+
+    /// Fetch through the Player-owned dynamic root set without constructing an
+    /// `UpdateContext` (used by paused state-archive capture).
+    pub(crate) fn fetch_from_root_set<'gc>(&self, roots: &DynamicRootSet<'gc>) -> Object<'gc> {
+        Object(roots.fetch(&self.0))
+    }
+
+    /// Stash a restored object in the Player-owned dynamic root set.
+    pub(crate) fn stash_in_root_set<'gc>(
+        mc: &Mutation<'gc>,
+        roots: &DynamicRootSet<'gc>,
+        object: Object<'gc>,
+    ) -> Self {
+        Self(roots.stash(mc, object.0))
     }
 }
 

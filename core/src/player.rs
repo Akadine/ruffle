@@ -2,9 +2,9 @@ use crate::DEFAULT_PLAYER_VERSION;
 use crate::avm_rng::AvmRng;
 use crate::avm1::Attribute;
 use crate::avm1::Avm1;
-use crate::avm1::Object;
 use crate::avm1::Value;
 use crate::avm1::{Activation, ActivationIdentifier};
+use crate::avm1::{Object, ObjectHandle};
 use crate::avm2::object::EventObject as Avm2EventObject;
 use crate::avm2::{
     Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
@@ -50,7 +50,10 @@ use crate::loader::{LoadBehavior, LoadManager};
 use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
-use crate::player_state::{PLAYER_STATE_HEADER_VERSION, PlayerStateHeader, PlayerStateHeaderError};
+use crate::player_state::{
+    PLAYER_STATE_HEADER_VERSION, PlayerStateArchive, PlayerStateGraphBuilder, PlayerStateHeader,
+    PlayerStateHeaderError, PlayerStateOperationError, restore_player_state_graph,
+};
 use crate::prelude::*;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
@@ -64,7 +67,7 @@ use async_channel::Sender;
 use enumset::EnumSet;
 use fnv::FnvHashSet;
 use gc_arena::lock::GcRefLock;
-use gc_arena::{Collect, DynamicRootSet, Mutation, Rootable};
+use gc_arena::{Collect, DynamicRootSet, Gc, Mutation, Rootable};
 use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
 use ruffle_render::backend::{RenderBackend, ViewportDimensions, null::NullRenderer};
@@ -231,6 +234,9 @@ struct GcRootData<'gc> {
 
     /// Dynamic root for allowing handles to GC objects to exist outside of the GC.
     dynamic_root: DynamicRootSet<'gc>,
+
+    /// Temporary strong roots while typed runtime graph shells are restored.
+    restore_shells: Vec<Gc<'gc, ()>>,
 
     post_frame_callbacks: Vec<PostFrameCallback<'gc>>,
 }
@@ -2201,6 +2207,71 @@ impl Player {
         Ok(())
     }
 
+    /// Capture a typed AVM1 script-object subgraph using this Player's GC arena.
+    ///
+    /// This is a rooted graph building block, not yet a complete Player save:
+    /// native AVM1 wrappers and the display/AVM2/runtime roots are not covered.
+    pub fn snapshot_avm1_object_archive(
+        &self,
+        root_object: &ObjectHandle,
+        swf_sha256: &str,
+    ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
+        let header = self.snapshot_state_header()?;
+        self.enter_arena(|mc, root, _| {
+            let object = root_object.fetch_from_root_set(&root.dynamic_root);
+            let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
+            let root_id = object.snapshot_node(mc, &mut graph)?;
+            graph.add_root(root_id);
+            graph.finish().map_err(Into::into)
+        })
+    }
+
+    /// Restore a script-object graph into this Player's arena and return handles
+    /// rooted by its `DynamicRootSet`. A later Player adapter must attach those
+    /// roots to globals/display/runtime state before claiming a full Player save.
+    pub fn restore_avm1_object_archive(
+        &mut self,
+        archive: &PlayerStateArchive,
+        swf_sha256: &str,
+    ) -> Result<Vec<ObjectHandle>, PlayerStateOperationError> {
+        if self.frame_phase != FramePhase::Idle {
+            return Err(PlayerStateHeaderError::NotAtFrameBoundary.into());
+        }
+        if self.is_playing() {
+            return Err(PlayerStateHeaderError::NotPaused.into());
+        }
+        archive.validate_swf(swf_sha256)?;
+
+        let restored_handles = self.enter_arena_mut(|mc, root, _| {
+            root.restore_shells.clear();
+            let result = (|| {
+                let codecs = crate::avm1::player_state_node_codecs();
+                let codec_refs = codecs
+                    .iter()
+                    .map(|codec| codec.as_ref())
+                    .collect::<Vec<_>>();
+                let graph =
+                    restore_player_state_graph(archive, mc, &mut root.restore_shells, &codec_refs)?;
+                graph
+                    .roots()
+                    .iter()
+                    .map(|id| {
+                        let object = Object::from_snapshot_node(&graph, *id)?;
+                        Ok(ObjectHandle::stash_in_root_set(
+                            mc,
+                            &root.dynamic_root,
+                            object,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, PlayerStateOperationError>>()
+            })();
+            root.restore_shells.clear();
+            result
+        })?;
+        self.restore_state_header(&archive.header)?;
+        Ok(restored_handles)
+    }
+
     pub fn audio(&self) -> &dyn AudioBackend {
         &*self.audio
     }
@@ -2672,6 +2743,39 @@ impl Drop for Player {
     }
 }
 
+#[cfg(test)]
+mod player_state_tests {
+    use super::*;
+
+    #[test]
+    fn player_round_trips_rooted_avm1_object_subgraph() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let object = player.enter_arena_mut(|mc, root, _| {
+            let object = Object::new_without_proto(mc);
+            ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, object)
+        });
+        let swf_hash = "a".repeat(64);
+
+        let archive = player
+            .snapshot_avm1_object_archive(&object, &swf_hash)
+            .unwrap();
+        assert_eq!(archive.root_nodes.len(), 1);
+        assert_eq!(archive.nodes.len(), 1);
+
+        let encoded = archive.to_json().unwrap();
+        let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
+        let restored_handles = player
+            .restore_avm1_object_archive(&decoded, &swf_hash)
+            .unwrap();
+        assert_eq!(restored_handles.len(), 1);
+        let restored_archive = player
+            .snapshot_avm1_object_archive(&restored_handles[0], &swf_hash)
+            .unwrap();
+        assert_eq!(archive.nodes, restored_archive.nodes);
+    }
+}
+
 /// Player factory, which can be used to configure the aspects of a Ruffle player.
 pub struct PlayerBuilder {
     movie: Option<SwfMovieData>,
@@ -3082,6 +3186,7 @@ impl PlayerBuilder {
             local_connections: LocalConnections::empty(),
             orphan_manager: OrphanManager::default(),
             dynamic_root: DynamicRootSet::new(gc_context),
+            restore_shells: Vec::new(),
             post_frame_callbacks: Vec::new(),
         };
 

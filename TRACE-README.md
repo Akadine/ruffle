@@ -63,7 +63,10 @@ plain AVM1 script objects now capture ordered properties, attributes,
 interfaces, watchers, and cyclic object references. Native AVM1 wrappers and
 AVM2/display/runtime graph coverage plus Player integration remain absent, and
 the worker rejects `saveState` rather than writing a misleading partial
-snapshot. Route files retain the SWF hash, route
+snapshot. `Player` now has scoped AVM1 object-subgraph capture/restore APIs;
+they use the Player arena, temporary traced restore shells, the Player's
+`DynamicRootSet`, and a JSON archive round-trip test. They do not yet capture or
+reattach the complete Player roots. Route files retain the SWF hash, route
 frame cursor, both playheads, requested route-time cursor, and the state-changing
 `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player
 by replaying that prefix; this avoids hand-replaying the route but is not an
