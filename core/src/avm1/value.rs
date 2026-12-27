@@ -64,7 +64,7 @@ impl Avm1ValueSnapshot {
             Value::Bool(value) => Self::Bool(value),
             Value::Number(value) => Self::Number(value.to_bits()),
             Value::String(value) => Self::String(SnapshotString::from_wstr(value.as_wstr())),
-            Value::Object(value) => Self::Object(value.snapshot_node_id(graph)?),
+            Value::Object(value) => Self::Object(value.snapshot_node(mc, graph)?),
             Value::MovieClip(value) => Self::MovieClip(value.snapshot_node(mc, graph)?),
         })
     }
@@ -91,6 +91,85 @@ impl Avm1ValueSnapshot {
                 Value::MovieClip(MovieClipReference::from_snapshot_node(graph, *id)?)
             }
         })
+    }
+
+    /// Convert this value record to the stable JSON payload shape used inside
+    /// typed object records, independent of the optional serde feature.
+    pub(crate) fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Undefined => serde_json::json!({"kind": "undefined"}),
+            Self::Null => serde_json::json!({"kind": "null"}),
+            Self::Bool(value) => serde_json::json!({"kind": "bool", "value": value}),
+            Self::Number(bits) => serde_json::json!({"kind": "number", "bits": bits}),
+            Self::String(value) => serde_json::json!({
+                "kind": "string",
+                "wide": value.wide,
+                "units": value.units,
+            }),
+            Self::Object(id) => serde_json::json!({"kind": "object", "node": id.get()}),
+            Self::MovieClip(id) => {
+                serde_json::json!({"kind": "movie_clip", "node": id.get()})
+            }
+        }
+    }
+
+    /// Parse the stable JSON payload shape for one AVM1 value.
+    pub(crate) fn from_json_value(
+        value: &serde_json::Value,
+    ) -> Result<Self, PlayerStateRestoreError> {
+        let kind = value["kind"]
+            .as_str()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let node_id = || {
+            value["node"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)
+        };
+        Ok(match kind {
+            "undefined" => Self::Undefined,
+            "null" => Self::Null,
+            "bool" => Self::Bool(
+                value["value"]
+                    .as_bool()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ),
+            "number" => Self::Number(
+                value["bits"]
+                    .as_u64()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ),
+            "string" => {
+                let wide = value["wide"]
+                    .as_bool()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let units = value["units"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|unit| {
+                        unit.as_u64()
+                            .and_then(|unit| u16::try_from(unit).ok())
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Self::String(SnapshotString { wide, units })
+            }
+            "object" => Self::Object(node_id()?),
+            "movie_clip" => Self::MovieClip(node_id()?),
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        })
+    }
+
+    /// Return the ordered strong node edge represented by this value, if any.
+    pub(crate) fn strong_node_id(&self) -> Option<NodeId> {
+        match self {
+            Self::Object(id) | Self::MovieClip(id) => Some(*id),
+            Self::Undefined | Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_) => {
+                None
+            }
+        }
     }
 }
 

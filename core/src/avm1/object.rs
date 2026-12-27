@@ -40,7 +40,7 @@ mod script_object;
 pub mod stage_object;
 pub mod super_object;
 
-pub(crate) use script_object::OBJECT_SNAPSHOT_TYPE_TAG;
+pub(crate) use script_object::{Avm1ObjectSnapshotCodec, OBJECT_SNAPSHOT_TYPE_TAG};
 pub use script_object::{Object, ObjectHandle, ObjectWeak};
 
 /// Parse a canonical nonnegative AVM1 array index.
