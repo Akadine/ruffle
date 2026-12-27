@@ -2849,6 +2849,19 @@ mod player_state_tests {
                     Value::Number(654.0),
                     Attribute::empty(),
                 );
+            root.avm1
+                .global_scope(8)
+                .locals_cell()
+                .set_snapshot_property(
+                    mc,
+                    AvmString::new_utf8(mc, "NaN"),
+                    Value::Number(7.0),
+                    Attribute::empty(),
+                );
+            root.avm1
+                .global_scope(8)
+                .locals_cell()
+                .delete_snapshot_property(mc, AvmString::new_utf8(mc, "Infinity"));
             ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, object)
         });
         let swf_hash = "a".repeat(64);
@@ -2925,6 +2938,16 @@ mod player_state_tests {
                     .locals_cell()
                     .get_snapshot_property(AvmString::new_utf8(mc, "legacyValue"))
                     .is_some_and(|value| matches!(value, Value::Number(654.0))),
+                root.avm1
+                    .global_scope(8)
+                    .locals_cell()
+                    .get_snapshot_property(AvmString::new_utf8(mc, "NaN"))
+                    .is_some_and(|value| matches!(value, Value::Number(7.0))),
+                root.avm1
+                    .global_scope(8)
+                    .locals_cell()
+                    .get_snapshot_property(AvmString::new_utf8(mc, "Infinity"))
+                    .is_none(),
             )
         });
         assert_eq!(avm1_state.0, 1);
@@ -2934,6 +2957,8 @@ mod player_state_tests {
         assert!(avm1_state.4);
         assert!(avm1_state.5);
         assert!(avm1_state.6);
+        assert!(avm1_state.7);
+        assert!(avm1_state.8);
         let restored_stage_state = player.enter_arena(|_, root, _| {
             let stage = DisplayObject::Stage(root.stage);
             (

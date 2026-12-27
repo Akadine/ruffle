@@ -249,25 +249,26 @@ impl<'gc> Object<'gc> {
             .collect()
     }
 
-    /// Replace only non-baseline bindings on an existing global object.
-    pub(crate) fn restore_snapshot_additions(
+    /// Reset global built-ins, then apply archived replacements/deletions/additions.
+    pub(crate) fn restore_snapshot_bindings(
         self,
         mc: &Mutation<'gc>,
-        baseline_names: &[AvmString<'gc>],
-        additions: Vec<(AvmString<'gc>, Property<'gc>)>,
+        baseline: &[(AvmString<'gc>, Property<'gc>)],
+        bindings: Vec<(AvmString<'gc>, Option<Property<'gc>>)>,
+        is_case_sensitive: bool,
     ) {
         let mut data = self.0.borrow_mut(mc);
-        let extra_names = data
-            .properties
-            .iter_in_insertion_order()
-            .map(|(name, _)| name)
-            .filter(|name| !baseline_names.iter().any(|baseline| baseline == name))
-            .collect::<Vec<_>>();
-        for name in extra_names {
-            data.properties.remove(name, true);
+        data.properties = PropertyMap::new();
+        for (name, property) in baseline {
+            data.properties
+                .insert(*name, property.clone(), is_case_sensitive);
         }
-        for (name, property) in additions {
-            data.properties.insert(name, property, true);
+        for (name, property) in bindings {
+            if let Some(property) = property {
+                data.properties.insert(name, property, is_case_sensitive);
+            } else {
+                data.properties.remove(name, is_case_sensitive);
+            }
         }
     }
 
@@ -295,6 +296,12 @@ impl<'gc> Object<'gc> {
             .properties
             .get(name, true)
             .map(Property::data)
+    }
+
+    /// Delete an own binding directly for snapshot tests.
+    #[cfg(test)]
+    pub(crate) fn delete_snapshot_property(self, mc: &Mutation<'gc>, name: AvmString<'gc>) {
+        self.0.borrow_mut(mc).properties.remove(name, true);
     }
 
     /// Resolve a restored shell as an AVM1 object after checking its codec tag.

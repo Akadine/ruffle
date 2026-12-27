@@ -67,8 +67,8 @@ snapshot. `Player` now has scoped AVM1 object-subgraph capture/restore APIs;
 they use the Player arena, temporary traced restore shells, the Player's
 `DynamicRootSet`, and a JSON archive round-trip test. The archive also carries
 AVM1 stack/register/constant-pool values and interpreter scalar flags. It does
-capture newly added own bindings in both AVM1 global environments, but not
-changes or deletions of baseline Playerglobal properties. The active clip list,
+captures added, modified, and deleted own bindings in both AVM1 global
+environments. The active clip list,
 is serialized as display-list child-index paths and restored against the current
 display tree; a per-node manifest records character/depth/name/visibility,
 matrix, and MovieClip playhead state. Restore reapplies name/visibility/matrix
