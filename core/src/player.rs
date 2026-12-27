@@ -2261,6 +2261,12 @@ impl Player {
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
             let root_id = object.snapshot_node(mc, &mut graph)?;
             graph.add_root(root_id);
+            let avm1_runtime =
+                crate::avm1::Avm1RuntimeSnapshot::capture(&root.avm1, mc, &mut graph)?;
+            for id in avm1_runtime.root_node_ids() {
+                graph.add_root(id);
+            }
+            graph.set_avm1_runtime(avm1_runtime);
             graph.finish().map_err(Into::into)
         })
     }
@@ -2283,7 +2289,7 @@ impl Player {
 
         let restored_handles = self.enter_arena_mut(|mc, root, _| {
             root.restore_shells.clear();
-            let result = (|| {
+            let result: Result<Vec<ObjectHandle>, PlayerStateOperationError> = (|| {
                 let codecs = crate::avm1::player_state_node_codecs();
                 let codec_refs = codecs
                     .iter()
@@ -2291,18 +2297,20 @@ impl Player {
                     .collect::<Vec<_>>();
                 let graph =
                     restore_player_state_graph(archive, mc, &mut root.restore_shells, &codec_refs)?;
-                graph
+                if let Some(avm1_runtime) = &archive.avm1_runtime {
+                    avm1_runtime.restore_into(&mut root.avm1, mc, &graph)?;
+                }
+                let root_id = graph
                     .roots()
-                    .iter()
-                    .map(|id| {
-                        let object = Object::from_snapshot_node(&graph, *id)?;
-                        Ok(ObjectHandle::stash_in_root_set(
-                            mc,
-                            &root.dynamic_root,
-                            object,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, PlayerStateOperationError>>()
+                    .first()
+                    .copied()
+                    .ok_or(crate::player_state::PlayerStateRestoreError::MissingNode)?;
+                let object = Object::from_snapshot_node(&graph, root_id)?;
+                Ok(vec![ObjectHandle::stash_in_root_set(
+                    mc,
+                    &root.dynamic_root,
+                    object,
+                )])
             })();
             root.restore_shells.clear();
             result
@@ -2799,6 +2807,11 @@ mod player_state_tests {
         let mut player = player.lock().unwrap();
         let object = player.enter_arena_mut(|mc, root, _| {
             let object = Object::new_without_proto(mc);
+            root.avm1.push(Value::Number(17.25));
+            *root.avm1.get_register_mut(1).unwrap() = Value::Bool(true);
+            *root.avm1.get_register_mut(2).unwrap() = Value::Object(object);
+            root.avm1
+                .set_constant_pool(Gc::new(mc, vec![Value::Number(99.0)]));
             ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, object)
         });
         let swf_hash = "a".repeat(64);
@@ -2819,6 +2832,26 @@ mod player_state_tests {
             .snapshot_avm1_object_archive(&restored_handles[0], &swf_hash)
             .unwrap();
         assert_eq!(archive.nodes, restored_archive.nodes);
+        let avm1_state = player.enter_arena(|_, root, _| {
+            let restored_object = restored_handles[0].fetch_from_root_set(&root.dynamic_root);
+            let register_keeps_object = matches!(
+                root.avm1.get_register(2),
+                Some(Value::Object(object)) if Object::ptr_eq(*object, restored_object)
+            );
+            (
+                root.avm1.stack_len(),
+                matches!(root.avm1.get_register(1), Some(Value::Bool(true))),
+                register_keeps_object,
+                root.avm1
+                    .constant_pool()
+                    .first()
+                    .is_some_and(|value| matches!(value, Value::Number(99.0))),
+            )
+        });
+        assert_eq!(avm1_state.0, 1);
+        assert!(avm1_state.1);
+        assert!(avm1_state.2);
+        assert!(avm1_state.3);
     }
 }
 
