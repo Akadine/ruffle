@@ -44,6 +44,8 @@ mod orphan_manager;
 pub mod pixel_bender;
 mod player;
 mod shared_object;
+pub mod player_state;
+mod prelude;
 pub mod socket;
 mod streams;
 pub mod string;

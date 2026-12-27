@@ -47,13 +47,20 @@ directories. These replay files are not runtime save states. Pass Ruffle's file
 back as `--ruffle-route-file` and NSR's matching file as `--route-file` to
 resume a side-by-side route.
 
-The full-runtime `Player` serializer API is not implemented yet. Route files
-retain the SWF hash,
-route frame cursor, both playheads, requested route-time cursor, and the
-state-changing `frame`/`tick`/`input` command prefix. Loading reconstructs the
-headless player by replaying that prefix; this avoids hand-replaying the route
-but is not an instant in-memory snapshot. `wallClockMs` is requested route time,
-not host elapsed time or an exact AVM1 `GetTimer` snapshot.
+The full-runtime `Player` serializer API is not implemented yet. Core now has a
+versioned scalar header (frame cursor, scheduler/timer values, AVM RNG state,
+and wall-clock elapsed time), a stable GC NodeId interner, and a validated
+JSON archive envelope with roots plus typed node records and separate
+strong/weak edges. Its graph builder emits placeholders before recursive field
+visits, supporting cycles without raw memory copies. These are framework
+primitives only: no AVM/display/runtime graph adapters or two-pass restore
+exist, and the worker still rejects `saveState` rather than writing a
+misleading partial snapshot. Route files retain the SWF hash, route
+frame cursor, both playheads, requested route-time cursor, and the state-changing
+`frame`/`tick`/`input` command prefix. Loading reconstructs the headless player
+by replaying that prefix; this avoids hand-replaying the route but is not an
+instant in-memory snapshot. `wallClockMs` is requested route time, not host
+elapsed time or an exact AVM1 `GetTimer` snapshot.
 
 ## AVM1 stage quality
 
