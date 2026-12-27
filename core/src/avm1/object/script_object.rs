@@ -126,15 +126,25 @@ impl fmt::Debug for Object<'_> {
 }
 
 impl<'gc> Object<'gc> {
-    /// Reinterpret a restored erased shell as an AVM1 object.
-    ///
-    /// # Safety
-    ///
-    /// `pointer` must have been allocated as `RefLock<ObjectData<'gc>>` by the
-    /// AVM1 object codec.
-    pub(crate) unsafe fn from_snapshot_gc(pointer: Gc<'gc, ()>) -> Self {
-        // SAFETY: guaranteed by the caller's codec tag validation.
-        Self(unsafe { Gc::cast(pointer) })
+    /// Register this object as a strong graph edge.
+    pub(crate) fn snapshot_node_id(
+        self,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<NodeId, PlayerStateGraphError> {
+        graph.strong_ref(self.0)
+    }
+
+    /// Resolve a restored shell as an AVM1 object after checking its codec tag.
+    pub(crate) fn from_snapshot_node(
+        graph: &crate::player_state::RestoredPlayerGraph<'gc>,
+        id: NodeId,
+    ) -> Result<Self, crate::player_state::PlayerStateRestoreError> {
+        if graph.type_tag(id) != Some(OBJECT_SNAPSHOT_TYPE_TAG) {
+            return Err(crate::player_state::PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        let pointer = graph.get_erased(id)?;
+        // SAFETY: the checked type tag is assigned only by the AVM1 object codec.
+        Ok(Self(unsafe { Gc::cast(pointer) }))
     }
 
     pub fn as_weak(self) -> ObjectWeak<'gc> {
