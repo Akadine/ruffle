@@ -11,7 +11,8 @@ use crate::avm1::{
 };
 use crate::context::UpdateContext;
 use crate::display_object::{
-    DisplayObject, MovieClip, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
+    DisplayObject, DisplayObjectBase, MovieClip, TDisplayObject, TDisplayObjectContainer,
+    TInteractiveObject,
 };
 use crate::frame_lifecycle::FramePhase;
 use crate::logger;
@@ -457,8 +458,6 @@ impl Avm1RuntimeSnapshot {
                     saved.path != current.path
                         || saved.character_id != current.character_id
                         || saved.depth != current.depth
-                        || saved.name != current.name
-                        || saved.visible != current.visible
                         || saved.movie_clip != current.movie_clip
                 })
         {
@@ -473,6 +472,19 @@ impl Avm1RuntimeSnapshot {
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (saved, display_object) in self.display_tree.iter().zip(display_objects) {
+            let name = saved
+                .name
+                .as_ref()
+                .map(|name| {
+                    name.to_wstring()
+                        .map(|name| AvmString::new(mc, name))
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                })
+                .transpose()?;
+            let base = display_object.base();
+            let base_write = Gc::write(mc, base);
+            DisplayObjectBase::set_name_state(&base_write, name);
+            base.set_visible_state(saved.visible);
             display_object.base().set_matrix(saved.matrix.to_matrix());
             display_object.invalidate_cached_bitmap();
         }

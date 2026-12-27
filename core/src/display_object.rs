@@ -633,7 +633,17 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_name(this: &Write<Self>, name: AvmString<'gc>) {
-        unlock!(this, Self, name).set(Some(name));
+        Self::set_name_state(this, Some(name));
+    }
+
+    /// Restore a previously serialized optional name without a script context.
+    pub(crate) fn set_name_state(this: &Write<Self>, name: Option<AvmString<'gc>>) {
+        unlock!(this, Self, name).set(name);
+    }
+
+    /// Restore the raw visible flag; the caller is responsible for invalidating caches.
+    pub(crate) fn set_visible_state(&self, visible: bool) {
+        self.set_flag(DisplayObjectFlags::VISIBLE, visible);
     }
 
     fn filters(&self) -> Ref<'_, [Filter]> {
