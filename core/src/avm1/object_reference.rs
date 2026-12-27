@@ -1,11 +1,21 @@
 use super::{Activation, Object, object::ObjectWeak};
 use crate::{
     display_object::{DisplayObject, TDisplayObject, TDisplayObjectContainer},
+    player_state::{
+        NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateNodeCodec,
+        PlayerStateRestoreError, RestoredPlayerGraph, RuntimeNodeRecord, SnapshotString,
+    },
     string::{AvmString, WStr, WString},
 };
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::istr;
+use serde_json::json;
+
+use super::object::OBJECT_SNAPSHOT_TYPE_TAG;
+
+/// Stable archive tag for AVM1 movie-clip path references.
+pub(crate) const MOVIE_CLIP_REFERENCE_SNAPSHOT_TYPE_TAG: &str = "avm1.movie_clip_reference.v1";
 
 #[derive(Clone, Debug, Collect)]
 #[collect(no_drop)]
@@ -67,6 +77,35 @@ struct MovieClipReferenceData<'gc> {
 }
 
 impl<'gc> MovieClipReference<'gc> {
+    /// Serialize the path and cached weak edge as a typed graph node.
+    pub(crate) fn snapshot_node(
+        self,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<NodeId, PlayerStateGraphError> {
+        let (id, is_new) = graph.begin_node(self.0, MOVIE_CLIP_REFERENCE_SNAPSHOT_TYPE_TAG)?;
+        if !is_new {
+            return Ok(id);
+        }
+        let weak_refs = self
+            .0
+            .cached_object
+            .get()
+            .map(|object| object.snapshot_node_id(mc, graph))
+            .transpose()?
+            .flatten()
+            .into_iter()
+            .collect();
+        let path = SnapshotString::from_wstr(self.0.path.full_path.as_wstr());
+        graph.complete_node(
+            id,
+            json!({"path": {"wide": path.wide, "units": path.units}}),
+            Vec::new(),
+            weak_refs,
+        )?;
+        Ok(id)
+    }
+
     pub fn try_from_stage_object(
         activation: &mut Activation<'_, 'gc>,
         object: Object<'gc>,
@@ -205,5 +244,144 @@ impl<'gc> MovieClipReference<'gc> {
     /// Get the path used for this reference
     pub fn path(self) -> AvmString<'gc> {
         self.0.path.full_path
+    }
+}
+
+/// Codec for the AVM1 movie-clip reference wrapper.
+pub(crate) struct MovieClipReferenceSnapshotCodec;
+
+impl PlayerStateNodeCodec for MovieClipReferenceSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        MOVIE_CLIP_REFERENCE_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        let encoded_path = &payload["path"];
+        let wide = encoded_path["wide"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let units = encoded_path["units"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            .iter()
+            .map(|unit| {
+                unit.as_u64()
+                    .and_then(|unit| u16::try_from(unit).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let path = SnapshotString { wide, units }
+            .to_wstring()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let data = MovieClipReferenceData {
+            path: MovieClipPath::new_from_path(mc, path),
+            cached_object: None.into(),
+        };
+        Ok(Gc::erase(Gc::new(mc, data)))
+    }
+
+    fn restore_edges<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.strong_refs.is_empty() || record.weak_refs.len() > 1 {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let cached_object = if let Some(id) = record.weak_refs.first().copied() {
+            if graph.type_tag(id) != Some(OBJECT_SNAPSHOT_TYPE_TAG) {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            }
+            // SAFETY: the archive tag above guarantees this is an AVM1 object shell.
+            let object = unsafe { Object::from_snapshot_gc(graph.get_erased(id)?) };
+            Some(object.as_weak())
+        } else {
+            None
+        };
+        // SAFETY: this codec's allocator creates MovieClipReferenceData shells.
+        let reference = unsafe { Gc::cast::<MovieClipReferenceData<'gc>>(shell) };
+        let write = Gc::write(mc, reference);
+        gc_arena::barrier::field!(write, MovieClipReferenceData<'gc>, cached_object)
+            .unlock()
+            .set(cached_object);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::player_state::{
+        AvmRngState, PLAYER_STATE_HEADER_VERSION, PlayerStateGraphBuilder, PlayerStateHeader,
+        restore_player_state_graph,
+    };
+    use gc_arena::{Arena, RefLock, Rootable};
+    use ruffle_wstr::Units;
+
+    #[test]
+    fn movie_clip_reference_codec_preserves_path_at_utf16_boundary() {
+        let arena = Arena::<Rootable![Gc<'_, RefLock<Vec<Gc<'_, ()>>>>]>::new(|mc| {
+            Gc::new(mc, RefLock::new(Vec::new()))
+        });
+        arena.mutate(|mc, shell_roots| {
+            let path_units: &[u16] = &[
+                b'_' as u16,
+                b'l' as u16,
+                b'e' as u16,
+                b'v' as u16,
+                b'e' as u16,
+                b'l' as u16,
+                b'0' as u16,
+                b'.' as u16,
+                0xD800,
+                b'c' as u16,
+            ];
+            let path = WStr::from_units(Units::Wide(path_units));
+            let reference = MovieClipReference::from_path(mc, path);
+            let mut archive_writer = PlayerStateGraphBuilder::new(
+                "1".repeat(64),
+                PlayerStateHeader {
+                    version: PLAYER_STATE_HEADER_VERSION,
+                    frames_advanced_total: 3,
+                    current_frame: Some(2),
+                    frame_rate: 12.0,
+                    frame_accumulator_ms: 0.0,
+                    time_offset: 0,
+                    wall_clock_elapsed_ms: 0,
+                    forced_frame_rate: false,
+                    time_til_next_timer_ms: None,
+                    actions_since_timeout_check: 0,
+                    rng: AvmRngState::default(),
+                },
+            );
+            let id = reference.snapshot_node(mc, &mut archive_writer).unwrap();
+            archive_writer.add_root(id);
+            let archive = archive_writer.finish().unwrap();
+
+            let mut rooted_shells = shell_roots.borrow_mut(mc);
+            let restored = restore_player_state_graph(
+                &archive,
+                mc,
+                &mut rooted_shells,
+                &[&MovieClipReferenceSnapshotCodec],
+            )
+            .unwrap();
+            // SAFETY: the record was written and restored with this codec.
+            let restored_data = unsafe {
+                restored.resolve_typed::<MovieClipReferenceData<'_>>(
+                    id,
+                    MOVIE_CLIP_REFERENCE_SNAPSHOT_TYPE_TAG,
+                )
+            }
+            .unwrap();
+            let restored_reference = MovieClipReference(restored_data);
+            assert_eq!(restored_reference.path().as_wstr(), path);
+        });
     }
 }
