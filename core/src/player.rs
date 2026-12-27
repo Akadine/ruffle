@@ -2809,6 +2809,7 @@ impl Drop for Player {
 #[cfg(test)]
 mod player_state_tests {
     use super::*;
+    use crate::display_object::DisplayObjectBase;
 
     #[test]
     fn player_round_trips_rooted_avm1_object_subgraph() {
@@ -2859,10 +2860,14 @@ mod player_state_tests {
             tx: swf::Twips::new(120),
             ty: swf::Twips::new(-80),
         };
-        player.enter_arena_mut(|_, root, _| {
-            DisplayObject::Stage(root.stage)
-                .base()
-                .set_matrix(saved_stage_matrix);
+        player.enter_arena_mut(|mc, root, _| {
+            let stage = DisplayObject::Stage(root.stage);
+            stage.base().set_matrix(saved_stage_matrix);
+            stage.base().set_visible_state(false);
+            DisplayObjectBase::set_name_state(
+                &Gc::write(mc, stage.base()),
+                Some(AvmString::new_utf8(mc, "savedStage")),
+            );
         });
 
         let archive = player
@@ -2873,10 +2878,13 @@ mod player_state_tests {
 
         let encoded = archive.to_json().unwrap();
         let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
-        player.enter_arena_mut(|_, root, _| {
-            DisplayObject::Stage(root.stage)
+        player.enter_arena_mut(|mc, root, _| {
+            let stage = DisplayObject::Stage(root.stage);
+            stage
                 .base()
                 .set_matrix(ruffle_render::matrix::Matrix::IDENTITY);
+            stage.base().set_visible_state(true);
+            DisplayObjectBase::set_name_state(&Gc::write(mc, stage.base()), None);
         });
         let restored_handles = player
             .restore_avm1_object_archive(&decoded, &swf_hash)
@@ -2926,9 +2934,19 @@ mod player_state_tests {
         assert!(avm1_state.4);
         assert!(avm1_state.5);
         assert!(avm1_state.6);
-        let restored_stage_matrix =
-            player.enter_arena(|_, root, _| DisplayObject::Stage(root.stage).base().matrix());
-        assert_eq!(restored_stage_matrix, saved_stage_matrix);
+        let restored_stage_state = player.enter_arena(|_, root, _| {
+            let stage = DisplayObject::Stage(root.stage);
+            (
+                stage.base().matrix(),
+                stage.visible(),
+                stage
+                    .name()
+                    .is_some_and(|name| name.to_utf8_lossy() == "savedStage"),
+            )
+        });
+        assert_eq!(restored_stage_state.0, saved_stage_matrix);
+        assert!(!restored_stage_state.1);
+        assert!(restored_stage_state.2);
     }
 }
 

@@ -71,9 +71,9 @@ capture newly added own bindings in both AVM1 global environments, but not
 changes or deletions of baseline Playerglobal properties. The active clip list,
 is serialized as display-list child-index paths and restored against the current
 display tree; a per-node manifest records character/depth/name/visibility,
-matrix, and MovieClip playhead state. Restore reapplies matrices and rejects
-layout/name/visibility/playhead mismatches. It does not allocate or reconnect
-display children yet. Other display/AVM2/runtime roots and complete Player
+matrix, and MovieClip playhead state. Restore reapplies name/visibility/matrix
+properties and rejects topology/depth/playhead mismatches. It does not allocate
+or reconnect display children yet. Other display/AVM2/runtime roots and complete Player
 reattachment remain outstanding. Route files retain
 the SWF hash, route
 frame cursor, both playheads, requested route-time cursor, and the state-changing
