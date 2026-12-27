@@ -30,6 +30,9 @@
 //! * `routeSlot` (slot 1–6) and `saveRoute` -> a portable probe route checkpoint in the
 //!   selected slot. `--routeFile` reloads that route by replaying its command prefix;
 //!   this is separate from runtime state serialization and does not modify Ruffle Desktop.
+//! * `stateSlot`, `saveState`, `restore`, and startup `--stateFile` -> partial AVM1 Player
+//!   archives. Replies say `partial: true`; the display tree must match, startup warms frame
+//!   1, and dynamic display-child allocation is not implemented yet.
 //!
 //! Trace lines still honour the checkout's env gates (`RUFFLE_TRACE_AVM1`, `RUFFLE_TRACE_DISPLAY`),
 //! so a run sets the env for the lines it wants and the `trace` steps for when to open the gate.
@@ -43,6 +46,7 @@ use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, Phys
 use ruffle_core::focus_tracker::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
 use ruffle_core::BoundsMode;
 use ruffle_core::logger;
+use ruffle_core::player_state::PlayerStateArchive;
 use ruffle_core::tag_utils::movie_from_path;
 use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
 use ruffle_core::{FloatDuration, PlayerBuilder};
@@ -508,11 +512,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(root.join("debug-tmp/json/worker.json"));
     let mut routeFilePath: Option<PathBuf> = None;
     let mut routeDirectory = root.join("debug-tmp/route-checkpoints/ruffle");
+    let mut stateFilePath: Option<PathBuf> = None;
+    let mut stateDirectory = root.join("debug-tmp/state-checkpoints/ruffle");
     while let Some(option) = args.next() {
         if option == "--routeFile" {
             routeFilePath = Some(PathBuf::from(args.next().ok_or("--routeFile requires a path")?));
         } else if option == "--routeDir" {
             routeDirectory = PathBuf::from(args.next().ok_or("--routeDir requires a path")?);
+        } else if option == "--stateFile" {
+            stateFilePath = Some(PathBuf::from(args.next().ok_or("--stateFile requires a path")?));
+        } else if option == "--stateDir" {
+            stateDirectory = PathBuf::from(args.next().ok_or("--stateDir requires a path")?);
         } else {
             return Err(format!("unknown worker option: {}", option.to_string_lossy()).into());
         }
@@ -587,6 +597,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stageHeight,
         swBackendScaleFactor,
     ));
+    if stateFilePath.is_some() && checkpoint.is_some() {
+        return Err("--stateFile and --routeFile cannot be combined".into());
+    }
     // Autoplay only sets the run state: a real player displays frame 1 at load, while an
     // unprimed headless worker runs frame 1 on the FIRST tick, trailing every playhead by
     // one frame against the native worker's warmed first frame. Run frame 1 once here —
@@ -599,6 +612,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // the executor drives them, so release, drive, and re-acquire around the run.
         executor.run();
         player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+    }
+    if let Some(path) = &stateFilePath {
+        let path = if path.is_absolute() { path.clone() } else { root.join(path) };
+        if std::fs::metadata(&path)?.len() > 20 * 1024 * 1024 {
+            return Err("player state archive is too large".into());
+        }
+        let text = read_to_string(path)?;
+        let archive = PlayerStateArchive::from_json(text.as_bytes())?;
+        player.set_is_playing(false);
+        player.restore_avm1_runtime_archive(&archive, &swfSha256)?;
+        player.render();
     }
     let mut routeHistory: Vec<Value> = checkpoint
         .as_ref()
@@ -613,6 +637,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|state| state["slot"].as_i64())
         .filter(|slot| (1..=6).contains(slot))
         .unwrap_or(1);
+    let mut selectedStateSlot = 1i64;
     if let Some(state) = &checkpoint {
         for command in &routeHistory {
             let name = command["command"].as_str().unwrap_or("");
@@ -779,11 +804,110 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        if name == "saveState" || name == "stateSlot" {
+        if name == "stateSlot" {
+            let slot = command["slot"].as_i64().unwrap_or(0);
+            if !(1..=6).contains(&slot) {
+                println!("{}", json!({"type":"error", "message":"state slot must be between 1 and 6"}));
+            } else {
+                selectedStateSlot = slot;
+                println!("{}", json!({"type":"state-slot", "slot":selectedStateSlot}));
+            }
+            continue;
+        }
+
+        if name == "saveState" {
+            let movie_name = PathBuf::from(swf_rel)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("movie.swf")
+                .to_owned();
+            let mut path = command["path"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                stateDirectory.join(format!("{movie_name}.{selectedStateSlot}.sav"))
+            });
+            if !path.is_absolute() {
+                path = root.join(path);
+            }
+            if let Some(parent) = path.parent() {
+                if let Err(error) = create_dir_all(parent) {
+                    println!("{}", json!({"type":"error", "message":error.to_string()}));
+                    continue;
+                }
+            }
+            let previously_playing = player.is_playing();
+            player.set_is_playing(false);
+            let archive = player.snapshot_avm1_runtime_archive(&swfSha256);
+            player.set_is_playing(previously_playing);
+            let archive = match archive {
+                Ok(archive) => archive,
+                Err(error) => {
+                    println!("{}", json!({"type":"error", "message":error.to_string()}));
+                    continue;
+                }
+            };
+            let payload = match archive.to_json() {
+                Ok(payload) if payload.len() <= 20 * 1024 * 1024 => payload,
+                Ok(_) => {
+                    println!("{}", json!({"type":"error", "message":"player state archive is too large"}));
+                    continue;
+                }
+                Err(error) => {
+                    println!("{}", json!({"type":"error", "message":error.to_string()}));
+                    continue;
+                }
+            };
+            if let Err(error) = write(&path, &payload) {
+                println!("{}", json!({"type":"error", "message":error.to_string()}));
+                continue;
+            }
             println!("{}", json!({
-                "type":"error",
-                "message":"Ruffle Player runtime state serialization is not implemented; use routeSlot/saveRoute only for probe replay"
+                "type":"state-saved",
+                "path":path.to_string_lossy(),
+                "slot":selectedStateSlot,
+                "tick":player.current_frame(),
+                "partial":true,
             }));
+            continue;
+        }
+
+        if name == "restore" {
+            let Some(path) = command["path"].as_str().map(PathBuf::from) else {
+                println!("{}", json!({"type":"error", "message":"restore requires a path"}));
+                continue;
+            };
+            let path = if path.is_absolute() { path } else { root.join(path) };
+            let text = match read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    println!("{}", json!({"type":"error", "message":error.to_string()}));
+                    continue;
+                }
+            };
+            if text.len() > 20 * 1024 * 1024 {
+                println!("{}", json!({"type":"error", "message":"player state archive is too large"}));
+                continue;
+            }
+            let archive = match PlayerStateArchive::from_json(text.as_bytes()) {
+                Ok(archive) => archive,
+                Err(error) => {
+                    println!("{}", json!({"type":"error", "message":error.to_string()}));
+                    continue;
+                }
+            };
+            let previously_playing = player.is_playing();
+            player.set_is_playing(false);
+            if let Err(error) = player.restore_avm1_runtime_archive(&archive, &swfSha256) {
+                player.set_is_playing(previously_playing);
+                println!("{}", json!({"type":"error", "message":error.to_string()}));
+                continue;
+            }
+            player.render();
+            println!("{}", json!({"type":"restored", "tick":player.current_frame(), "partial":true}));
+            println!("{}", json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
+            emitFrame(&framePath);
             continue;
         }
 

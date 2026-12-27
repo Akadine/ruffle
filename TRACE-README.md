@@ -47,41 +47,11 @@ directories. These replay files are not runtime save states. Pass Ruffle's file
 back as `--ruffle-route-file` and NSR's matching file as `--route-file` to
 resume a side-by-side route.
 
-The full-runtime `Player` serializer API is not implemented yet. Core now has a
-versioned scalar header (frame cursor, scheduler/timer values, AVM RNG state,
-and wall-clock elapsed time), a stable GC NodeId interner, and a validated
-JSON archive envelope with roots plus typed node records and separate
-strong/weak edges. Its graph builder emits placeholders before recursive field
-visits, supporting cycles without raw memory copies. A generic two-pass restore
-path allocates all typed shells before resolving edges and requires the caller
-to retain temporary shells in a GC-rooted vector. The first production adapter
-now snapshots/restores AVM1 `MovieClipReference` paths as exact narrow/wide
-code units, including an optional cached weak object edge; its test covers an
-unpaired UTF-16 surrogate. AVM1 values now have a record codec for exact number
-bits, strings, and object/MovieClip node references. Full AVM1 object/property,
-plain AVM1 script objects now capture ordered properties, attributes,
-interfaces, watchers, and cyclic object references. Native AVM1 wrappers and
-AVM2/display/runtime graph coverage plus Player integration remain absent, and
-the worker rejects `saveState` rather than writing a misleading partial
-snapshot. `Player` now has scoped AVM1 object-subgraph capture/restore APIs;
-they use the Player arena, temporary traced restore shells, the Player's
-`DynamicRootSet`, and a JSON archive round-trip test. The archive also carries
-AVM1 stack/register/constant-pool values and interpreter scalar flags. It does
-captures added, modified, and deleted own bindings in both AVM1 global
-environments. The active clip list,
-is serialized as display-list child-index paths and restored against the current
-display tree; a per-node manifest records character/depth/name/visibility,
-matrix, and MovieClip playhead state. Restore reapplies name/visibility/matrix
-properties and rejects topology/depth/playhead mismatches. It does not allocate
-or reconnect display children yet. Other display/AVM2/runtime roots and complete Player
-reattachment remain outstanding. Route files retain
-the SWF hash, route
-frame cursor, both playheads, requested route-time cursor, and the state-changing
-`frame`/`tick`/`input` command prefix. Loading reconstructs the headless player
-by replaying that prefix; this avoids hand-replaying the route but is not an
-instant in-memory snapshot. `wallClockMs` is requested route time, not host
-elapsed time or an exact AVM1 `GetTimer` snapshot.
+Core has a versioned scalar header (frame cursor, scheduler/timer values, AVM RNG state, and wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with typed node records and separate strong/weak edges. A generic two-pass restore allocates typed shells before resolving edges. Production codecs cover AVM1 `MovieClipReference`, AVM1 values, and plain AVM1 script objects (ordered properties, attributes, interfaces, watchers, and cycles); native wrappers and AVM2 nodes remain unsupported.
 
+`Player` exposes scoped AVM1 object-subgraph APIs and partial `snapshot_avm1_runtime_archive`/`restore_avm1_runtime_archive` APIs. Archives carry AVM1 stack/register/constant-pool values, interpreter scalar flags, and added/modified/deleted bindings in both AVM1 global environments. The active clip list is recorded as child-index paths with a manifest of character, depth, name/visibility, matrix, and MovieClip playhead state. Restore reapplies name/visibility/matrix values and rejects topology/depth/playhead mismatches; it does not allocate or reconnect children.
+
+The headless worker now supports `stateSlot`, `saveState`, `restore`, and `--stateFile`. Replies mark these archives `partial:true`: startup warms frame 1 and restore requires the saved display tree to match. Dynamic display trees cannot yet be restored into a fresh SWF, so this is not the no-frame fast checkpoint workflow or a full-runtime save. Other display/AVM2/runtime roots and complete Player reattachment remain outstanding. Route files retain the SWF hash, route frame cursor, both playheads, requested route-time cursor, and the state-changing `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player by replaying that prefix; this avoids hand-replaying the route but is not an instant in-memory snapshot. `wallClockMs` is requested route time, not host elapsed time or an exact AVM1 `GetTimer` snapshot.
 ## AVM1 stage quality
 
 The debug worker publishes `avm1.player.quality_samples` from the current stage

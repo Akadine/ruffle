@@ -325,7 +325,7 @@ impl PlayerStateArchive {
                 return Err(PlayerStateArchiveError::InvalidNodeTypeTag);
             }
         }
-        if self.root_nodes.is_empty() {
+        if self.root_nodes.is_empty() && !(self.avm1_runtime.is_some() && self.nodes.is_empty()) {
             return Err(PlayerStateArchiveError::MissingRoot);
         }
         if self.root_nodes.iter().any(|root| !node_ids.contains(root)) {

@@ -2275,6 +2275,72 @@ impl Player {
         })
     }
 
+    /// Capture the currently supported Player-owned AVM1/runtime roots.
+    ///
+    /// Display children are represented by a matching-tree manifest, not yet
+    /// allocated as portable nodes; this archive is therefore not a full save.
+    pub fn snapshot_avm1_runtime_archive(
+        &self,
+        swf_sha256: &str,
+    ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
+        let header = self.snapshot_state_header()?;
+        self.enter_arena(|mc, root, _| {
+            let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
+            let runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
+                &root.avm1,
+                DisplayObject::Stage(root.stage),
+                mc,
+                &mut graph,
+            )?;
+            for id in runtime.root_node_ids() {
+                graph.add_root(id);
+            }
+            graph.set_avm1_runtime(runtime);
+            graph.finish().map_err(Into::into)
+        })
+    }
+
+    /// Restore a supported AVM1/runtime archive into this Player.
+    pub fn restore_avm1_runtime_archive(
+        &mut self,
+        archive: &PlayerStateArchive,
+        swf_sha256: &str,
+    ) -> Result<(), PlayerStateOperationError> {
+        if self.frame_phase != FramePhase::Idle {
+            return Err(PlayerStateHeaderError::NotAtFrameBoundary.into());
+        }
+        if self.is_playing() {
+            return Err(PlayerStateHeaderError::NotPaused.into());
+        }
+        archive.validate_swf(swf_sha256)?;
+        if archive.avm1_runtime.is_none() {
+            return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
+        }
+
+        self.enter_arena_mut(|mc, root, _| {
+            root.restore_shells.clear();
+            let result = (|| {
+                let codecs = crate::avm1::player_state_node_codecs();
+                let codec_refs = codecs
+                    .iter()
+                    .map(|codec| codec.as_ref())
+                    .collect::<Vec<_>>();
+                let graph =
+                    restore_player_state_graph(archive, mc, &mut root.restore_shells, &codec_refs)?;
+                archive
+                    .avm1_runtime
+                    .as_ref()
+                    .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
+                    .restore_into(&mut root.avm1, DisplayObject::Stage(root.stage), mc, &graph)?;
+                Ok::<_, PlayerStateOperationError>(())
+            })();
+            root.restore_shells.clear();
+            result
+        })?;
+        self.restore_state_header(&archive.header)?;
+        Ok(())
+    }
+
     /// Restore a script-object graph into this Player's arena and return handles
     /// rooted by its `DynamicRootSet`. A later Player adapter must attach those
     /// roots to globals/display/runtime state before claiming a full Player save.
@@ -2810,6 +2876,22 @@ impl Drop for Player {
 mod player_state_tests {
     use super::*;
     use crate::display_object::DisplayObjectBase;
+
+    #[test]
+    fn player_round_trips_runtime_archive_without_gc_nodes() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let swf_hash = "b".repeat(64);
+
+        let archive = player.snapshot_avm1_runtime_archive(&swf_hash).unwrap();
+        assert!(archive.root_nodes.is_empty());
+        assert!(archive.nodes.is_empty());
+        let encoded = archive.to_json().unwrap();
+        let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
+        player
+            .restore_avm1_runtime_archive(&decoded, &swf_hash)
+            .unwrap();
+    }
 
     #[test]
     fn player_round_trips_rooted_avm1_object_subgraph() {
