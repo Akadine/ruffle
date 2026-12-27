@@ -188,6 +188,80 @@ struct Avm1GlobalBindingSnapshot {
     attributes: u16,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct DisplayTreeNodeSnapshot {
+    path: Vec<u32>,
+    character_id: String,
+    depth: String,
+    name: Option<SnapshotString>,
+    visible: bool,
+    transform: String,
+    movie_clip: Option<MovieClipTimelineSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct MovieClipTimelineSnapshot {
+    current_frame: u16,
+    frames_loaded: i32,
+    playing: bool,
+}
+
+fn snapshot_display_tree(
+    stage: DisplayObject<'_>,
+) -> Result<Vec<DisplayTreeNodeSnapshot>, PlayerStateGraphError> {
+    fn walk<'gc>(
+        display_object: DisplayObject<'gc>,
+        path: &mut Vec<u32>,
+        seen: &mut Vec<DisplayObject<'gc>>,
+        result: &mut Vec<DisplayTreeNodeSnapshot>,
+    ) -> Result<(), PlayerStateGraphError> {
+        if path.len() > 512
+            || seen
+                .iter()
+                .any(|seen| DisplayObject::ptr_eq(*seen, display_object))
+        {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        seen.push(display_object);
+        let movie_clip = display_object
+            .as_movie_clip()
+            .map(|clip| MovieClipTimelineSnapshot {
+                current_frame: clip.current_frame(),
+                frames_loaded: clip.frames_loaded(),
+                playing: clip.playing(),
+            });
+        result.push(DisplayTreeNodeSnapshot {
+            path: path.clone(),
+            character_id: format!("{:?}", display_object.id()),
+            depth: format!("{:?}", display_object.depth()),
+            name: display_object
+                .name()
+                .map(|name| SnapshotString::from_wstr(name.as_wstr())),
+            visible: display_object.visible(),
+            transform: format!("{:?}", display_object.base().matrix()),
+            movie_clip,
+        });
+        if let Some(container) = display_object.as_container() {
+            for (index, child) in container.iter_render_list().enumerate() {
+                path.push(
+                    u32::try_from(index)
+                        .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?,
+                );
+                walk(child, path, seen, result)?;
+                path.pop();
+            }
+        }
+        seen.pop();
+        Ok(())
+    }
+
+    let mut result = Vec::new();
+    walk(stage, &mut Vec::new(), &mut Vec::new(), &mut result)?;
+    Ok(result)
+}
+
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct Avm1<'gc> {
@@ -259,6 +333,8 @@ pub struct Avm1RuntimeSnapshot {
     constant_pool: Vec<Avm1ValueSnapshot>,
     global_case_sensitive: Vec<Avm1GlobalBindingSnapshot>,
     global_case_insensitive: Vec<Avm1GlobalBindingSnapshot>,
+    /// Structural/timeline manifest required to safely resolve clip paths.
+    display_tree: Vec<DisplayTreeNodeSnapshot>,
     /// Display-list child-index paths in AVM1 execution order.
     clip_exec_paths: Vec<Vec<u32>>,
     halted: bool,
@@ -296,6 +372,7 @@ impl Avm1RuntimeSnapshot {
                 .collect::<Result<_, _>>()?,
             global_case_sensitive: avm1.env_case_sensitive.snapshot_user_globals(mc, graph)?,
             global_case_insensitive: avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?,
+            display_tree: snapshot_display_tree(stage)?,
             clip_exec_paths: snapshot_clip_exec_paths(avm1, stage)?,
             halted: avm1.halted,
             max_recursion_depth: avm1.max_recursion_depth,
@@ -334,6 +411,11 @@ impl Avm1RuntimeSnapshot {
         mc: &Mutation<'gc>,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Result<(), PlayerStateRestoreError> {
+        let current_tree = snapshot_display_tree(stage)
+            .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        if self.display_tree != current_tree {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+        }
         let stack = self
             .stack
             .iter()
