@@ -2812,6 +2812,33 @@ mod player_state_tests {
             *root.avm1.get_register_mut(2).unwrap() = Value::Object(object);
             root.avm1
                 .set_constant_pool(Gc::new(mc, vec![Value::Number(99.0)]));
+            root.avm1
+                .global_scope(8)
+                .locals_cell()
+                .set_snapshot_property(
+                    mc,
+                    AvmString::new_utf8(mc, "checkpointValue"),
+                    Value::Number(321.0),
+                    Attribute::empty(),
+                );
+            root.avm1
+                .global_scope(8)
+                .locals_cell()
+                .set_snapshot_property(
+                    mc,
+                    AvmString::new_utf8(mc, "checkpointObject"),
+                    Value::Object(object),
+                    Attribute::empty(),
+                );
+            root.avm1
+                .global_scope(6)
+                .locals_cell()
+                .set_snapshot_property(
+                    mc,
+                    AvmString::new_utf8(mc, "legacyValue"),
+                    Value::Number(654.0),
+                    Attribute::empty(),
+                );
             ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, object)
         });
         let swf_hash = "a".repeat(64);
@@ -2832,7 +2859,7 @@ mod player_state_tests {
             .snapshot_avm1_object_archive(&restored_handles[0], &swf_hash)
             .unwrap();
         assert_eq!(archive.nodes, restored_archive.nodes);
-        let avm1_state = player.enter_arena(|_, root, _| {
+        let avm1_state = player.enter_arena(|mc, root, _| {
             let restored_object = restored_handles[0].fetch_from_root_set(&root.dynamic_root);
             let register_keeps_object = matches!(
                 root.avm1.get_register(2),
@@ -2846,12 +2873,32 @@ mod player_state_tests {
                     .constant_pool()
                     .first()
                     .is_some_and(|value| matches!(value, Value::Number(99.0))),
+                root.avm1
+                    .global_scope(8)
+                    .locals_cell()
+                    .get_snapshot_property(AvmString::new_utf8(mc, "checkpointValue"))
+                    .is_some_and(|value| matches!(value, Value::Number(321.0))),
+                matches!(
+                    root.avm1
+                        .global_scope(8)
+                        .locals_cell()
+                        .get_snapshot_property(AvmString::new_utf8(mc, "checkpointObject")),
+                    Some(Value::Object(object)) if Object::ptr_eq(object, restored_object)
+                ),
+                root.avm1
+                    .global_scope(6)
+                    .locals_cell()
+                    .get_snapshot_property(AvmString::new_utf8(mc, "legacyValue"))
+                    .is_some_and(|value| matches!(value, Value::Number(654.0))),
             )
         });
         assert_eq!(avm1_state.0, 1);
         assert!(avm1_state.1);
         assert!(avm1_state.2);
         assert!(avm1_state.3);
+        assert!(avm1_state.4);
+        assert!(avm1_state.5);
+        assert!(avm1_state.6);
     }
 }
 
