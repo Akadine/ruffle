@@ -36,6 +36,25 @@ current local frame, and `startedAt` frame of the stream being stopped. Root
 streams use owner ID zero. These records expose stream restart behavior even
 when the headless worker has no audible output.
 
+## Headless probe route checkpoints (not runtime saves)
+
+`core/examples/avm1_debug_worker` implements checkpoint slots for route files;
+these save a replay prefix, not the live `Player` runtime. The Ruffle Desktop
+menu is unchanged. The shared
+`probe_runner.py` sends one canonical route checkpoint to both workers, which
+write `<movie-file>.<slot>.route.json` into separate engine-specific route
+directories. These replay files are not runtime save states. Pass Ruffle's file
+back as `--ruffle-route-file` and NSR's matching file as `--route-file` to
+resume a side-by-side route.
+
+The full-runtime `Player` serializer API is not implemented yet. Route files
+retain the SWF hash,
+route frame cursor, both playheads, requested route-time cursor, and the
+state-changing `frame`/`tick`/`input` command prefix. Loading reconstructs the
+headless player by replaying that prefix; this avoids hand-replaying the route
+but is not an instant in-memory snapshot. `wallClockMs` is requested route time,
+not host elapsed time or an exact AVM1 `GetTimer` snapshot.
+
 ## AVM1 stage quality
 
 The debug worker publishes `avm1.player.quality_samples` from the current stage

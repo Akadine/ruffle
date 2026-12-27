@@ -27,6 +27,9 @@
 //!   worker; matrix coefficients are still not emitted.
 //! * `trace` (what opcodes|display, on) -> `{"type":"traced"}`, the gate a probe script's
 //!   opcode-trace steps drive; `quit` -> `{"type":"bye"}`.
+//! * `routeSlot` (slot 1–6) and `saveRoute` -> a portable probe route checkpoint in the
+//!   selected slot. `--routeFile` reloads that route by replaying its command prefix;
+//!   this is separate from runtime state serialization and does not modify Ruffle Desktop.
 //!
 //! Trace lines still honour the checkout's env gates (`RUFFLE_TRACE_AVM1`, `RUFFLE_TRACE_DISPLAY`),
 //! so a run sets the env for the lines it wants and the `trace` steps for when to open the gate.
@@ -44,8 +47,9 @@ use ruffle_core::tag_utils::movie_from_path;
 use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
 use ruffle_core::{FloatDuration, PlayerBuilder};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::read_to_string;
+use std::fs::{create_dir_all, read_to_string, write};
 use std::io::{stdin, BufRead, Write};
 use std::path::PathBuf;
 use ruffle_render::backend::ViewportDimensions;
@@ -502,11 +506,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: avm1_debug_worker [run-root] [absolute-worker.json]")?;
     let workerPath = args.next().map(PathBuf::from)
         .unwrap_or(root.join("debug-tmp/json/worker.json"));
+    let mut routeFilePath: Option<PathBuf> = None;
+    let mut routeDirectory = root.join("debug-tmp/route-checkpoints/ruffle");
+    while let Some(option) = args.next() {
+        if option == "--routeFile" {
+            routeFilePath = Some(PathBuf::from(args.next().ok_or("--routeFile requires a path")?));
+        } else if option == "--routeDir" {
+            routeDirectory = PathBuf::from(args.next().ok_or("--routeDir requires a path")?);
+        } else {
+            return Err(format!("unknown worker option: {}", option.to_string_lossy()).into());
+        }
+    }
     let scratch = std::path::Path::parent(workerPath.as_path()).unwrap_or(workerPath.as_path()).to_path_buf(); // dir of the config
 
     let worker = read_json(workerPath);
     let swf_rel = worker.get("swf").unwrap_or(&Value::Null).as_str().unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
     let moviePath = root.join(swf_rel);
+    let movieBytes = std::fs::read(&moviePath)?;
+    let swfSha256 = format!("{:x}", Sha256::digest(&movieBytes));
+    let checkpoint = if let Some(path) = &routeFilePath {
+        let path = if path.is_absolute() { path.clone() } else { root.join(path) };
+        if std::fs::metadata(&path)?.len() > 20 * 1024 * 1024 {
+            return Err("probe route is too large".into());
+        }
+        let text = read_to_string(&path)?;
+        let value: Value = serde_json::from_str(&text)?;
+        if value["format"] != "NativeSwfRunner.probe-route" ||
+           value["version"].as_i64() != Some(1) || value["swf"].as_str() != Some(swf_rel) ||
+           value["swfSha256"].as_str() != Some(swfSha256.as_str()) ||
+           !value["commands"].is_array() || value["commands"].as_array().unwrap().len() > 1_000_000 {
+            return Err("invalid or mismatched probe route".into());
+        }
+        Some(value)
+    } else {
+        None
+    };
     // Relative GetURL level loads need a navigator with a base path: the default
     // NullNavigatorBackend has an empty relative_base_path, so a bare "level2.swf" fails
     // Url::parse and the loader errors (core/src/loader.rs:698 resolve_url -> load_error_swf).
@@ -566,6 +600,97 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         executor.run();
         player = playerArc.lock().map_err(|_| "player lock poisoned")?;
     }
+    let mut routeHistory: Vec<Value> = checkpoint
+        .as_ref()
+        .and_then(|state| state["commands"].as_array().cloned())
+        .unwrap_or_default();
+    let mut routeElapsedMs = checkpoint
+        .as_ref()
+        .and_then(|state| state["wallClockMs"].as_f64())
+        .unwrap_or(0.0);
+    let mut selectedRouteSlot = checkpoint
+        .as_ref()
+        .and_then(|state| state["slot"].as_i64())
+        .filter(|slot| (1..=6).contains(slot))
+        .unwrap_or(1);
+    if let Some(state) = &checkpoint {
+        for command in &routeHistory {
+            let name = command["command"].as_str().unwrap_or("");
+            if name == "frame" {
+                let rate = player.frame_rate();
+                if rate > 0.0 && player.is_playing() {
+                    let (accumulator_ms, _time_offset, _max_frames) = player.frame_scheduler_state();
+                    let step_ms = (1000.0 / rate - accumulator_ms).max(0.0);
+                    player.tick(FloatDuration::from_millis(step_ms));
+                    drop(player);
+                    executor.run();
+                    player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+                }
+            } else if name == "tick" {
+                let seconds = command["seconds"].as_f64().unwrap_or(0.0);
+                player.tick(FloatDuration::from_millis(seconds * 1000.0));
+                drop(player);
+                executor.run();
+                player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+            } else if name == "input" {
+                let event = command["event"].as_str().unwrap_or("");
+                let x = command["x"].as_f64().unwrap_or(0.0) * swBackendScaleFactor;
+                let y = command["y"].as_f64().unwrap_or(0.0) * swBackendScaleFactor;
+                let pressed = command["pressed"].as_bool().unwrap_or(false);
+                let runs_actions = if event == "mousemove" {
+                    player.handle_event(PlayerEvent::MouseMove { x, y });
+                    false
+                } else if event == "mouse" {
+                    if pressed {
+                        player.handle_event(PlayerEvent::MouseDown {
+                            x, y, button: MouseButton::Left, index: None,
+                        });
+                    } else {
+                        player.handle_event(PlayerEvent::MouseUp {
+                            x, y, button: MouseButton::Left,
+                        });
+                    }
+                    true
+                } else if event.starts_with("key:") {
+                    let (descriptor, text) = probe_key_descriptor(&event[4..]);
+                    if pressed {
+                        player.handle_event(PlayerEvent::KeyDown { key: descriptor });
+                    } else {
+                        player.handle_event(PlayerEvent::KeyUp { key: descriptor });
+                    }
+                    if command["textinput"].as_bool().unwrap_or(text.is_some()) {
+                        if let Some(codepoint) = text {
+                            player.handle_event(PlayerEvent::TextInput { codepoint });
+                        }
+                    }
+                    true
+                } else {
+                    return Err(format!("unsupported checkpoint input event: {event}").into());
+                };
+                if runs_actions {
+                    player.tick(FloatDuration::from_secs(0.0));
+                    drop(player);
+                    executor.run();
+                    player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+                }
+            } else {
+                return Err(format!("unsupported checkpoint command: {name}").into());
+            }
+        }
+        let playheadFrame = state["playheadFrame"]["ruffle"]
+            .as_str()
+            .or_else(|| state["playheadFrame"].as_str());
+        let simulationFrameSequence = state["simulationFrameSequence"]["ruffle"]
+            .as_str()
+            .or_else(|| state["simulationFrameSequence"].as_str());
+        if playheadFrame.and_then(|value| value.parse::<u16>().ok())
+            != player.current_frame().or(Some(0)) ||
+           simulationFrameSequence
+               .and_then(|value| value.parse::<u64>().ok())
+               != Some(player.frames_advanced_total().saturating_sub(1)) {
+            return Err("probe checkpoint replay did not reach its recorded frame".into());
+        }
+    }
     println!("READY");
 
     // The probe script drives commands on stdin; every reply is one JSON line on stdout.
@@ -588,11 +713,94 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
+        if name == "routeSlot" {
+            let slot = command["slot"].as_i64().unwrap_or(0);
+            if !(1..=6).contains(&slot) {
+                println!("{}", json!({"type":"error", "message":"route slot must be between 1 and 6"}));
+            } else {
+                selectedRouteSlot = slot;
+                println!("{}", json!({"type":"route-slot", "slot":selectedRouteSlot}));
+            }
+            continue;
+        }
+
+        if name == "saveRoute" {
+            let movie_name = PathBuf::from(swf_rel)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("movie.swf")
+                .to_owned();
+            let mut path = command["path"].as_str().map(PathBuf::from).unwrap_or_else(|| {
+                routeDirectory.join(format!("{movie_name}.{selectedRouteSlot}.route.json"))
+            });
+            if !path.is_absolute() {
+                path = root.join(path);
+            }
+            if let Some(parent) = path.parent() {
+                create_dir_all(parent)?;
+            }
+            let payload = if let Some(text) = command["checkpointJson"].as_str() {
+                let route: Value = serde_json::from_str(text)?;
+                if route["format"] != "NativeSwfRunner.probe-route" ||
+                   route["version"].as_i64() != Some(1) ||
+                   route["swf"].as_str() != Some(swf_rel) ||
+                   route["swfSha256"].as_str() != Some(swfSha256.as_str()) {
+                    println!("{}", json!({"type":"error", "message":"invalid portable probe route"}));
+                    continue;
+                }
+                text.to_string()
+            } else {
+                serde_json::to_string(&json!({
+                    "format":"NativeSwfRunner.probe-route",
+                    "version":1,
+                    "swf":swf_rel,
+                    "swfSha256":swfSha256,
+                    "slot":selectedRouteSlot,
+                    "frame":player.frames_advanced_total().saturating_sub(1).to_string(),
+                    "playheadFrame":player.current_frame().unwrap_or(0).to_string(),
+                    "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1).to_string(),
+                    "wallClockMs":routeElapsedMs,
+                    "commands":routeHistory.clone(),
+                }))? + "\n"
+            };
+            if payload.len() > 20 * 1024 * 1024 {
+                println!("{}", json!({"type":"error", "message":"probe route is too large"}));
+                continue;
+            }
+            write(&path, payload.as_bytes())?;
+            println!("{}", json!({
+                "type":"route-saved",
+                "path":path.to_string_lossy(),
+                "slot":selectedRouteSlot,
+                "tick":player.current_frame(),
+                "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1),
+                "wallClockMs":routeElapsedMs,
+            }));
+            continue;
+        }
+
+        if name == "saveState" || name == "stateSlot" {
+            println!("{}", json!({
+                "type":"error",
+                "message":"Ruffle Player runtime state serialization is not implemented; use routeSlot/saveRoute only for probe replay"
+            }));
+            continue;
+        }
+
+        if name == "frame" || name == "tick" || name == "input" {
+            routeHistory.push(command.clone());
+            if name == "frame" && player.frame_rate() > 0.0 {
+                routeElapsedMs += 1000.0 / player.frame_rate();
+            } else if name == "tick" {
+                routeElapsedMs += command["seconds"].as_f64().unwrap_or(0.0).max(0.0) * 1000.0;
+            }
+        }
+
         if name == "negotiate" {
             println!("{}", json!({"type":"negotiated", "frames":"png-binary"}));
             // `negotiate` warms one frame, and its bytes come first, matching the native worker.
             player.render();
-            println!("{}", json!({"type":"frame", "tick":player.current_frame()}));
+            println!("{}", json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
             emitFrame(&framePath);
             continue;
         }
@@ -608,7 +816,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // the executor drives them, so release, drive, and re-acquire around the run.
         executor.run();
         player = playerArc.lock().map_err(|_| "player lock poisoned")?;
-            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total()}));
+            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
             continue;
         }
 
@@ -627,14 +835,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 executor.run();
                 player = playerArc.lock().map_err(|_| "player lock poisoned")?;
             }
-            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total()}));
+            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
             continue;
         }
 
         if name == "render" {
             // The virtual surface rasterized the stage into `framePath`; stream it back.
             player.render();
-            println!("{}", json!({"type":"frame", "tick":player.current_frame()}));
+            println!("{}", json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
             emitFrame(&framePath);
             continue;
         }
@@ -685,7 +893,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             scalars.push(("avm1.player.frame_rate".to_string(), frame_rate));
             scalars.push((
                 "avm1.player.frames_advanced_total".to_string(),
-                player.frames_advanced_total() as f64,
+                player.frames_advanced_total().saturating_sub(1) as f64,
             ));
             let (accumulator_ms, time_offset_ms, max_frames_per_tick) =
                 player.frame_scheduler_state();
@@ -767,8 +975,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // A printable host key also produces text input, which is how the
                 // reference derives the case-sensitive ASCII `keyPress` code
                 // (`ButtonKeyCode::from_input_event`, core/src/events.rs:822).
-                if let Some(codepoint) = text {
-                    player.handle_event(PlayerEvent::TextInput { codepoint });
+                if command["textinput"].as_bool().unwrap_or(text.is_some()) {
+                    if let Some(codepoint) = text {
+                        player.handle_event(PlayerEvent::TextInput { codepoint });
+                    }
                 }
 
                 // Adobe runs a keyPress handler's action list after the state change.

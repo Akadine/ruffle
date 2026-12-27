@@ -41,6 +41,7 @@ encoding_rs = { workspace = true }
 rand = { workspace = true, features = ["std", "sys_rng"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
 nellymoser-rs = { git = "https://github.com/ruffle-rs/nellymoser", rev = "073eb48d907201f46dea0c8feb4e8d9a1d92208c", optional = true }
 regress = { workspace = true }
 flash-lso = { git = "https://github.com/ruffle-rs/rust-flash-lso", rev = "61b717248aae853a4f5d8a103eba704268d286c8" }
