@@ -4,6 +4,7 @@
 //! only interns GC identities; each owning runtime type still needs to encode
 //! its semantic fields and reference edges explicitly.
 
+use crate::avm1::Avm1RuntimeSnapshot;
 use gc_arena::{Gc, GcWeak, Mutation};
 use ruffle_wstr::{Units, WStr, WString};
 use std::collections::HashMap;
@@ -272,6 +273,9 @@ pub struct PlayerStateArchive {
     pub swf_sha256: String,
     /// Deterministic scalar state captured outside the GC graph.
     pub header: PlayerStateHeader,
+    /// AVM1 interpreter-owned values and scalar flags, when captured.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avm1_runtime: Option<Avm1RuntimeSnapshot>,
     /// Strong roots held by `GcRootData` and `DynamicRootSet`.
     pub root_nodes: Vec<NodeId>,
     /// Typed runtime graph records, emitted in deterministic traversal order.
@@ -292,6 +296,7 @@ impl PlayerStateArchive {
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             swf_sha256: swf_sha256.into(),
             header,
+            avm1_runtime: None,
             root_nodes: Vec::new(),
             nodes: Vec::new(),
         }
@@ -437,7 +442,14 @@ impl PlayerStateGraphBuilder {
 
     /// Register a strong root held directly by the player/arena root.
     pub fn add_root(&mut self, id: NodeId) {
-        self.archive.root_nodes.push(id);
+        if !self.archive.root_nodes.contains(&id) {
+            self.archive.root_nodes.push(id);
+        }
+    }
+
+    /// Attach AVM1 interpreter state captured during this same graph traversal.
+    pub fn set_avm1_runtime(&mut self, snapshot: Avm1RuntimeSnapshot) {
+        self.archive.avm1_runtime = Some(snapshot);
     }
 
     /// Complete one placeholder after recursively visiting its fields.
