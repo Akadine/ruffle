@@ -40,6 +40,7 @@ mod script_object;
 pub mod stage_object;
 pub mod super_object;
 
+pub(crate) use script_object::OBJECT_SNAPSHOT_TYPE_TAG;
 pub use script_object::{Object, ObjectHandle, ObjectWeak};
 
 /// Opt-in AVM1 variable trace used by the dual-engine probe drivers. `RUFFLE_TRACE_VAR`
@@ -203,7 +204,8 @@ impl<'gc> Object<'gc> {
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
         let name: AvmString<'gc> = name.into();
-        let value = self.get_opt(name, activation, true)
+        let value = self
+            .get_opt(name, activation, true)
             .map(|v| v.unwrap_or(Value::Undefined))?;
         if trace_variable_matches(name) {
             eprintln!(
