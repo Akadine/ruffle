@@ -3318,11 +3318,20 @@ mod player_state_tests {
                 .unwrap();
             assert!(!context.load_manager.is_empty());
             for callback in context.post_frame_callbacks.iter() {
+                let display_path = crate::loader::snapshot_display_object_path(callback.data);
+                assert_eq!(
+                    display_path.anchor,
+                    crate::player_state::DisplayObjectPathAnchor::DetachedRoot
+                );
+                let resolved = crate::loader::resolve_display_object_path(
+                    &display_path,
+                    DisplayObject::Stage(context.stage),
+                    Some(callback.data),
+                )
+                .expect("callback display path should resolve against its tree anchor");
+                assert!(DisplayObject::ptr_eq(resolved, callback.data));
                 archive
-                    .add_loader_callback(callback.kind.archive_record(
-                        None,
-                        Some(crate::loader::snapshot_display_object_path(callback.data)),
-                    ))
+                    .add_loader_callback(callback.kind.archive_record(None, Some(display_path)))
                     .unwrap();
             }
             callback_kind
