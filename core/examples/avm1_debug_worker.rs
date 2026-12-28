@@ -38,6 +38,8 @@
 //! * `cloneNativeCallable` (`source`, `name`, `property`, scalar `value`) -> construct a distinct
 //!   runtime AVM1 function object with a known native executable and attach it to the root.
 //!   Intended to verify canonical rebinding, not a shared NativeSwfRunner protocol command.
+//! * `removeDisplayChild` (`target`, `child`) -> remove a named display edge for cold-restore
+//!   reconciliation probes; not a shared NativeSwfRunner protocol command.
 //! * `setOwnProperty`/`getOwnProperty` (`target`, `property`, scalar `value` for set) -> mutate
 //!   or inspect an AVM1 display wrapper's own property by dotted instance path; intended for
 //!   checkpoint probes, not the shared NativeSwfRunner worker protocol.
@@ -1248,6 +1250,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "{}",
                     json!({"type":"native-callable-result", "name":targetName,
                           "result":value})
+                ),
+                Err(error) => println!("{}", json!({"type":"error", "message":error})),
+            }
+            continue;
+        }
+
+        if name == "removeDisplayChild" {
+            let targetPath = command["target"].as_str().unwrap_or("_root").to_owned();
+            let childName = command["child"].as_str().unwrap_or("").to_owned();
+            let result = player.mutate_with_update_context(|context| {
+                let Some(root) = context.stage.root_clip() else {
+                    return Err("movie has no root clip".to_owned());
+                };
+                let mut target = root;
+                let remainder = targetPath
+                    .strip_prefix("_root")
+                    .unwrap_or(&targetPath)
+                    .strip_prefix('.')
+                    .unwrap_or_else(|| targetPath.strip_prefix("_root").unwrap_or(&targetPath));
+                for segment in remainder.split('.').filter(|segment| !segment.is_empty()) {
+                    let segment = AvmString::new_utf8(context.gc_context, segment);
+                    let Some(child) = target
+                        .as_container()
+                        .and_then(|container| container.child_by_name(segment.as_wstr(), false))
+                    else {
+                        return Err(format!("display path segment {segment:?} was not found"));
+                    };
+                    target = child;
+                }
+                let Some(mut container) = target.as_container() else {
+                    return Err("display target is not a container".to_owned());
+                };
+                let child_name = AvmString::new_utf8(context.gc_context, &childName);
+                let Some(child) = container.child_by_name(child_name.as_wstr(), false) else {
+                    return Err(format!("display child {childName:?} was not found"));
+                };
+                container.remove_child(context, child);
+                Ok(json!({"kind":"removed"}))
+            });
+            match result {
+                Ok(value) => println!(
+                    "{}",
+                    json!({"type":"display-child-result", "target":targetPath,
+                          "child":childName, "result":value})
                 ),
                 Err(error) => println!("{}", json!({"type":"error", "message":error})),
             }
