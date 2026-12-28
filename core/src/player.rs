@@ -3120,6 +3120,74 @@ mod player_state_tests {
     }
 
     #[test]
+    fn avm2_domain_registry_assigns_stable_parent_aware_ids() {
+        fn domain_topology(player: &mut Player) -> Vec<(Option<u32>, Option<u32>)> {
+            player.mutate_with_update_context(|context| {
+                let playerglobals = context.avm2.playerglobals_domain();
+                let stage = context.avm2.stage_domain();
+                let first = crate::avm2::Domain::movie_domain(context, stage);
+                let second = crate::avm2::Domain::movie_domain(context, first);
+                [playerglobals, stage, first, second]
+                    .into_iter()
+                    .map(|domain| {
+                        (
+                            context.avm2.domain_id(context.gc_context, domain),
+                            domain.parent_domain().and_then(|parent| {
+                                context.avm2.domain_id(context.gc_context, parent)
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+        }
+
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/array_holes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let source_topology = domain_topology(&mut player);
+        assert_eq!(
+            source_topology,
+            vec![
+                (Some(0), None),
+                (Some(1), Some(0)),
+                (Some(2), Some(1)),
+                (Some(3), Some(2)),
+            ]
+        );
+
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut restored_player = player.lock().unwrap();
+        restored_player.set_is_playing(true);
+        restored_player.run_frame();
+        restored_player.set_is_playing(false);
+        assert_eq!(domain_topology(&mut restored_player), source_topology);
+
+        let parent_chain_matches = restored_player.mutate_with_update_context(|context| {
+            let Some(first) = context.avm2.domain_by_id(context.gc_context, 2) else {
+                return false;
+            };
+            let Some(second) = context.avm2.domain_by_id(context.gc_context, 3) else {
+                return false;
+            };
+            first.parent_domain() == Some(context.avm2.stage_domain())
+                && second.parent_domain() == Some(first)
+        });
+        assert!(parent_chain_matches);
+    }
+
+    #[test]
     fn object_archive_restores_movie_clip_instance_properties() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/has_own_property/test.swf");

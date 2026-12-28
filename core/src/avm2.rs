@@ -79,6 +79,7 @@ pub use crate::avm2::activation::Activation;
 pub use crate::avm2::array::ArrayStorage;
 pub use crate::avm2::call_stack::CallStack;
 pub use crate::avm2::class::Class;
+use crate::avm2::domain::DomainWeak;
 #[allow(unused)] // For debug_ui
 pub use crate::avm2::domain::{Domain, DomainPtr};
 pub use crate::avm2::error::Error;
@@ -128,6 +129,10 @@ pub struct Avm2<'gc> {
     /// Note that this is a parent of the root movie clip's domain
     /// (which can be observed from ActionScript)
     stage_domain: Domain<'gc>,
+
+    /// Weak, stable-index registry for all ApplicationDomains created by this Player.
+    /// Weak entries avoid making otherwise unreachable ApplicationDomains immortal.
+    domains: Vec<DomainWeak<'gc>>,
 
     /// System classes.
     system_classes: Option<SystemClasses<'gc>>,
@@ -205,6 +210,7 @@ impl<'gc> Avm2<'gc> {
             call_stack: GcRefLock::new(mc, CallStack::new().into()),
             playerglobals_domain,
             stage_domain,
+            domains: vec![playerglobals_domain.downgrade(), stage_domain.downgrade()],
             system_classes: None,
             system_class_defs: None,
             toplevel_global_object: None,
@@ -238,6 +244,25 @@ impl<'gc> Avm2<'gc> {
 
     pub fn playerglobals_domain(&self) -> Domain<'gc> {
         self.playerglobals_domain
+    }
+
+    /// Return the stable per-Player ID assigned to a live ApplicationDomain.
+    pub fn domain_id(&self, mc: &Mutation<'gc>, domain: Domain<'gc>) -> Option<u32> {
+        self.domains.iter().enumerate().find_map(|(id, weak)| {
+            (weak.upgrade(mc) == Some(domain))
+                .then(|| u32::try_from(id).ok())
+                .flatten()
+        })
+    }
+
+    /// Resolve a stable per-Player ApplicationDomain ID while the domain is live.
+    pub fn domain_by_id(&self, mc: &Mutation<'gc>, id: u32) -> Option<Domain<'gc>> {
+        self.domains.get(id as usize).copied()?.upgrade(mc)
+    }
+
+    /// Register a newly-created ApplicationDomain without owning it strongly.
+    pub(crate) fn register_domain(&mut self, domain: Domain<'gc>) {
+        self.domains.push(domain.downgrade());
     }
 
     /// Return the current set of system classes.
