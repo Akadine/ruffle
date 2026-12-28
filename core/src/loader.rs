@@ -264,6 +264,11 @@ impl<'gc> LoadManager<'gc> {
         Self(SlotMap::with_key())
     }
 
+    /// Whether any asynchronous or deferred load state is retained by this Player.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Add a new loader to the `LoadManager`.
     ///
     /// Returns the loader handle for later inspection. A loader handle is
