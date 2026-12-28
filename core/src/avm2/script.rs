@@ -675,6 +675,22 @@ impl<'gc> Script<'gc> {
         self.0.translation_unit
     }
 
+    /// Access the allocated globals object without triggering script
+    /// initialization. Player-state snapshots must not execute user code.
+    pub(crate) fn global_object_for_snapshot(self) -> Object<'gc> {
+        self.0.globals
+    }
+
+    pub(crate) fn is_initialized(self) -> bool {
+        self.0.initialized.get()
+    }
+
+    /// Restore the initializer guard after the globals object's state is
+    /// restored, without re-running the initializer.
+    pub(crate) fn restore_initialized(self, initialized: bool) {
+        self.0.initialized.set(initialized);
+    }
+
     pub fn global_class(self) -> Class<'gc> {
         self.0.globals.instance_class()
     }
