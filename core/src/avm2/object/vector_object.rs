@@ -1,5 +1,6 @@
 //! Vector storage object
 
+use crate::avm2::Class;
 use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{Error, ReferenceErrorCode, make_error_1125, make_reference_error};
@@ -66,6 +67,27 @@ pub struct VectorObjectData<'gc> {
 }
 
 impl<'gc> VectorObject<'gc> {
+    /// Allocate a typed vector shell for two-pass state restoration.
+    pub(crate) fn new_for_snapshot(
+        mc: &Mutation<'gc>,
+        class: ClassObject<'gc>,
+        value_type: Option<Class<'gc>>,
+    ) -> Self {
+        VectorObject(Gc::new(
+            mc,
+            VectorObjectData {
+                base: ScriptObjectData::new(class),
+                vector: RefLock::new(VectorStorage::new(0, false, value_type)),
+            },
+        ))
+    }
+
+    /// Recover a typed vector shell allocated by its state codec.
+    pub(crate) fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: callers check VECTOR_OBJECT_TYPE_TAG before recovering this shell.
+        VectorObject(unsafe { Gc::cast(shell) })
+    }
+
     /// Wrap an existing vector in an object.
     pub fn from_vector(
         vector: VectorStorage<'gc>,

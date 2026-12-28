@@ -3928,6 +3928,59 @@ mod player_state_tests {
                         )),
                         context.gc_context,
                     );
+                    let class_defs = context.avm2.class_defs();
+                    let generic_vector = class_defs.generic_vector;
+                    let int_class = class_defs.int;
+                    let int_vector_class = crate::avm2::Class::with_type_param(
+                        context,
+                        generic_vector,
+                        Some(int_class),
+                    );
+                    let int_vector_class_object = int_vector_class
+                        .class_object()
+                        .expect("Vector.<int> should have an applied class object");
+                    let int_vector = crate::avm2::object::VectorObject::new_for_snapshot(
+                        context.gc_context,
+                        int_vector_class_object,
+                        Some(int_class),
+                    );
+                    *int_vector.storage_mut(context.gc_context) =
+                        crate::avm2::vector::VectorStorage::from_values(
+                            vec![
+                                crate::avm2::Value::Integer(73),
+                                crate::avm2::Value::Integer(84),
+                            ],
+                            true,
+                            Some(int_class),
+                        );
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "intVectorMarker"),
+                        crate::avm2::Value::Object(crate::avm2::Object::VectorObject(int_vector)),
+                        context.gc_context,
+                    );
+                    let wildcard_vector_class =
+                        crate::avm2::Class::with_type_param(context, generic_vector, None);
+                    let wildcard_vector_class_object = wildcard_vector_class
+                        .class_object()
+                        .expect("Vector.<*> should have an applied class object");
+                    let wildcard_vector = crate::avm2::object::VectorObject::new_for_snapshot(
+                        context.gc_context,
+                        wildcard_vector_class_object,
+                        None,
+                    );
+                    *wildcard_vector.storage_mut(context.gc_context) =
+                        crate::avm2::vector::VectorStorage::from_values(
+                            vec![crate::avm2::Value::Object(date)],
+                            false,
+                            None,
+                        );
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "wildcardVectorMarker"),
+                        crate::avm2::Value::Object(crate::avm2::Object::VectorObject(
+                            wildcard_vector,
+                        )),
+                        context.gc_context,
+                    );
                     context.timers.add_timer(
                         crate::timer::TimerCallback::Avm2Callback {
                             closure: None,
@@ -3978,6 +4031,14 @@ mod player_state_tests {
                 .nodes
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.namespace_object.v1")
+        );
+        assert_eq!(
+            archive
+                .nodes
+                .iter()
+                .filter(|node| node.type_tag == "ruffle.avm2.vector_object.v1")
+                .count(),
+            2
         );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
 
@@ -4127,12 +4188,90 @@ mod player_state_tests {
                         }
                         _ => false,
                     };
+                    let int_vector_matches = match script
+                        .global_object_for_snapshot()
+                        .get_dynamic_property(AvmString::new_utf8(
+                            context.gc_context,
+                            "intVectorMarker",
+                        ))
+                    {
+                        Some(crate::avm2::Value::Object(
+                            crate::avm2::Object::VectorObject(vector),
+                        )) => {
+                            let storage = vector.storage();
+                            storage.is_fixed()
+                                && storage.value_type() == Some(context.avm2.class_defs().int)
+                                && storage.length() == 2
+                                && matches!(storage.get_optional(0),
+                                    Some(crate::avm2::Value::Integer(73)))
+                                && matches!(storage.get_optional(1),
+                                    Some(crate::avm2::Value::Integer(84)))
+                        }
+                        _ => false,
+                    };
+                    let wildcard_vector_matches = match script
+                        .global_object_for_snapshot()
+                        .get_dynamic_property(AvmString::new_utf8(
+                            context.gc_context,
+                            "wildcardVectorMarker",
+                        ))
+                    {
+                        Some(crate::avm2::Value::Object(
+                            crate::avm2::Object::VectorObject(vector),
+                        )) => {
+                            let storage = vector.storage();
+                            storage.value_type().is_none()
+                                && !storage.is_fixed()
+                                && storage.length() == 1
+                                && matches!(
+                                    storage.get_optional(0),
+                                    Some(crate::avm2::Value::Object(object))
+                                        if matches!(object,
+                                            crate::avm2::Object::DateObject(_))
+                                )
+                        }
+                        _ => false,
+                    };
+                    let date_object = match script
+                        .global_object_for_snapshot()
+                        .get_dynamic_property(AvmString::new_utf8(
+                            context.gc_context,
+                            "dateMarker",
+                        ))
+                    {
+                        Some(crate::avm2::Value::Object(object)) => Some(object),
+                        _ => None,
+                    };
+                    let wildcard_vector_aliases_date = match (
+                        date_object,
+                        script
+                            .global_object_for_snapshot()
+                            .get_dynamic_property(AvmString::new_utf8(
+                                context.gc_context,
+                                "wildcardVectorMarker",
+                            )),
+                    ) {
+                        (
+                            Some(date_object),
+                            Some(crate::avm2::Value::Object(
+                                crate::avm2::Object::VectorObject(vector),
+                            )),
+                        ) => matches!(
+                            vector.storage().get_optional(0),
+                            Some(crate::avm2::Value::Object(object))
+                                if crate::avm2::Object::ptr_eq(object, date_object)
+                        ),
+                        _ => false,
+                    };
                     marker_matches
                         && date_matches
                         && regexp_matches
                         && dictionary_matches
                         && bytearray_matches
                         && namespace_matches
+                        && int_vector_matches
+                        && wildcard_vector_matches
+                        && wildcard_vector_aliases_date
                 })
         });
         assert!(global_matches);
