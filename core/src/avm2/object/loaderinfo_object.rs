@@ -146,6 +146,7 @@ impl<'gc> LoaderInfoObject<'gc> {
         self,
         mc: &Mutation<'gc>,
         stream: LoaderStream<'gc>,
+        owner_loader: Option<StageObject<'gc>>,
         shared_events: Object<'gc>,
         uncaught_error_events: Object<'gc>,
         init_event_fired: bool,
@@ -156,7 +157,7 @@ impl<'gc> LoaderInfoObject<'gc> {
         owner_loader_handle: Option<crate::loader::LoaderHandle>,
     ) {
         unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loaded_stream).set(stream);
-        unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loader).set(None);
+        unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loader).set(owner_loader);
         self.0.owner_loader_handle.set(owner_loader_handle);
         unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, shared_events).set(shared_events);
         unlock!(
