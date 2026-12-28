@@ -505,12 +505,13 @@ fn restore_display_tree<'gc>(
     }
 
     fn map_existing<'gc>(
+        context: &mut UpdateContext<'gc>,
         current: DisplayObject<'gc>,
         saved_parent_path: &[u32],
         saved_nodes: &[DisplayTreeNodeSnapshot],
         resolved: &mut HashMap<Vec<u32>, DisplayObject<'gc>>,
     ) -> Result<(), PlayerStateRestoreError> {
-        let Some(container) = current.as_container() else {
+        let Some(mut container) = current.as_container() else {
             if saved_nodes.iter().any(|saved| {
                 saved.path.len() == saved_parent_path.len() + 1
                     && saved.path[..saved_parent_path.len()] == *saved_parent_path
@@ -524,34 +525,33 @@ fn restore_display_tree<'gc>(
         for child in container.iter_render_list() {
             let child_id = format!("{:?}", child.id());
             let child_depth = format!("{:?}", child.depth());
-            let saved = saved_nodes
-                .iter()
-                .find(|saved| {
-                    saved.path.len() == saved_parent_path.len() + 1
-                        && saved.path[..saved_parent_path.len()] == *saved_parent_path
-                        && saved.character_id == child_id
-                        && saved.depth == child_depth
-                })
-                .ok_or_else(|| {
-                    tracing::warn!(
-                        parent_path = ?saved_parent_path,
-                        child_id = %child_id,
-                        child_depth = %child_depth,
-                        "state display-tree contains an unarchived live child"
-                    );
-                    PlayerStateRestoreError::UnsupportedRuntimeNode
-                })?;
+            let saved = saved_nodes.iter().find(|saved| {
+                saved.path.len() == saved_parent_path.len() + 1
+                    && saved.path[..saved_parent_path.len()] == *saved_parent_path
+                    && saved.character_id == child_id
+                    && saved.depth == child_depth
+            });
+            let Some(saved) = saved else {
+                tracing::info!(
+                    parent_path = ?saved_parent_path,
+                    child_id = %child_id,
+                    child_depth = %child_depth,
+                    "removing a live display child absent from the checkpoint"
+                );
+                container.remove_child(context, child);
+                continue;
+            };
             if resolved.insert(saved.path.clone(), child).is_some() {
                 return Err(PlayerStateRestoreError::InvalidNodeData);
             }
-            map_existing(child, &saved.path, saved_nodes, resolved)?;
+            map_existing(context, child, &saved.path, saved_nodes, resolved)?;
         }
         Ok(())
     }
 
     let mut resolved = HashMap::new();
     resolved.insert(Vec::new(), stage);
-    map_existing(stage, &[], saved_nodes, &mut resolved)?;
+    map_existing(context, stage, &[], saved_nodes, &mut resolved)?;
 
     for saved in saved_nodes.iter().filter(|saved| !saved.path.is_empty()) {
         if resolved.contains_key(&saved.path) {
@@ -597,7 +597,7 @@ fn restore_display_tree<'gc>(
         // materialize its own authored children. Match those against the saved
         // manifest now so the later path pass reuses them instead of treating
         // their occupied depths as an unsupported conflict.
-        map_existing(child, &saved.path, saved_nodes, &mut resolved)?;
+        map_existing(context, child, &saved.path, saved_nodes, &mut resolved)?;
     }
 
     for saved in saved_nodes {
