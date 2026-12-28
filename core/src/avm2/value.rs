@@ -14,8 +14,9 @@ use crate::avm2::script::TranslationUnit;
 use crate::avm2::vtable::VTable;
 use crate::avm2::{Error, Multiname};
 use crate::ecma_conversions::{f64_to_wrapping_i32, f64_to_wrapping_u32};
+use crate::player_state::{NodeId, PlayerStateGraphError, PlayerStateRestoreError, SnapshotString};
 use crate::string::{AvmAtom, AvmString, WStr};
-use gc_arena::Collect;
+use gc_arena::{Collect, Mutation};
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
 use ruffle_macros::istr;
@@ -57,6 +58,131 @@ pub enum Value<'gc> {
 
     String(AvmString<'gc>),
     Object(Object<'gc>),
+}
+
+/// Lossless serialized representation of an AVM2 value.
+///
+/// Object values are strong graph edges. The caller supplies the object codec
+/// so this value format stays independent of the concrete AVM2 object kind.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Avm2ValueSnapshot {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(u64),
+    Integer(i32),
+    String(SnapshotString),
+    Object(NodeId),
+}
+
+impl Avm2ValueSnapshot {
+    /// Capture a value, interning object identity through the caller's graph.
+    #[allow(dead_code)] // Used by the AVM2 node codecs as they are added.
+    pub fn capture<'gc>(
+        value: Value<'gc>,
+        mut snapshot_object: impl FnMut(Object<'gc>) -> Result<NodeId, PlayerStateGraphError>,
+    ) -> Result<Self, PlayerStateGraphError> {
+        Ok(match value {
+            Value::Undefined => Self::Undefined,
+            Value::Null => Self::Null,
+            Value::Bool(value) => Self::Bool(value),
+            Value::Number(value) => Self::Number(value.to_bits()),
+            Value::Integer(value) => Self::Integer(value),
+            Value::String(value) => Self::String(SnapshotString::from_wstr(value.as_wstr())),
+            Value::Object(value) => Self::Object(snapshot_object(value)?),
+        })
+    }
+
+    /// Restore a value after object shells have been allocated.
+    #[allow(dead_code)] // Used by the AVM2 node codecs as they are added.
+    pub fn restore<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        mut restore_object: impl FnMut(NodeId) -> Result<Object<'gc>, PlayerStateRestoreError>,
+    ) -> Result<Value<'gc>, PlayerStateRestoreError> {
+        Ok(match self {
+            Self::Undefined => Value::Undefined,
+            Self::Null => Value::Null,
+            Self::Bool(value) => Value::Bool(*value),
+            Self::Number(bits) => Value::Number(f64::from_bits(*bits)),
+            Self::Integer(value) => Value::Integer(*value),
+            Self::String(value) => Value::String(AvmString::new(
+                mc,
+                value
+                    .to_wstring()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )),
+            Self::Object(id) => Value::Object(restore_object(*id)?),
+        })
+    }
+
+    /// Stable JSON payload used inside future AVM2 runtime-node codecs.
+    pub(crate) fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Undefined => serde_json::json!({"kind":"undefined"}),
+            Self::Null => serde_json::json!({"kind":"null"}),
+            Self::Bool(value) => serde_json::json!({"kind":"bool", "value":value}),
+            Self::Number(bits) => serde_json::json!({"kind":"number", "bits":bits}),
+            Self::Integer(value) => serde_json::json!({"kind":"integer", "value":value}),
+            Self::String(value) => serde_json::json!({
+                "kind":"string", "wide":value.wide, "units":value.units,
+            }),
+            Self::Object(id) => serde_json::json!({"kind":"object", "node":id.get()}),
+        }
+    }
+
+    /// Parse a stable AVM2 value payload.
+    pub(crate) fn from_json_value(
+        value: &serde_json::Value,
+    ) -> Result<Self, PlayerStateRestoreError> {
+        let kind = value["kind"]
+            .as_str()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(match kind {
+            "undefined" => Self::Undefined,
+            "null" => Self::Null,
+            "bool" => Self::Bool(
+                value["value"]
+                    .as_bool()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ),
+            "number" => Self::Number(
+                value["bits"]
+                    .as_u64()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ),
+            "integer" => Self::Integer(
+                value["value"]
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ),
+            "string" => Self::String(SnapshotString {
+                wide: value["wide"]
+                    .as_bool()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                units: value["units"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|unit| {
+                        unit.as_u64()
+                            .and_then(|unit| u16::try_from(unit).ok())
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }),
+            "object" => Self::Object(
+                value["node"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ),
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        })
+    }
 }
 
 // This type is used very frequently, so make sure it doesn't unexpectedly grow.
@@ -2008,6 +2134,42 @@ impl Hash for ValueKey<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avm2_value_snapshot_json_preserves_typed_payloads_and_edges() {
+        let object_id = NodeId::from_u32(17).unwrap();
+        let values = [
+            Avm2ValueSnapshot::Undefined,
+            Avm2ValueSnapshot::Null,
+            Avm2ValueSnapshot::Bool(true),
+            Avm2ValueSnapshot::Number(0x7ff8_0000_0000_0042),
+            Avm2ValueSnapshot::Integer(-123456),
+            Avm2ValueSnapshot::String(SnapshotString {
+                wide: true,
+                units: vec![0x0061, 0xd800, 0xdc00],
+            }),
+            Avm2ValueSnapshot::Object(object_id),
+        ];
+        for value in values {
+            let encoded = value.to_json_value();
+            assert_eq!(Avm2ValueSnapshot::from_json_value(&encoded), Ok(value));
+        }
+
+        assert_eq!(
+            Avm2ValueSnapshot::from_json_value(&serde_json::json!({
+                "kind": "integer",
+                "value": i64::from(i32::MAX) + 1,
+            })),
+            Err(PlayerStateRestoreError::InvalidNodeData)
+        );
+        assert_eq!(
+            Avm2ValueSnapshot::from_json_value(&serde_json::json!({
+                "kind": "object",
+                "node": 0,
+            })),
+            Err(PlayerStateRestoreError::InvalidNodeData)
+        );
+    }
 
     #[test]
     fn test_string_to_f64() {
