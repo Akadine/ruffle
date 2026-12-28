@@ -3847,6 +3847,23 @@ mod player_state_tests {
                         )),
                         context.gc_context,
                     );
+                    let mut bytearray_storage = crate::avm2::bytearray::ByteArrayStorage::from_vec(
+                        context,
+                        vec![0x11, 0x22, 0x33, 0x44],
+                    );
+                    bytearray_storage.set_position(2);
+                    bytearray_storage.set_endian(crate::avm2::bytearray::Endian::Little);
+                    bytearray_storage
+                        .set_object_encoding(crate::avm2::bytearray::ObjectEncoding::Amf3);
+                    let bytearray = crate::avm2::object::ByteArrayObject::from_storage(
+                        context,
+                        bytearray_storage,
+                    );
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "byteArrayMarker"),
+                        crate::avm2::Value::Object(crate::avm2::Object::ByteArrayObject(bytearray)),
+                        context.gc_context,
+                    );
                     context.timers.add_timer(
                         crate::timer::TimerCallback::Avm2Callback {
                             closure: None,
@@ -3886,6 +3903,12 @@ mod player_state_tests {
             node.type_tag == "ruffle.avm2.dictionary_object.v1"
                 && node.payload["weak_keys"] == false
         }));
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.bytearray_object.v1")
+        );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
 
         let mut weak_keys_archive = archive.clone();
@@ -3996,7 +4019,24 @@ mod player_state_tests {
                         }
                         _ => false,
                     };
-                    marker_matches && date_matches && regexp_matches && dictionary_matches
+                    let bytearray_matches = matches!(
+                        script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "byteArrayMarker"),
+                        ),
+                        Some(crate::avm2::Value::Object(
+                            crate::avm2::Object::ByteArrayObject(bytearray)
+                        )) if bytearray.storage().bytes() == [0x11, 0x22, 0x33, 0x44]
+                            && bytearray.storage().position() == 2
+                            && bytearray.storage().endian()
+                                == crate::avm2::bytearray::Endian::Little
+                            && bytearray.storage().object_encoding()
+                                == crate::avm2::bytearray::ObjectEncoding::Amf3
+                    );
+                    marker_matches
+                        && date_matches
+                        && regexp_matches
+                        && dictionary_matches
+                        && bytearray_matches
                 })
         });
         assert!(global_matches);

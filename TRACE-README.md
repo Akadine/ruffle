@@ -65,7 +65,7 @@ supported prototype edges. Loaded application Script globals are additional grap
 TranslationUnit/script index; their slot/property state and initialized guards restore without running initializers.
 DateObject and RegExpObject values reachable from those globals preserve intrinsic state, own properties, slots, and
 supported prototype edges. DictionaryObject preserves strong object-key identity and cycles; weak-key mode remains
-unsupported because the runtime currently stubs `Dictionary(weakKeys=true)`. ClassObject references alias target classes
+unsupported; restore rejects `weak_keys:true` because the runtime currently stubs `Dictionary(weakKeys=true)`. ByteArrayObject preserves bytes, position, endian, object encoding, slots, and supported prototype edges; unsupported subclasses fail closed. ClassObject references alias target classes
 and preserve supported static slots/properties. Script globals with unsupported reachable values are omitted by
 preflight; playerglobal scripts are rebuilt from target bootstrap. Classes using non-ScriptObject allocators, mutated
 ClassObject.prototype contents, and most other AVM2 Player roots remain unsupported. The combined

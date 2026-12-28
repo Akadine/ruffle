@@ -4,14 +4,15 @@
 use crate::avm2::Avm2;
 use crate::avm2::activation::Activation;
 use crate::avm2::array::ArrayStorage;
+use crate::avm2::bytearray::{Endian, ObjectEncoding};
 use crate::avm2::domain::Domain;
 use crate::avm2::dynamic_map::DynamicKey;
 use crate::avm2::function::BoundMethod;
 use crate::avm2::method::Method;
 use crate::avm2::object::{
-    ArrayObject, ClassObject, ClassObjectData, DateObject, DictionaryObject, FunctionObject,
-    FunctionObjectData, Object, RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper,
-    TObject,
+    ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, DateObject, DictionaryObject,
+    FunctionObject, FunctionObjectData, Object, RegExpObject, ScriptObject, ScriptObjectData,
+    ScriptObjectWrapper, TObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -35,6 +36,7 @@ const SCRIPT_GLOBAL_TYPE_TAG: &str = "ruffle.avm2.script_global.v1";
 const DATE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.date_object.v1";
 const REGEXP_OBJECT_TYPE_TAG: &str = "ruffle.avm2.regexp_object.v1";
 const DICTIONARY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.dictionary_object.v1";
+const BYTEARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.bytearray_object.v1";
 
 /// Serializable AVM2 closure environment, including its target domain ID.
 #[derive(Clone, Debug, PartialEq)]
@@ -784,6 +786,100 @@ fn snapshot_dictionary_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_bytearray_object<'gc>(
+    bytearray: ByteArrayObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let bytearray_class = context.avm2.classes().bytearray;
+    if bytearray.base().instance_class() != bytearray_class.inner_class_definition() {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(bytearray.0, BYTEARRAY_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let storage = bytearray.storage();
+    let bytes = storage.bytes().to_vec();
+    let position = storage.position();
+    let endian = match storage.endian() {
+        Endian::Big => "big",
+        Endian::Little => "little",
+    };
+    let object_encoding = match storage.object_encoding() {
+        ObjectEncoding::Amf0 => 0,
+        ObjectEncoding::Amf3 => 3,
+    };
+    drop(storage);
+
+    let base = bytearray.base();
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in base.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let source_prototype = base.proto();
+    let base_prototype_is_default = source_prototype
+        .is_some_and(|prototype| Object::ptr_eq(prototype, bytearray_class.prototype()));
+    let base_prototype = if base_prototype_is_default {
+        None
+    } else if let Some(prototype) = source_prototype {
+        let child = snapshot_object_root(prototype, context, graph)?;
+        strong_refs.push(child);
+        Some(child)
+    } else {
+        None
+    };
+    let mut slots = Vec::new();
+    for slot_id in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(slot_id), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":slot_id,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"bytearray_object",
+            "bytes":bytes,
+            "position":position,
+            "endian":endian,
+            "object_encoding":object_encoding,
+            "properties":properties,
+            "base_prototype_is_default":base_prototype_is_default,
+            "base_prototype":base_prototype.map(|prototype| prototype.get()),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 pub(crate) fn snapshot_loaded_script_globals<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
@@ -1100,6 +1196,9 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             )),
             Some(DICTIONARY_OBJECT_TYPE_TAG) => Ok(Object::DictionaryObject(
                 DictionaryObject::from_snapshot_shell(graph.get_erased(id)?),
+            )),
+            Some(BYTEARRAY_OBJECT_TYPE_TAG) => Ok(Object::ByteArrayObject(
+                ByteArrayObject::from_snapshot_shell(graph.get_erased(id)?),
             )),
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
@@ -1541,6 +1640,137 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2DictionaryObjectNodeCodec<'gc> {
             let value =
                 value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
             dictionary.base().set_slot(index, value, mc);
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct Avm2ByteArrayObjectNodeCodec<'gc> {
+    bytearray_class: ClassObject<'gc>,
+    default_encoding: ObjectEncoding,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm2ByteArrayObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        BYTEARRAY_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("bytearray_object") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(
+            ByteArrayObject::new_for_snapshot(mc, self.bytearray_class, self.default_encoding).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty()
+            || record.payload["kind"].as_str() != Some("bytearray_object")
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let bytearray = ByteArrayObject::from_snapshot_shell(shell);
+        if bytearray.base().instance_class() != self.bytearray_class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let bytes = record.payload["bytes"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            .iter()
+            .map(|byte| {
+                byte.as_u64()
+                    .and_then(|byte| u8::try_from(byte).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let position = record.payload["position"]
+            .as_u64()
+            .and_then(|position| usize::try_from(position).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let endian = match record.payload["endian"].as_str() {
+            Some("big") => Endian::Big,
+            Some("little") => Endian::Little,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        let object_encoding = match record.payload["object_encoding"].as_u64() {
+            Some(0) => ObjectEncoding::Amf0,
+            Some(3) => ObjectEncoding::Amf3,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        {
+            let mut storage = bytearray.storage_mut();
+            let mut bytes = bytes;
+            storage.swap_storage_with(&mut bytes);
+            storage.set_position(position);
+            storage.set_endian(endian);
+            storage.set_object_encoding(object_encoding);
+        }
+
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            bytearray.gc_base(),
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let base_prototype_is_default = record.payload["base_prototype_is_default"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base_prototype = if record.payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = record.payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+        if base_prototype_is_default {
+            if base_prototype.is_some()
+                || !bytearray.base().proto().is_some_and(|prototype| {
+                    Object::ptr_eq(prototype, self.bytearray_class.prototype())
+                })
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            bytearray.base().set_proto_option(mc, base_prototype);
+        }
+
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != bytearray.base().vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            let value =
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
+            bytearray.base().set_slot(index, value, mc);
         }
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -2336,6 +2566,10 @@ pub(crate) fn player_state_node_codecs<'gc>(
     }
 
     Ok(vec![
+        Box::new(Avm2ByteArrayObjectNodeCodec {
+            bytearray_class: context.avm2.classes().bytearray,
+            default_encoding: context.avm2.default_bytearray_encoding,
+        }),
         Box::new(Avm2DictionaryObjectNodeCodec {
             dictionary_class: context.avm2.classes().dictionary,
         }),
@@ -2399,6 +2633,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::DictionaryObject(dictionary) = object {
         return snapshot_dictionary_object(dictionary, context, graph);
+    }
+    if let Object::ByteArrayObject(bytearray) = object {
+        return snapshot_bytearray_object(bytearray, context, graph);
     }
     if let Some((script, unit_id, script_index)) = loaded_script_global_identity(context, object) {
         return snapshot_script_global(script, unit_id, script_index, context, graph);
