@@ -71,6 +71,16 @@ pub struct ByteArrayStorage {
 }
 
 impl ByteArrayStorage {
+    /// Create an empty storage value with an explicit encoding for a state shell.
+    pub(crate) fn empty_for_snapshot(object_encoding: ObjectEncoding) -> ByteArrayStorage {
+        ByteArrayStorage {
+            bytes: Vec::new(),
+            position: Cell::new(0),
+            endian: Endian::Big,
+            object_encoding,
+        }
+    }
+
     /// Create a new ByteArrayStorage
     pub fn new(context: &mut UpdateContext<'_>) -> ByteArrayStorage {
         ByteArrayStorage {
