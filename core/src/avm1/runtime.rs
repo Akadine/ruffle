@@ -9,7 +9,7 @@ use crate::avm1::scope::Scope;
 use crate::avm1::{
     Activation, ActivationIdentifier, Avm1ValueSnapshot, Error, Object, Value, scope,
 };
-use crate::context::UpdateContext;
+use crate::context::{ActionQueue, ActionType, UpdateContext};
 use crate::display_object::{
     DisplayObject, DisplayObjectBase, MovieClip, TDisplayObject, TDisplayObjectContainer,
     TInteractiveObject,
@@ -850,7 +850,7 @@ pub struct Avm1<'gc> {
     lazy_initialized_prototypes: Vec<ObjectWeak<'gc>>,
 }
 
-/// Snapshot of AVM1 execution values and scalar interpreter flags.
+/// Snapshot of AVM1 execution values, pending actions, and interpreter flags.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Avm1RuntimeSnapshot {
@@ -867,6 +867,9 @@ pub struct Avm1RuntimeSnapshot {
     /// current display tree.
     #[cfg_attr(feature = "serde", serde(default))]
     clip_exec_entries: Vec<ClipExecEntrySnapshot>,
+    /// AVM1 action work waiting at the frame boundary.
+    #[cfg_attr(feature = "serde", serde(default))]
+    action_queue: Vec<QueuedActionSnapshot>,
     /// Bytecode-backed function objects whose global scope placeholders must be rebound.
     #[cfg_attr(feature = "serde", serde(default))]
     function_object_ids: Vec<NodeId>,
@@ -908,6 +911,7 @@ impl Avm1RuntimeSnapshot {
     pub fn capture<'gc>(
         avm1: &Avm1<'gc>,
         stage: DisplayObject<'gc>,
+        action_queue: &ActionQueue<'gc>,
         mc: &Mutation<'gc>,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<Self, PlayerStateGraphError> {
@@ -940,6 +944,7 @@ impl Avm1RuntimeSnapshot {
         let global_case_insensitive = avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?;
         let display_tree = snapshot_display_tree_with_avm1(stage, mc, graph)?;
         let clip_exec_entries = snapshot_clip_exec_entries(avm1, stage, mc, graph)?;
+        let action_queue = snapshot_action_queue(avm1, action_queue, stage, mc, graph)?;
         let function_object_ids =
             graph.node_ids_with_type_tag(crate::avm1::object::FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG);
         let native_callable_aliases = graph
@@ -966,6 +971,7 @@ impl Avm1RuntimeSnapshot {
             native_callable_aliases,
             clip_exec_paths: Vec::new(),
             clip_exec_entries,
+            action_queue,
             halted: avm1.halted,
             max_recursion_depth: avm1.max_recursion_depth,
             has_mouse_listener: avm1.has_mouse_listener,
@@ -991,6 +997,11 @@ impl Avm1RuntimeSnapshot {
                 }
             }))
             .chain(self.function_object_ids.iter().copied())
+            .chain(
+                self.action_queue
+                    .iter()
+                    .flat_map(QueuedActionSnapshot::root_node_ids),
+            )
             .chain(
                 self.external_callable_bindings
                     .iter()
@@ -1156,6 +1167,7 @@ impl Avm1RuntimeSnapshot {
             tracing::warn!(?error, "failed to restore AVM1 clip execution list");
             return Err(error);
         }
+        restore_action_queue(context, stage, &self.action_queue, graph)?;
         Ok(())
     }
 }
@@ -1181,6 +1193,117 @@ struct ExternalCallableBindingSnapshot {
 struct NativeCallableAliasSnapshot {
     node_id: NodeId,
     code_node: NodeId,
+}
+
+/// Serializable action work that was queued but had not started at checkpoint time.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct QueuedActionSnapshot {
+    clip_target: ActionTargetSnapshot,
+    action_type: ActionTypeSnapshot,
+    is_unload: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum ActionTargetSnapshot {
+    DisplayPath(Vec<u32>),
+    /// Index in the AVM1 clip execution list, used for detached unload targets.
+    ClipExecIndex(u32),
+}
+
+impl QueuedActionSnapshot {
+    fn root_node_ids(&self) -> Vec<NodeId> {
+        self.action_type.root_node_ids()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum ActionNameSnapshot {
+    MovieClipInitialize,
+    MovieClipEvent,
+    MovieClipAction,
+    ButtonEvent,
+}
+
+impl ActionNameSnapshot {
+    fn capture(name: &str) -> Result<Self, PlayerStateGraphError> {
+        match name {
+            "[MovieClip initialize]" => Ok(Self::MovieClipInitialize),
+            "[MovieClip event]" => Ok(Self::MovieClipEvent),
+            "[MovieClip action]" => Ok(Self::MovieClipAction),
+            "[Button event]" => Ok(Self::ButtonEvent),
+            _ => Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        }
+    }
+
+    fn restore(&self) -> &'static str {
+        match self {
+            Self::MovieClipInitialize => "[MovieClip initialize]",
+            Self::MovieClipEvent => "[MovieClip event]",
+            Self::MovieClipAction => "[MovieClip action]",
+            Self::ButtonEvent => "[Button event]",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum ActionTypeSnapshot {
+    Normal {
+        bytecode: Vec<u8>,
+        name: ActionNameSnapshot,
+    },
+    Initialize {
+        bytecode: Vec<u8>,
+        name: ActionNameSnapshot,
+    },
+    Construct {
+        constructor: Option<Avm1ValueSnapshot>,
+        events: Vec<Vec<u8>>,
+    },
+    Method {
+        object: Avm1ValueSnapshot,
+        name: SnapshotString,
+        args: Vec<Avm1ValueSnapshot>,
+    },
+    NotifyListeners {
+        listener: SnapshotString,
+        method: SnapshotString,
+        args: Vec<Avm1ValueSnapshot>,
+    },
+}
+
+impl ActionTypeSnapshot {
+    fn root_node_ids(&self) -> Vec<NodeId> {
+        let mut roots = Vec::new();
+        let mut add_value = |value: &Avm1ValueSnapshot| {
+            if let Some(id) = value.strong_node_id() {
+                roots.push(id);
+            }
+        };
+        match self {
+            Self::Normal { .. } | Self::Initialize { .. } => {}
+            Self::Construct { constructor, .. } => {
+                if let Some(constructor) = constructor {
+                    add_value(constructor);
+                }
+            }
+            Self::Method { object, args, .. } => {
+                add_value(object);
+                for arg in args {
+                    add_value(arg);
+                }
+            }
+            Self::NotifyListeners { args, .. } => {
+                for arg in args {
+                    add_value(arg);
+                }
+            }
+        }
+        roots
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1218,6 +1341,176 @@ fn find_display_path<'gc>(
         path.pop();
     }
     false
+}
+
+fn snapshot_action_queue<'gc>(
+    avm1: &Avm1<'gc>,
+    action_queue: &ActionQueue<'gc>,
+    stage: DisplayObject<'gc>,
+    mc: &Mutation<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<Vec<QueuedActionSnapshot>, PlayerStateGraphError> {
+    action_queue
+        .iter_actions()
+        .map(|action| {
+            let mut clip_path = Vec::new();
+            let clip_target = if find_display_path(stage, action.clip, &mut clip_path) {
+                ActionTargetSnapshot::DisplayPath(clip_path)
+            } else {
+                let mut current = avm1.clip_exec_list;
+                let mut found = None;
+                let mut index = 0_u32;
+                while let Some(clip) = current {
+                    if DisplayObject::ptr_eq(DisplayObject::from(clip), action.clip) {
+                        found = Some(index);
+                        break;
+                    }
+                    index = index
+                        .checked_add(1)
+                        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                    current = clip.next_avm1_clip();
+                }
+                ActionTargetSnapshot::ClipExecIndex(
+                    found.ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?,
+                )
+            };
+            let action_type = match &action.action_type {
+                ActionType::Normal { bytecode, name } => ActionTypeSnapshot::Normal {
+                    bytecode: bytecode.as_ref().to_vec(),
+                    name: ActionNameSnapshot::capture(name)?,
+                },
+                ActionType::Initialize { bytecode, name } => ActionTypeSnapshot::Initialize {
+                    bytecode: bytecode.as_ref().to_vec(),
+                    name: ActionNameSnapshot::capture(name)?,
+                },
+                ActionType::Construct {
+                    constructor,
+                    events,
+                } => ActionTypeSnapshot::Construct {
+                    constructor: constructor
+                        .map(|object| Avm1ValueSnapshot::capture(Value::Object(object), mc, graph))
+                        .transpose()?,
+                    events: events.iter().map(|event| event.as_ref().to_vec()).collect(),
+                },
+                ActionType::Method { object, name, args } => ActionTypeSnapshot::Method {
+                    object: Avm1ValueSnapshot::capture(Value::Object(*object), mc, graph)?,
+                    name: SnapshotString::from_wstr(name.as_wstr()),
+                    args: args
+                        .iter()
+                        .copied()
+                        .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
+                        .collect::<Result<_, _>>()?,
+                },
+                ActionType::NotifyListeners {
+                    listener,
+                    method,
+                    args,
+                } => ActionTypeSnapshot::NotifyListeners {
+                    listener: SnapshotString::from_wstr(listener.as_wstr()),
+                    method: SnapshotString::from_wstr(method.as_wstr()),
+                    args: args
+                        .iter()
+                        .copied()
+                        .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
+                        .collect::<Result<_, _>>()?,
+                },
+            };
+            Ok(QueuedActionSnapshot {
+                clip_target,
+                action_type,
+                is_unload: action.is_unload,
+            })
+        })
+        .collect()
+}
+
+fn restore_action_queue<'gc>(
+    context: &mut UpdateContext<'gc>,
+    stage: DisplayObject<'gc>,
+    actions: &[QueuedActionSnapshot],
+    graph: &RestoredPlayerGraph<'gc>,
+) -> Result<(), PlayerStateRestoreError> {
+    let mut restored = ActionQueue::new();
+    for action in actions {
+        let clip = match &action.clip_target {
+            ActionTargetSnapshot::DisplayPath(path) => resolve_display_path(stage, path),
+            ActionTargetSnapshot::ClipExecIndex(index) => {
+                let mut current = context.avm1.clip_exec_list;
+                for _ in 0..*index {
+                    current = current.and_then(MovieClip::next_avm1_clip);
+                }
+                current.map(DisplayObject::from)
+            }
+        }
+        .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        let swf_version = clip.movie().version();
+        let restore_value = |value: &Avm1ValueSnapshot| value.restore(context.gc_context, graph);
+        let action_type = match &action.action_type {
+            ActionTypeSnapshot::Normal { bytecode, name } => ActionType::Normal {
+                bytecode: SwfSlice::from_bytes(bytecode.clone(), swf_version),
+                name: name.restore(),
+            },
+            ActionTypeSnapshot::Initialize { bytecode, name } => ActionType::Initialize {
+                bytecode: SwfSlice::from_bytes(bytecode.clone(), swf_version),
+                name: name.restore(),
+            },
+            ActionTypeSnapshot::Construct {
+                constructor,
+                events,
+            } => ActionType::Construct {
+                constructor: constructor
+                    .as_ref()
+                    .map(&restore_value)
+                    .transpose()?
+                    .map(|value| match value {
+                        Value::Object(object) => Ok(object),
+                        _ => Err(PlayerStateRestoreError::InvalidNodeData),
+                    })
+                    .transpose()?,
+                events: events
+                    .iter()
+                    .map(|event| SwfSlice::from_bytes(event.clone(), swf_version))
+                    .collect(),
+            },
+            ActionTypeSnapshot::Method { object, name, args } => {
+                let object = match restore_value(object)? {
+                    Value::Object(object) => object,
+                    _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+                };
+                ActionType::Method {
+                    object,
+                    name: AvmString::new(
+                        context.gc_context,
+                        name.to_wstring()
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                    ),
+                    args: args.iter().map(&restore_value).collect::<Result<_, _>>()?,
+                }
+            }
+            ActionTypeSnapshot::NotifyListeners {
+                listener,
+                method,
+                args,
+            } => ActionType::NotifyListeners {
+                listener: AvmString::new(
+                    context.gc_context,
+                    listener
+                        .to_wstring()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+                method: AvmString::new(
+                    context.gc_context,
+                    method
+                        .to_wstring()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+                args: args.iter().map(&restore_value).collect::<Result<_, _>>()?,
+            },
+        };
+        restored.queue_action(clip, action_type, action.is_unload);
+    }
+    *context.action_queue = restored;
+    Ok(())
 }
 
 fn resolve_display_path<'gc>(

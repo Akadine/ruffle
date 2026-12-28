@@ -2228,6 +2228,7 @@ impl Player {
             let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 &root.avm1,
                 DisplayObject::Stage(root.stage),
+                &root.action_queue,
                 mc,
                 &mut graph,
             )?;
@@ -2258,6 +2259,7 @@ impl Player {
             let runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 &root.avm1,
                 DisplayObject::Stage(root.stage),
+                &root.action_queue,
                 mc,
                 &mut graph,
             )?;
@@ -2281,6 +2283,7 @@ impl Player {
             let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 context.avm1,
                 DisplayObject::Stage(context.stage),
+                context.action_queue,
                 context.gc_context,
                 &mut graph,
             )?;
@@ -3943,6 +3946,31 @@ mod player_state_tests {
                         257,
                         false,
                     );
+                    let queued_clip = DisplayObject::Stage(context.stage);
+                    context.action_queue.queue_action(
+                        queued_clip,
+                        crate::context::ActionType::Normal {
+                            bytecode: crate::tag_utils::SwfSlice::from_bytes(vec![0x11], 10),
+                            name: "[MovieClip action]",
+                        },
+                        false,
+                    );
+                    context.action_queue.queue_action(
+                        queued_clip,
+                        crate::context::ActionType::Initialize {
+                            bytecode: crate::tag_utils::SwfSlice::from_bytes(vec![0x22], 10),
+                            name: "[MovieClip initialize]",
+                        },
+                        false,
+                    );
+                    context.action_queue.queue_action(
+                        queued_clip,
+                        crate::context::ActionType::Normal {
+                            bytecode: crate::tag_utils::SwfSlice::from_bytes(vec![0x33], 10),
+                            name: "[MovieClip action]",
+                        },
+                        false,
+                    );
                     return (unit_record.id, script_index);
                 }
             }
@@ -4023,6 +4051,27 @@ mod player_state_tests {
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .unwrap();
+        let queue_continuation_matches = restored.mutate_with_update_context(|context| {
+            let expected = [("initialize", 0x22), ("normal", 0x11), ("normal", 0x33)];
+            expected.into_iter().all(|(kind, byte)| {
+                let Some(action) = context.action_queue.pop_action() else {
+                    return false;
+                };
+                if !DisplayObject::ptr_eq(action.clip, DisplayObject::Stage(context.stage)) {
+                    return false;
+                }
+                match (kind, action.action_type) {
+                    ("initialize", crate::context::ActionType::Initialize { bytecode, .. }) => {
+                        bytecode.as_ref() == [byte]
+                    }
+                    ("normal", crate::context::ActionType::Normal { bytecode, .. }) => {
+                        bytecode.as_ref() == [byte]
+                    }
+                    _ => false,
+                }
+            }) && context.action_queue.pop_action().is_none()
+        });
+        assert!(queue_continuation_matches);
         let restored_timers = restored.mutate_with_update_context(|context| {
             let mut graph = PlayerStateGraphBuilder::new(&swf_hash, archive.header.clone());
             crate::timer::snapshot_timers(context, &mut graph).unwrap()

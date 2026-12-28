@@ -554,6 +554,11 @@ impl<'gc> ActionQueue<'gc> {
         });
     }
 
+    /// Iterate actions in the same priority/FIFO order used by `pop_action`.
+    pub fn iter_actions(&self) -> impl Iterator<Item = &QueuedAction<'gc>> {
+        self.action_queue.iter().flat_map(|(_, queue)| queue.iter())
+    }
+
     /// Sorts and drains the actions from the queue.
     pub fn pop_action(&mut self) -> Option<QueuedAction<'gc>> {
         // The correct order of iteration of `EnumMap::iter_mut` is guaranteed by the comment on the `enum_map::Enum` macro.
