@@ -79,6 +79,9 @@ pub struct LoaderInfoObjectData<'gc> {
 
     loader: Lock<Option<StageObject<'gc>>>,
 
+    /// Stable LoadManager identity retained across two-phase restoration.
+    owner_loader_handle: Cell<Option<crate::loader::LoaderHandle>>,
+
     /// Whether or not we've fired our 'init' event
     init_event_fired: Cell<bool>,
 
@@ -105,6 +108,7 @@ impl<'gc> LoaderInfoObject<'gc> {
         mc: &Mutation<'gc>,
         class: crate::avm2::object::ClassObject<'gc>,
         movie: SwfMovie<'gc>,
+        owner_loader_handle: Option<crate::loader::LoaderHandle>,
     ) -> Self {
         Self(Gc::new(
             mc,
@@ -112,6 +116,7 @@ impl<'gc> LoaderInfoObject<'gc> {
                 base: ScriptObjectData::new(class),
                 loaded_stream: Lock::new(LoaderStream::NotYetLoaded(movie, None, false)),
                 loader: Lock::new(None),
+                owner_loader_handle: Cell::new(owner_loader_handle),
                 init_event_fired: Cell::new(false),
                 complete_event_fired: Cell::new(false),
                 shared_events: Lock::new(Object::ScriptObject(crate::avm2::object::ScriptObject(
@@ -148,9 +153,11 @@ impl<'gc> LoaderInfoObject<'gc> {
         content_type: ContentType,
         expose_content: bool,
         errored: bool,
+        owner_loader_handle: Option<crate::loader::LoaderHandle>,
     ) {
         unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loaded_stream).set(stream);
         unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loader).set(None);
+        self.0.owner_loader_handle.set(owner_loader_handle);
         unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, shared_events).set(shared_events);
         unlock!(
             Gc::write(mc, self.0),
@@ -185,6 +192,7 @@ impl<'gc> LoaderInfoObject<'gc> {
                 base,
                 loaded_stream: Lock::new(LoaderStream::NotYetLoaded(movie, root_clip, is_stage)),
                 loader: Lock::new(loader),
+                owner_loader_handle: Cell::new(None),
                 init_event_fired: Cell::new(false),
                 complete_event_fired: Cell::new(false),
                 shared_events: Lock::new(
@@ -218,6 +226,27 @@ impl<'gc> LoaderInfoObject<'gc> {
 
     pub fn loader(self) -> Option<StageObject<'gc>> {
         self.0.loader.get()
+    }
+
+    /// Stable LoadManager identity used by a restored LoaderInfo shell before
+    /// its StageObject Loader edge is rebound.
+    pub fn owner_loader_handle(self) -> Option<crate::loader::LoaderHandle> {
+        self.0.owner_loader_handle.get()
+    }
+
+    /// Rebind the StageObject edge only when the restored manager identity
+    /// matches the stable key retained by the LoaderInfo shell.
+    pub fn bind_owner_loader(
+        self,
+        handle: crate::loader::LoaderHandle,
+        loader: StageObject<'gc>,
+        mc: &Mutation<'gc>,
+    ) -> bool {
+        if self.owner_loader_handle() != Some(handle) {
+            return false;
+        }
+        unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loader).set(Some(loader));
+        true
     }
 
     pub fn shared_events(self) -> Object<'gc> {
