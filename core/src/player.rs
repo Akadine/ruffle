@@ -2224,6 +2224,11 @@ impl Player {
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
         self.enter_arena(|mc, root, _| {
+            if !root.post_frame_callbacks.is_empty() {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header.clone());
             let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 &root.avm1,
@@ -2255,6 +2260,11 @@ impl Player {
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
         self.enter_arena(|mc, root, _| {
+            if !root.post_frame_callbacks.is_empty() {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
             let runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 &root.avm1,
@@ -2279,6 +2289,16 @@ impl Player {
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
         self.mutate_with_update_context(|context| {
+            // Frame-script cleanup work is scoped to UpdateContext and drained
+            // before a frame returns to Idle. Post-frame callbacks persist across
+            // updates, but their closures have no stable archive identity yet.
+            if !context.frame_script_cleanup_queue.is_empty()
+                || !context.post_frame_callbacks.is_empty()
+            {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header.clone());
             let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 context.avm1,
@@ -3758,6 +3778,33 @@ mod player_state_tests {
         source.set_is_playing(true);
         source.run_frame();
         source.set_is_playing(false);
+        let cleanup_queue_drained = source.mutate_with_update_context(|context| {
+            let Some(root_clip) = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+            else {
+                return false;
+            };
+            context.frame_script_cleanup_queue.push_back(root_clip);
+            run_all_phases_avm2(context);
+            context.frame_script_cleanup_queue.is_empty()
+                && *context.frame_phase == FramePhase::Idle
+        });
+        assert!(cleanup_queue_drained);
+        source.mutate_with_update_context(|context| {
+            context.post_frame_callbacks.push(PostFrameCallback {
+                callback: Box::new(|_, _| {}),
+                data: DisplayObject::Stage(context.stage),
+            });
+        });
+        assert!(matches!(
+            source.snapshot_runtime_archive(&"a".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Graph(
+                crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode
+            ))
+        ));
+        source.mutate_with_update_context(|context| context.post_frame_callbacks.clear());
         let global_key = source.mutate_with_update_context(|context| {
             let units = context
                 .avm2
