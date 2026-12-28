@@ -2504,7 +2504,10 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
-        if !archive.movie_loaders.is_empty() || !archive.loader_callbacks.is_empty() {
+        if !archive.movie_loaders.is_empty()
+            || !archive.loader_infos.is_empty()
+            || !archive.loader_callbacks.is_empty()
+        {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         if archive.avm1_runtime.is_some()
@@ -2573,7 +2576,10 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
-        if !archive.movie_loaders.is_empty() || !archive.loader_callbacks.is_empty() {
+        if !archive.movie_loaders.is_empty()
+            || !archive.loader_infos.is_empty()
+            || !archive.loader_callbacks.is_empty()
+        {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         if archive.avm1_runtime.is_none() {
@@ -2622,7 +2628,10 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
-        if !archive.movie_loaders.is_empty() || !archive.loader_callbacks.is_empty() {
+        if !archive.movie_loaders.is_empty()
+            || !archive.loader_infos.is_empty()
+            || !archive.loader_callbacks.is_empty()
+        {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         if archive.avm1_runtime.is_none() {
@@ -3347,6 +3356,7 @@ mod player_state_tests {
             context.post_frame_callbacks.first().unwrap().kind
         });
         assert_eq!(archive.loader_callbacks.len(), 1);
+        assert!(!archive.loader_infos.is_empty());
         assert_eq!(
             archive.loader_callbacks[0].kind,
             crate::player_state::LoaderCallbackArchiveKind::MovieComplete
@@ -3369,6 +3379,26 @@ mod player_state_tests {
         let movie_id = loader
             .movie_data
             .expect("loadBytes SWF has parsed movie data");
+        let loader_info = *archive
+            .loader_infos
+            .iter()
+            .find(|info| info.handle == loader.handle)
+            .expect("LoaderInfo record is keyed by the callback's LoaderHandle");
+        assert_eq!(loader_info.handle, loader.handle);
+        assert_eq!(loader_info.movie_data, loader.movie_data);
+        assert_eq!(
+            loader_info.stream_kind,
+            crate::player_state::LoaderInfoStreamKind::NotYetLoaded
+        );
+        assert!(loader_info.has_loader);
+        assert!(loader_info.has_display_root);
+        assert_eq!(
+            loader_info.content_type,
+            crate::player_state::LoaderInfoContentType::Swf
+        );
+        assert!(!loader_info.init_event_fired);
+        assert!(!loader_info.complete_event_fired);
+        assert!(!loader_info.errored);
         let encoded = archive.to_json().unwrap();
         let archive = crate::player_state::PlayerStateArchive::from_json(&encoded).unwrap();
         assert_eq!(archive.loader_callbacks.len(), 1);
@@ -3378,6 +3408,12 @@ mod player_state_tests {
         );
         assert_eq!(archive.loader_callbacks[0].handle, loader.handle);
         assert_eq!(archive.loader_callbacks[0].display_root, None);
+        let restored_loader_info = archive
+            .loader_infos
+            .iter()
+            .find(|info| info.handle == loader.handle)
+            .expect("serialized LoaderInfo record retains its LoaderHandle");
+        assert_eq!(restored_loader_info.movie_data, Some(movie_id));
         let restored_movie = archive.restore_swf_movie_data(movie_id).unwrap();
         assert!(restored_movie.is_movie());
         assert!(restored_movie.is_from_bytes());

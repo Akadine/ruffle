@@ -182,6 +182,17 @@ impl<'gc> LoaderInfoObject<'gc> {
         self.0.init_event_fired.get()
     }
 
+    /// Returns whether the SWF's complete event has been delivered.
+    pub fn complete_event_fired(self) -> bool {
+        self.0.complete_event_fired.get()
+    }
+
+    /// Raw content type for checkpoint capture (unlike the ActionScript-facing
+    /// getter, this does not hide it before the init event).
+    pub fn content_type_for_snapshot(self) -> ContentType {
+        self.0.content_type.get()
+    }
+
     pub fn reset_init_and_complete_events(self) {
         self.0.init_event_fired.set(false);
         self.0.complete_event_fired.set(false);

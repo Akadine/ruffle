@@ -36,8 +36,8 @@ use crate::events::ClipEvent;
 use crate::limits::ExecutionLimit;
 use crate::player::{Player, PostFrameCallback, PostFrameCallbackKind};
 use crate::player_state::{
-    MovieLoaderArchiveRecord, MovieLoaderArchiveStatus, MovieLoaderVmKind, PlayerStateArchive,
-    PlayerStateArchiveError,
+    LoaderInfoArchiveRecord, LoaderInfoContentType, LoaderInfoStreamKind, MovieLoaderArchiveRecord,
+    MovieLoaderArchiveStatus, MovieLoaderVmKind, PlayerStateArchive, PlayerStateArchiveError,
 };
 use crate::streams::{NetStream, NetStreamHandle};
 use crate::string::{AvmString, StringContext};
@@ -306,6 +306,46 @@ impl<'gc> LoadManager<'gc> {
                 status,
                 vm_kind,
             })?;
+            if let MovieLoaderVMData::Avm2 { loader_info, .. } = loader.vm_data {
+                let stream = loader_info.loader_stream();
+                let (movie, stream_kind, is_stage, has_display_root) = match stream {
+                    LoaderStream::NotYetLoaded(movie, root, is_stage) => (
+                        movie,
+                        LoaderInfoStreamKind::NotYetLoaded,
+                        is_stage,
+                        root.is_some(),
+                    ),
+                    LoaderStream::Swf(movie, _root) => {
+                        (movie, LoaderInfoStreamKind::Swf, false, true)
+                    }
+                };
+                let movie_data = archive.add_swf_movie_data(
+                    movie
+                        .snapshot()
+                        .map_err(|_| PlayerStateArchiveError::InvalidSwfMovieData)?,
+                )?;
+                let content_type = match loader_info.content_type_for_snapshot() {
+                    ContentType::Swf => LoaderInfoContentType::Swf,
+                    ContentType::Jpeg => LoaderInfoContentType::Jpeg,
+                    ContentType::JpegXr => LoaderInfoContentType::JpegXr,
+                    ContentType::Png => LoaderInfoContentType::Png,
+                    ContentType::Gif => LoaderInfoContentType::Gif,
+                    ContentType::Unknown => LoaderInfoContentType::Unknown,
+                };
+                archive.add_loader_info(LoaderInfoArchiveRecord {
+                    handle,
+                    movie_data: Some(movie_data),
+                    stream_kind,
+                    is_stage,
+                    has_display_root,
+                    has_loader: loader_info.loader().is_some(),
+                    init_event_fired: loader_info.init_event_fired(),
+                    complete_event_fired: loader_info.complete_event_fired(),
+                    content_type,
+                    expose_content: loader_info.expose_content(),
+                    errored: loader_info.errored(),
+                })?;
+            }
         }
         Ok(())
     }
