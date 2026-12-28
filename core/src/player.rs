@@ -2331,9 +2331,14 @@ impl Player {
             )? {
                 graph.add_root(global_id);
             }
+            let timers = crate::timer::snapshot_timers(context, &mut graph)?;
+            for timer_root in timers.root_node_ids() {
+                graph.add_root(timer_root);
+            }
             avm1_runtime.refresh_native_callable_aliases(&graph)?;
             graph.set_avm1_runtime(avm1_runtime);
             let mut archive = graph.finish()?;
+            archive.timers = Some(timers);
             archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
             archive.avm2_translation_units = context
                 .avm2
@@ -2498,7 +2503,7 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
-        if archive.avm1_runtime.is_none() {
+        if archive.avm1_runtime.is_none() || archive.timers.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
 
@@ -2541,6 +2546,14 @@ impl Player {
                     .as_ref()
                     .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
                     .restore_into(context, &graph)?;
+                crate::timer::restore_timers(
+                    context,
+                    archive
+                        .timers
+                        .as_ref()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?,
+                    &graph,
+                )?;
                 Ok::<_, PlayerStateOperationError>(())
             })();
             restore_shells.clear();
@@ -3754,6 +3767,14 @@ mod player_state_tests {
                         crate::avm2::Value::Integer(731),
                         context.gc_context,
                     );
+                    context.timers.add_timer(
+                        crate::timer::TimerCallback::Avm2Callback {
+                            closure: None,
+                            params: vec![crate::avm2::Value::Integer(997)],
+                        },
+                        257,
+                        false,
+                    );
                     return (unit_record.id, script_index);
                 }
             }
@@ -3779,6 +3800,11 @@ mod player_state_tests {
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .unwrap();
+        let restored_timers = restored.mutate_with_update_context(|context| {
+            let mut graph = PlayerStateGraphBuilder::new(&swf_hash, archive.header.clone());
+            crate::timer::snapshot_timers(context, &mut graph).unwrap()
+        });
+        assert_eq!(archive.timers.as_ref(), Some(&restored_timers));
         let global_matches = restored.mutate_with_update_context(|context| {
             context
                 .avm2
