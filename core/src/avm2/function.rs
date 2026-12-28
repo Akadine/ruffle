@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::fmt;
 
 /// Represents a bound method.
-#[derive(Clone, Collect)]
+#[derive(Clone, Copy, Collect)]
 #[collect(no_drop)]
 pub struct BoundMethod<'gc> {
     /// The method code to execute from a given ABC file.
@@ -84,6 +84,18 @@ impl<'gc> BoundMethod<'gc> {
 
     pub fn as_method(&self) -> Method<'gc> {
         self.method
+    }
+
+    pub fn scope_chain(&self) -> ScopeChain<'gc> {
+        self.scope
+    }
+
+    pub fn bound_receiver(&self) -> Option<Value<'gc>> {
+        self.bound_receiver
+    }
+
+    pub fn bound_superclass(&self) -> Option<ClassObject<'gc>> {
+        self.bound_superclass
     }
 
     pub fn debug_full_name(&self) -> WString {

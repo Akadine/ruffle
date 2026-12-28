@@ -117,6 +117,7 @@ pub use crate::avm2::object::font_description_object::{
     FontDescriptionObject, FontDescriptionObjectWeak, font_description_allocator,
 };
 pub use crate::avm2::object::font_object::{FontObject, FontObjectWeak, font_allocator};
+pub(crate) use crate::avm2::object::function_object::FunctionObjectData;
 pub use crate::avm2::object::function_object::{FunctionObject, FunctionObjectWeak};
 pub use crate::avm2::object::index_buffer_3d_object::{
     IndexBuffer3DObject, IndexBuffer3DObjectWeak,

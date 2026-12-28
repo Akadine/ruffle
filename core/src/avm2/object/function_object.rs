@@ -30,7 +30,15 @@ impl fmt::Debug for FunctionObject<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FunctionObject")
             .field("ptr", &Gc::as_ptr(self.0))
-            .field("name", &self.0.exec.debug_full_name())
+            .field(
+                "name",
+                &self
+                    .0
+                    .exec
+                    .get()
+                    .expect("FunctionObject shell has no executable")
+                    .debug_full_name(),
+            )
             .finish()
     }
 }
@@ -43,7 +51,7 @@ pub struct FunctionObjectData<'gc> {
     base: ScriptObjectData<'gc>,
 
     /// Executable code
-    exec: BoundMethod<'gc>,
+    exec: Lock<Option<BoundMethod<'gc>>>,
 
     /// Attached prototype (note: not the same thing as base object's proto)
     prototype: Lock<Option<Object<'gc>>>,
@@ -74,7 +82,7 @@ impl<'gc> FunctionObject<'gc> {
             context.gc(),
             FunctionObjectData {
                 base: ScriptObjectData::new(fn_class),
-                exec,
+                exec: Lock::new(Some(exec)),
                 prototype: Lock::new(Some(es3_proto)),
             },
         ));
@@ -94,7 +102,11 @@ impl<'gc> FunctionObject<'gc> {
         receiver: Value<'gc>,
         arguments: FunctionArgs<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        let exec = &self.0.exec;
+        let exec = self
+            .0
+            .exec
+            .get()
+            .expect("FunctionObject shell has no executable");
 
         exec.exec(receiver, arguments, activation, Some(self))
     }
@@ -104,7 +116,12 @@ impl<'gc> FunctionObject<'gc> {
         activation: &mut Activation<'_, 'gc>,
         arguments: FunctionArgs<'_, 'gc>,
     ) -> Result<Object<'gc>, Error<'gc>> {
-        let method = self.0.exec.as_method();
+        let method = self
+            .0
+            .exec
+            .get()
+            .expect("FunctionObject shell has no executable")
+            .as_method();
         if method.bound_class().is_some() {
             // If the Method is class-bound, attempting to construct it throws
             // an error
@@ -147,8 +164,27 @@ impl<'gc> FunctionObject<'gc> {
         unlock!(Gc::write(mc, self.0), FunctionObjectData, prototype).set(proto);
     }
 
-    pub fn executable(&self) -> &BoundMethod<'gc> {
-        &self.0.exec
+    /// Allocate an edge-empty function shell for two-phase archive restoration.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, function_class: ClassObject<'gc>) -> Self {
+        Self(Gc::new(
+            mc,
+            FunctionObjectData {
+                base: ScriptObjectData::new(function_class),
+                exec: Lock::new(None),
+                prototype: Lock::new(None),
+            },
+        ))
+    }
+
+    pub(crate) fn set_executable(&self, exec: BoundMethod<'gc>, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.0), FunctionObjectData, exec).set(Some(exec));
+    }
+
+    pub fn executable(&self) -> BoundMethod<'gc> {
+        self.0
+            .exec
+            .get()
+            .expect("FunctionObject shell has no executable")
     }
 }
 
@@ -158,7 +194,12 @@ impl<'gc> TObject<'gc> for FunctionObject<'gc> {
     }
 
     fn to_string(&self, mc: &Mutation<'gc>) -> AvmString<'gc> {
-        let method = self.0.exec.as_method();
+        let method = self
+            .0
+            .exec
+            .get()
+            .expect("FunctionObject shell has no executable")
+            .as_method();
         let method_index = method.abc_method_index();
 
         AvmString::new_utf8(mc, format!("[object Function-{method_index}]"))
