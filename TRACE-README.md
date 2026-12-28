@@ -71,10 +71,9 @@ and preserve supported static slots/properties. Script globals with unsupported 
 preflight; playerglobal scripts are rebuilt from target bootstrap. Classes using non-ScriptObject allocators, mutated
 ClassObject.prototype contents, and most other AVM2 Player roots remain unsupported. The combined
 `snapshot_runtime_archive`/`restore_runtime_archive` path is wired to debug-worker startup/save/restore. Unsupported
-AVM2 Script globals are skipped during preflight, new schema-7 saves store detached AVM1 clip subtrees and wrapper
+AVM2 Script globals are skipped during preflight, new schema-8 saves store detached AVM1 clip subtrees and wrapper
 graphs using structural identity; legacy schema-5 archives retain ordinal reads. A cold no-frame Player test covers the
-structural schema-7 path and schema-5/schema-6 compatibility. Timer heap/deadlines/callback arguments are captured, while
-non-timer Player-owned queues remain uncovered. Custom prototype overrides on supported plain
+structural schema-8 path and schema-5/schema-6/schema-7 compatibility. Timer heap/deadlines/callback arguments and the AVM1 action queue are captured. Action queue restoration preserves priority/FIFO ordering, rebinds on-tree display targets, and maps detached AVM1 clips through the restored clip-execution list; untracked detached targets fail closed. PlayerEvent input is dispatched synchronously (there is no Player-owned pending-event queue); frame-script cleanup and post-frame callback queues remain uncovered. Custom prototype overrides on supported plain
 Object/Array/FunctionObject and custom ScriptObject nodes are restored as graph edges when the prototype object is
 supported. Native callables are rebound through global/prototype data and accessor aliases, and their mutable own
 properties are archived. Distinct runtime-created `FunctionObject`s can rebind by a process-local executable identity to
