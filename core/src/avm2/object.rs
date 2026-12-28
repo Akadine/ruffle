@@ -89,7 +89,7 @@ pub use crate::avm2::object::bitmapdata_object::{
 pub use crate::avm2::object::bytearray_object::{
     ByteArrayObject, ByteArrayObjectWeak, byte_array_allocator,
 };
-pub use crate::avm2::object::class_object::{ClassObject, ClassObjectWeak};
+pub use crate::avm2::object::class_object::{ClassObject, ClassObjectData, ClassObjectWeak};
 pub use crate::avm2::object::collator_object::{
     CollatorObject, CollatorObjectWeak, CollatorOptions, LastOperationStatus, collator_allocator,
 };

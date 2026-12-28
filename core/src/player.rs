@@ -2263,7 +2263,7 @@ impl Player {
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
         self.enter_arena(|mc, root, _| {
-            let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
+            let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header.clone());
             let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 &root.avm1,
                 DisplayObject::Stage(root.stage),
@@ -2308,9 +2308,8 @@ impl Player {
         })
     }
 
-    /// Capture a rooted AVM2 Object/Array/FunctionObject subgraph using Player classes.
-    /// This is a typed graph building block; domain globals and full-Player
-    /// runtime roots are not yet attached to the Player archive.
+    /// Capture a rooted AVM2 object graph plus every loaded Script global object.
+    /// Script initializers are inspected but never run by snapshotting.
     #[allow(dead_code)] // Kept as an internal seam until per-domain roots call it.
     pub(crate) fn snapshot_avm2_object_archive(
         &mut self,
@@ -2319,10 +2318,15 @@ impl Player {
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
         self.mutate_with_update_context(|context| {
-            let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
+            let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header.clone());
             let object = root_object.fetch(context);
             let root_id = snapshot_object_root(object, context, &mut graph)?;
             graph.add_root(root_id);
+            for global_id in crate::avm2::player_state::snapshot_loaded_script_globals(
+                context, &mut graph, &header,
+            )? {
+                graph.add_root(global_id);
+            }
             let mut archive = graph.finish()?;
             archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
             archive.avm2_translation_units = context
@@ -2332,9 +2336,9 @@ impl Player {
         })
     }
 
-    /// Restore one rooted AVM2 Object/Array/FunctionObject graph in a cold Player.
-    /// The returned handle is rooted, but domain-global and full-Player root
-    /// reattachment remains a later step.
+    /// Restore an AVM2 object graph and its Script globals in a cold Player.
+    /// The first root is returned as a rooted handle; Script-global roots are
+    /// reattached by stable TranslationUnit/script indexes.
     #[allow(dead_code)] // Kept as an internal seam until per-domain roots call it.
     pub(crate) fn restore_avm2_object_archive(
         &mut self,
@@ -2349,7 +2353,7 @@ impl Player {
         }
         archive.validate_swf(swf_sha256)?;
         if archive.avm1_runtime.is_some()
-            || archive.root_nodes.len() != 1
+            || archive.root_nodes.is_empty()
             || archive.avm2_domains.is_empty()
             || archive.avm2_translation_units.is_empty()
         {
@@ -3324,77 +3328,102 @@ mod player_state_tests {
         source.run_frame();
         source.set_is_playing(false);
 
-        let (object_handle, class_key, slot_count) = source.mutate_with_update_context(|context| {
-            let unit_count = context
-                .avm2
-                .snapshot_translation_unit_registry(context.gc_context)
-                .len();
-            let mut found = None;
-            'units: for unit_id in 0..unit_count as u32 {
-                let Some(unit) = context
+        let (object_handle, class_key, slot_count, global_key) =
+            source.mutate_with_update_context(|context| {
+                let unit_count = context
                     .avm2
-                    .translation_unit_by_id(context.gc_context, unit_id)
-                else {
-                    continue;
-                };
-                for class_index in 0..unit.abc().instances.len() as u32 {
-                    let domain = unit.domain();
-                    let mut activation =
-                        crate::avm2::activation::Activation::from_domain(context, domain);
-                    activation.set_outer(ScopeChain::new(domain));
-                    let loaded = unit.load_class(class_index, &mut activation);
-                    drop(activation);
-                    let Ok(class) = loaded else {
-                        continue;
-                    };
-                    if class.name().local_name().to_utf8_lossy() != "NoAliasClass" {
-                        continue;
-                    }
-                    let Some(class_object) = class.class_object() else {
-                        continue;
-                    };
-                    let instance = ScriptObject(gc_arena::Gc::new(
-                        context.gc_context,
-                        ScriptObjectData::new(class_object),
-                    ));
-                    let slot_count = instance.base().vtable().slot_count();
-                    if slot_count == 0 {
-                        continue;
-                    }
-                    instance.base().set_slot(
-                        0,
-                        crate::avm2::Value::String(AvmString::new_utf8(
-                            context.gc_context,
-                            "checkpoint slot",
-                        )),
-                        context.gc_context,
-                    );
-                    instance.set_dynamic_property(
-                        AvmString::new_utf8(context.gc_context, "checkpointDynamic"),
-                        crate::avm2::Value::Integer(83),
-                        context.gc_context,
-                    );
-                    let custom_proto = ScriptObject::new_object(context);
-                    custom_proto.set_dynamic_property(
-                        AvmString::new_utf8(context.gc_context, "customClassProtoMarker"),
-                        crate::avm2::Value::Integer(97),
-                        context.gc_context,
-                    );
-                    instance.base().set_proto(context.gc_context, custom_proto);
-                    let unit_id = context
+                    .snapshot_translation_unit_registry(context.gc_context)
+                    .len();
+                let mut found = None;
+                'units: for unit_id in 0..unit_count as u32 {
+                    let Some(unit) = context
                         .avm2
-                        .translation_unit_id(context.gc_context, unit)
-                        .expect("loaded class must belong to a registered TranslationUnit");
-                    found = Some((
-                        Avm2ObjectHandle::stash(context, instance.into()),
-                        (unit_id, class_index),
-                        slot_count,
-                    ));
-                    break 'units;
+                        .translation_unit_by_id(context.gc_context, unit_id)
+                    else {
+                        continue;
+                    };
+                    for class_index in 0..unit.abc().instances.len() as u32 {
+                        let domain = unit.domain();
+                        let mut activation =
+                            crate::avm2::activation::Activation::from_domain(context, domain);
+                        activation.set_outer(ScopeChain::new(domain));
+                        let loaded = unit.load_class(class_index, &mut activation);
+                        drop(activation);
+                        let Ok(class) = loaded else {
+                            continue;
+                        };
+                        if class.name().local_name().to_utf8_lossy() != "NoAliasClass" {
+                            continue;
+                        }
+                        let Some(class_object) = class.class_object() else {
+                            continue;
+                        };
+                        let mut global_key = None;
+                        for script_index in 0..unit.abc().scripts.len() as u32 {
+                            let Some(script) = unit.get_script(script_index as usize) else {
+                                continue;
+                            };
+                            if script.domain().is_playerglobals_domain(&context.avm2) {
+                                continue;
+                            }
+                            let Avm2Object::ScriptObject(global) =
+                                script.global_object_for_snapshot()
+                            else {
+                                continue;
+                            };
+                            global.set_dynamic_property(
+                                AvmString::new_utf8(context.gc_context, "checkpointDomainGlobal"),
+                                crate::avm2::Value::Integer(109),
+                                context.gc_context,
+                            );
+                            global_key = Some((unit_id, script_index));
+                            break;
+                        }
+                        let global_key = global_key
+                            .expect("fixture should expose an application Script global object");
+                        let instance = ScriptObject(gc_arena::Gc::new(
+                            context.gc_context,
+                            ScriptObjectData::new(class_object),
+                        ));
+                        let slot_count = instance.base().vtable().slot_count();
+                        if slot_count == 0 {
+                            continue;
+                        }
+                        instance.base().set_slot(
+                            0,
+                            crate::avm2::Value::String(AvmString::new_utf8(
+                                context.gc_context,
+                                "checkpoint slot",
+                            )),
+                            context.gc_context,
+                        );
+                        instance.set_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "checkpointDynamic"),
+                            crate::avm2::Value::Integer(83),
+                            context.gc_context,
+                        );
+                        let custom_proto = ScriptObject::new_object(context);
+                        custom_proto.set_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "customClassProtoMarker"),
+                            crate::avm2::Value::Integer(97),
+                            context.gc_context,
+                        );
+                        instance.base().set_proto(context.gc_context, custom_proto);
+                        let unit_id = context
+                            .avm2
+                            .translation_unit_id(context.gc_context, unit)
+                            .expect("loaded class must belong to a registered TranslationUnit");
+                        found = Some((
+                            Avm2ObjectHandle::stash(context, instance.into()),
+                            (unit_id, class_index),
+                            slot_count,
+                            global_key,
+                        ));
+                        break 'units;
+                    }
                 }
-            }
-            found.expect("fixture should expose a slotted NoAliasClass ABC instance")
-        });
+                found.expect("fixture should expose a slotted NoAliasClass ABC instance")
+            });
         let swf_hash = "f".repeat(64);
         let archive = source
             .snapshot_avm2_object_archive(&object_handle, &swf_hash)
@@ -3404,6 +3433,18 @@ mod player_state_tests {
             .iter()
             .find(|node| node.type_tag == "ruffle.avm2.custom_script_object.v1")
             .expect("custom ABC instance should have a typed archive node");
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.script_global.v1")
+        );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.class_object.v1")
+        );
         assert_eq!(
             custom_node.payload["class"]["unit_id"].as_u64(),
             Some(class_key.0 as u64)
@@ -3457,7 +3498,19 @@ mod player_state_tests {
                     Some(crate::avm2::Value::Integer(97))
                 )
             });
-            class_matches && slot_matches && dynamic_matches && prototype_matches
+            let global_matches = context
+                .avm2
+                .translation_unit_by_id(context.gc_context, global_key.0)
+                .and_then(|unit| unit.get_script(global_key.1 as usize))
+                .is_some_and(|script| {
+                    matches!(
+                        script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "checkpointDomainGlobal",),
+                        ),
+                        Some(crate::avm2::Value::Integer(109))
+                    )
+                });
+            class_matches && slot_matches && dynamic_matches && prototype_matches && global_matches
         });
         assert!(graph_matches);
     }
