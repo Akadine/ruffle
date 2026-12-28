@@ -266,12 +266,12 @@ impl<'gc> MovieClipReference<'gc> {
 /// Codec for the AVM1 movie-clip reference wrapper.
 pub(crate) struct MovieClipReferenceSnapshotCodec;
 
-impl PlayerStateNodeCodec for MovieClipReferenceSnapshotCodec {
+impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipReferenceSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         MOVIE_CLIP_REFERENCE_SNAPSHOT_TYPE_TAG
     }
 
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
@@ -300,7 +300,7 @@ impl PlayerStateNodeCodec for MovieClipReferenceSnapshotCodec {
         Ok(Gc::erase(Gc::new(mc, data)))
     }
 
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,

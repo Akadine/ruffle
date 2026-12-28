@@ -587,20 +587,21 @@ pub enum PlayerStateGraphError {
 ///
 /// `allocate_shell` must create a valid instance with all graph edges empty.
 /// `restore_edges` runs only after every shell has been allocated and may then
-/// resolve cyclic references through `RestoredPlayerGraph`.
-pub trait PlayerStateNodeCodec {
+/// resolve cyclic references through `RestoredPlayerGraph`. The arena lifetime
+/// lets Player-local codecs retain preloaded class handles for typed shells.
+pub trait PlayerStateNodeCodec<'gc> {
     /// Stable archive tag for the runtime node kind.
     fn type_tag(&self) -> &'static str;
 
     /// Allocate one valid, edge-empty GC shell from its scalar payload.
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError>;
 
     /// Populate references after all node shells exist.
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,
@@ -667,7 +668,7 @@ pub fn restore_player_state_graph<'gc>(
     archive: &PlayerStateArchive,
     mc: &Mutation<'gc>,
     rooted_shells: &mut Vec<Gc<'gc, ()>>,
-    codecs: &[&dyn PlayerStateNodeCodec],
+    codecs: &[&dyn PlayerStateNodeCodec<'gc>],
 ) -> Result<RestoredPlayerGraph<'gc>, PlayerStateRestoreError> {
     archive.validate()?;
     let mut codec_by_tag = HashMap::with_capacity(codecs.len());
@@ -989,12 +990,12 @@ mod tests {
 
     struct RestoreTestCodec;
 
-    impl PlayerStateNodeCodec for RestoreTestCodec {
+    impl<'gc> PlayerStateNodeCodec<'gc> for RestoreTestCodec {
         fn type_tag(&self) -> &'static str {
             "test.restore-node.v1"
         }
 
-        fn allocate_shell<'gc>(
+        fn allocate_shell(
             &self,
             mc: &Mutation<'gc>,
             payload: &serde_json::Value,
@@ -1009,7 +1010,7 @@ mod tests {
             )))
         }
 
-        fn restore_edges<'gc>(
+        fn restore_edges(
             &self,
             mc: &Mutation<'gc>,
             shell: Gc<'gc, ()>,
