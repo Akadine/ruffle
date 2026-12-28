@@ -7,6 +7,7 @@ use crate::avm2::dynamic_map::DynamicKey;
 use crate::avm2::object::{
     ArrayObject, ClassObject, Object, ScriptObject, ScriptObjectData, ScriptObjectWrapper, TObject,
 };
+use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::value::Avm2ValueSnapshot;
 use crate::context::UpdateContext;
 use crate::player_state::{
@@ -18,6 +19,84 @@ use gc_arena::{DynamicRoot, DynamicRootSet, Gc, Mutation, Rootable};
 
 const SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.script_object.v1";
 const ARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.array_object.v1";
+
+/// Serializable AVM2 closure environment, including its target domain ID.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct ScopeChainSnapshot {
+    pub domain_id: u32,
+    pub scopes: Vec<ScopeSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct ScopeSnapshot {
+    pub with: bool,
+    pub value: Avm2ValueSnapshot,
+}
+
+/// Capture a closure's explicit scope values and retain their object graph as
+/// roots. The owning FunctionObject codec can embed this payload in its node.
+pub(crate) fn snapshot_scope_chain<'gc>(
+    scope_chain: ScopeChain<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<ScopeChainSnapshot, PlayerStateGraphError> {
+    let domain_id = context
+        .avm2
+        .domain_id(context.gc_context, scope_chain.domain())
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let mut scopes = Vec::new();
+    if let Some(entries) = scope_chain.scope_entries() {
+        for scope in entries.iter().copied() {
+            let value = Avm2ValueSnapshot::capture(scope.values(), |object| {
+                let id = snapshot_object_root(object, context, graph)?;
+                graph.add_root(id);
+                Ok(id)
+            })?;
+            scopes.push(ScopeSnapshot {
+                with: scope.with(),
+                value,
+            });
+        }
+    }
+    Ok(ScopeChainSnapshot { domain_id, scopes })
+}
+
+/// Restore a closure environment after the object graph's shells and edges
+/// are available in the target Player.
+pub(crate) fn restore_scope_chain<'gc>(
+    snapshot: &ScopeChainSnapshot,
+    context: &UpdateContext<'gc>,
+    graph: &RestoredPlayerGraph<'gc>,
+) -> Result<ScopeChain<'gc>, PlayerStateRestoreError> {
+    let domain = context
+        .avm2
+        .domain_by_id(context.gc_context, snapshot.domain_id)
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let mut scopes = Vec::with_capacity(snapshot.scopes.len());
+    for scope in &snapshot.scopes {
+        let value = scope.value.restore(context.gc_context, |id| {
+            Avm2ObjectNodeCodec::object_from_graph(graph, id)
+        })?;
+        if matches!(
+            value,
+            crate::avm2::Value::Null | crate::avm2::Value::Undefined
+        ) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        scopes.push(if scope.with {
+            Scope::new_with(value)
+        } else {
+            Scope::new(value)
+        });
+    }
+    Ok(ScopeChain::from_scope_entries(
+        context.gc_context,
+        domain,
+        &scopes,
+    ))
+}
 
 #[derive(Clone)]
 pub(crate) struct Avm2ObjectHandle {

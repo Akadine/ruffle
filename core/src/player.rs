@@ -2929,6 +2929,7 @@ impl Drop for Player {
 mod player_state_tests {
     use super::*;
     use crate::avm2::object::{ArrayObject, Object as Avm2Object, TObject};
+    use crate::avm2::{Scope, ScopeChain};
     use crate::display_object::DisplayObjectBase;
 
     #[test]
@@ -3163,6 +3164,82 @@ mod player_state_tests {
             cycle_matches && hole_matches && tail_matches && marker_matches
         });
         assert!(graph_matches);
+    }
+
+    #[test]
+    fn avm2_scope_chain_snapshot_preserves_domain_values_and_with_flags() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let header = player.snapshot_state_header().unwrap();
+        let swf_hash = "f".repeat(64);
+
+        let scope_restored = player.mutate_with_update_context_and_shells(|context, shells| {
+            let object = crate::avm2::object::ScriptObject::new_object(context);
+            object.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "captured"),
+                crate::avm2::Value::Integer(71),
+                context.gc_context,
+            );
+            let _object_root = Avm2ObjectHandle::stash(context, object.into());
+            let chain = ScopeChain::new(context.avm2.playerglobals_domain()).chain(
+                context.gc_context,
+                &[
+                    Scope::new(crate::avm2::Value::Object(object.into())),
+                    Scope::new_with(crate::avm2::Value::Integer(9)),
+                ],
+            );
+
+            let mut graph = PlayerStateGraphBuilder::new(&swf_hash, header);
+            let scope_snapshot =
+                crate::avm2::player_state::snapshot_scope_chain(chain, context, &mut graph)
+                    .unwrap();
+            let mut archive = graph.finish().unwrap();
+            archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
+            let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+            let scope_snapshot = serde_json::from_slice::<
+                crate::avm2::player_state::ScopeChainSnapshot,
+            >(&serde_json::to_vec(&scope_snapshot).unwrap())
+            .unwrap();
+
+            let codecs = crate::avm2::player_state::player_state_node_codecs(context.avm2);
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let restored_graph =
+                restore_player_state_graph(&archive, context.gc_context, shells, &codec_refs)
+                    .unwrap();
+            let restored_chain = crate::avm2::player_state::restore_scope_chain(
+                &scope_snapshot,
+                context,
+                &restored_graph,
+            )
+            .unwrap();
+            let Some(entries) = restored_chain.scope_entries() else {
+                return false;
+            };
+            if entries.len() != 2
+                || entries[0].with()
+                || !entries[1].with()
+                || context
+                    .avm2
+                    .domain_id(context.gc_context, restored_chain.domain())
+                    != Some(0)
+                || !matches!(entries[1].values(), crate::avm2::Value::Integer(9))
+            {
+                return false;
+            }
+            let crate::avm2::Value::Object(restored_object) = entries[0].values() else {
+                return false;
+            };
+            matches!(
+                restored_object
+                    .get_dynamic_property(AvmString::new_utf8(context.gc_context, "captured",)),
+                Some(crate::avm2::Value::Integer(71))
+            )
+        });
+
+        assert!(scope_restored);
     }
 
     #[test]
