@@ -52,8 +52,9 @@ use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
 use crate::player_state::{
-    PLAYER_STATE_HEADER_VERSION, PlayerStateArchive, PlayerStateGraphBuilder, PlayerStateHeader,
-    PlayerStateHeaderError, PlayerStateOperationError, restore_player_state_graph,
+    NodeId, PLAYER_STATE_HEADER_VERSION, PlayerStateArchive, PlayerStateGraphBuilder,
+    PlayerStateHeader, PlayerStateHeaderError, PlayerStateOperationError, PlayerStateRestoreError,
+    restore_player_state_graph,
 };
 use crate::prelude::*;
 use crate::socket::Sockets;
@@ -289,6 +290,52 @@ impl PostFrameCallbackKind {
                 redirected,
             }),
             Self::LoaderMovieComplete { .. } | Self::LoaderImageComplete { .. } => None,
+        }
+    }
+
+    #[allow(dead_code)] // Used once display-object roots are included in full snapshots.
+    pub(crate) fn archive_record(
+        self,
+        display_root: Option<NodeId>,
+    ) -> crate::player_state::LoaderCallbackArchiveRecord {
+        let (kind, handle, status, redirected) = match self {
+            Self::LoaderMovieComplete {
+                handle,
+                status,
+                redirected,
+            } => (
+                crate::player_state::LoaderCallbackArchiveKind::MovieComplete,
+                handle,
+                status,
+                redirected,
+            ),
+            Self::LoaderImageCompletionDelay {
+                handle,
+                status,
+                redirected,
+            } => (
+                crate::player_state::LoaderCallbackArchiveKind::ImageCompletionDelay,
+                handle,
+                status,
+                redirected,
+            ),
+            Self::LoaderImageComplete {
+                handle,
+                status,
+                redirected,
+            } => (
+                crate::player_state::LoaderCallbackArchiveKind::ImageComplete,
+                handle,
+                status,
+                redirected,
+            ),
+        };
+        crate::player_state::LoaderCallbackArchiveRecord {
+            kind,
+            handle,
+            status,
+            redirected,
+            display_root,
         }
     }
 }
@@ -2418,6 +2465,9 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
+        if !archive.movie_loaders.is_empty() || !archive.loader_callbacks.is_empty() {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         if archive.avm1_runtime.is_some()
             || archive.root_nodes.is_empty()
             || archive.avm2_domains.is_empty()
@@ -2484,6 +2534,9 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
+        if !archive.movie_loaders.is_empty() || !archive.loader_callbacks.is_empty() {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
@@ -2530,6 +2583,9 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
+        if !archive.movie_loaders.is_empty() || !archive.loader_callbacks.is_empty() {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
@@ -3206,6 +3262,7 @@ mod player_state_tests {
         ));
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn runtime_archive_rejects_pending_load_bytes_movie_completion() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3219,10 +3276,71 @@ mod player_state_tests {
         player.set_is_playing(true);
         player.run_frame();
         player.set_is_playing(false);
-        let has_load_bytes_completion = player.mutate_with_update_context(|context| {
-            !context.post_frame_callbacks.is_empty() && !context.load_manager.is_empty()
+        let header = player.snapshot_state_header().unwrap();
+        let mut archive = crate::player_state::PlayerStateArchive::new("b".repeat(64), header);
+        let root = crate::player_state::NodeId::from_u32(1).unwrap();
+        archive.nodes.push(crate::player_state::RuntimeNodeRecord {
+            id: root,
+            type_tag: "test_root".to_owned(),
+            payload: serde_json::Value::Null,
+            strong_refs: Vec::new(),
+            weak_refs: Vec::new(),
         });
-        assert!(has_load_bytes_completion);
+        archive.root_nodes.push(root);
+        let callback_kind = player.mutate_with_update_context(|context| {
+            context
+                .load_manager
+                .append_snapshot_records(&mut archive)
+                .unwrap();
+            assert!(!context.load_manager.is_empty());
+            for callback in context.post_frame_callbacks.iter() {
+                archive
+                    .add_loader_callback(callback.kind.archive_record(None))
+                    .unwrap();
+            }
+            context.post_frame_callbacks.first().unwrap().kind
+        });
+        assert_eq!(archive.loader_callbacks.len(), 1);
+        assert_eq!(
+            archive.loader_callbacks[0].kind,
+            crate::player_state::LoaderCallbackArchiveKind::MovieComplete
+        );
+        assert!(!archive.movie_loaders.is_empty());
+        let callback_handle = match callback_kind {
+            PostFrameCallbackKind::LoaderMovieComplete { handle, .. } => handle,
+            other => panic!("unexpected loadBytes callback: {other:?}"),
+        };
+        let loader = *archive
+            .movie_loaders
+            .iter()
+            .find(|loader| loader.handle == callback_handle)
+            .expect("callback LoaderHandle is in the archived manager records");
+        assert_eq!(loader.vm_kind, crate::player_state::MovieLoaderVmKind::Avm2);
+        assert_eq!(
+            loader.status,
+            crate::player_state::MovieLoaderArchiveStatus::Parsing
+        );
+        let movie_id = loader
+            .movie_data
+            .expect("loadBytes SWF has parsed movie data");
+        let encoded = archive.to_json().unwrap();
+        let archive = crate::player_state::PlayerStateArchive::from_json(&encoded).unwrap();
+        assert_eq!(archive.loader_callbacks.len(), 1);
+        assert_eq!(
+            archive.loader_callbacks[0].kind,
+            crate::player_state::LoaderCallbackArchiveKind::MovieComplete
+        );
+        assert_eq!(archive.loader_callbacks[0].handle, loader.handle);
+        assert_eq!(archive.loader_callbacks[0].display_root, None);
+        let restored_movie = archive.restore_swf_movie_data(movie_id).unwrap();
+        assert!(restored_movie.is_movie());
+        assert!(restored_movie.is_from_bytes());
+        assert!(matches!(
+            player.restore_runtime_archive(&archive, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
         assert!(matches!(
             player.snapshot_runtime_archive(&"b".repeat(64)),
             Err(crate::player_state::PlayerStateOperationError::Graph(

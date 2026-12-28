@@ -33,6 +33,10 @@ use crate::display_object::{
 use crate::events::ClipEvent;
 use crate::limits::ExecutionLimit;
 use crate::player::{Player, PostFrameCallback, PostFrameCallbackKind};
+use crate::player_state::{
+    MovieLoaderArchiveRecord, MovieLoaderArchiveStatus, MovieLoaderVmKind, PlayerStateArchive,
+    PlayerStateArchiveError,
+};
 use crate::streams::{NetStream, NetStreamHandle};
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::{SwfMovie, SwfMovieData};
@@ -264,6 +268,43 @@ impl<'gc> LoadManager<'gc> {
     /// Whether any asynchronous or deferred load state is retained by this Player.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Append stable loader identities and any parsed movie payloads to a
+    /// player-state archive. Display/VM roots are intentionally separate graph
+    /// edges and must be captured before these records can be cold-restored.
+    pub fn append_snapshot_records(
+        &self,
+        archive: &mut PlayerStateArchive,
+    ) -> Result<(), PlayerStateArchiveError> {
+        for (handle, loader) in &self.0 {
+            let movie_data = loader
+                .movie
+                .map(|movie| {
+                    let snapshot = movie
+                        .snapshot()
+                        .map_err(|_| PlayerStateArchiveError::InvalidSwfMovieData)?;
+                    archive.add_swf_movie_data(snapshot)
+                })
+                .transpose()?;
+            let status = match loader.loader_status {
+                LoaderStatus::Pending => MovieLoaderArchiveStatus::Pending,
+                LoaderStatus::Parsing => MovieLoaderArchiveStatus::Parsing,
+                LoaderStatus::Succeeded => MovieLoaderArchiveStatus::Succeeded,
+                LoaderStatus::Failed => MovieLoaderArchiveStatus::Failed,
+            };
+            let vm_kind = match loader.vm_data {
+                MovieLoaderVMData::Avm1 { .. } => MovieLoaderVmKind::Avm1,
+                MovieLoaderVMData::Avm2 { .. } => MovieLoaderVmKind::Avm2,
+            };
+            archive.add_movie_loader(MovieLoaderArchiveRecord {
+                handle,
+                movie_data,
+                status,
+                vm_kind,
+            })?;
+        }
+        Ok(())
     }
 
     /// Add a new loader to the `LoadManager`.
