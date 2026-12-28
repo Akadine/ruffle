@@ -45,6 +45,28 @@ pub struct LoaderDisplayData<'gc> {
 }
 
 impl<'gc> LoaderDisplay<'gc> {
+    /// Allocate a childless LoaderDisplay shell without running an ActionScript
+    /// constructor or registering an orphan. The AVM2 graph codec fills its
+    /// Loader StageObject edge after all shells exist.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, movie: SwfMovie<'gc>) -> Self {
+        let obj = LoaderDisplay(Gc::new(
+            mc,
+            LoaderDisplayData {
+                base: Default::default(),
+                container: RefLock::new(ChildContainer::new(&movie)),
+                avm2_object: Lock::new(None),
+                movie,
+            },
+        ));
+        obj.set_placed_by_avm2_script(true);
+        obj
+    }
+
+    /// Reconnect the AVM2 side of a LoaderDisplay allocated by `snapshot_shell`.
+    pub(crate) fn restore_avm2_object(self, mc: &Mutation<'gc>, object: Avm2StageObject<'gc>) {
+        unlock!(Gc::write(mc, self.0), LoaderDisplayData, avm2_object).set(Some(object));
+    }
+
     pub fn empty(activation: &mut Activation<'_, 'gc>, movie: SwfMovie<'gc>) -> Self {
         let obj = LoaderDisplay(Gc::new(
             activation.gc(),

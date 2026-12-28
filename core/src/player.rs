@@ -3334,31 +3334,87 @@ mod player_state_tests {
                 false,
             )
             .unwrap();
-            let loader_stage_object =
-                crate::avm2::globals::flash::display::loader::restore_loader_shell(
-                    &mut activation,
-                    movie,
-                    cold_loader_info,
-                    handle,
-                )
-                .unwrap()
-                .expect("restored LoaderInfo should bind its matching owner handle");
+            let loader_display =
+                crate::display_object::LoaderDisplay::empty(&mut activation, movie);
+            let loader_stage_object = crate::avm2::object::StageObject::for_display_object(
+                activation.gc(),
+                loader_display.into(),
+                activation.avm2().classes().loader,
+            );
+            crate::display_object::TDisplayObject::set_object2(
+                loader_display,
+                activation.context,
+                loader_stage_object,
+            );
+            assert!(cold_loader_info.bind_owner_loader(
+                handle,
+                loader_stage_object,
+                activation.gc(),
+            ));
+            crate::avm2::object::TObject::set_slot(
+                loader_stage_object,
+                crate::avm2::globals::slots::flash_display_loader::_CONTENT_LOADER_INFO,
+                cold_loader_info.into(),
+                &mut activation,
+            )
+            .unwrap();
+            drop(activation);
             assert_eq!(cold_loader_info.owner_loader_handle(), Some(handle));
             assert!(
                 cold_loader_info
                     .loader()
                     .is_some_and(|loader| Gc::ptr_eq(loader.0, loader_stage_object.0))
             );
-            drop(activation);
+            let mut loader_graph =
+                PlayerStateGraphBuilder::new("b".repeat(64), archive.header.clone());
+            let loader_node = crate::avm2::player_state::snapshot_object_root(
+                loader_stage_object.into(),
+                context,
+                &mut loader_graph,
+            )
+            .unwrap();
+            loader_graph.add_root(loader_node);
+            let loader_archive = loader_graph.finish().unwrap();
+            let loader_codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &loader_archive)
+                    .unwrap();
+            let loader_codec_refs = loader_codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut loader_shell_roots = Vec::new();
+            let restored_loader_graph = crate::player_state::restore_player_state_graph(
+                &loader_archive,
+                context.gc_context,
+                &mut loader_shell_roots,
+                &loader_codec_refs,
+            )
+            .unwrap();
+            let restored_loader =
+                crate::avm2::player_state::restore_object_root(&restored_loader_graph, loader_node)
+                    .unwrap()
+                    .as_stage_object()
+                    .expect("Loader StageObject should cold-restore through its typed codec");
+            let restored_info = restored_loader
+                .get_slot(crate::avm2::globals::slots::flash_display_loader::_CONTENT_LOADER_INFO)
+                .as_object()
+                .and_then(|object| object.as_loader_info_object())
+                .expect("restored Loader keeps its contentLoaderInfo slot");
+            assert_eq!(restored_info.owner_loader_handle(), Some(handle));
+            assert!(
+                restored_info
+                    .loader()
+                    .is_some_and(|loader| Gc::ptr_eq(loader.0, restored_loader.0))
+            );
             let cold_target =
-                crate::loader::reconstruct_load_bytes_target(context, movie, cold_loader_info);
+                crate::loader::reconstruct_load_bytes_target(context, movie, restored_info);
             assert!(crate::loader::attach_load_bytes_target(
                 context,
-                cold_loader_info,
+                restored_info,
                 cold_target.into(),
             ));
             assert!(DisplayObject::ptr_eq(
-                loader_stage_object
+                restored_loader
                     .display_object()
                     .as_container()
                     .unwrap()
