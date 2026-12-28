@@ -42,6 +42,7 @@
 //!   reconciliation probes; not a shared NativeSwfRunner protocol command.
 //! * `swapDisplayChildren` (`target`, `firstIndex`, `secondIndex`) -> reorder render-list siblings
 //!   without changing their depths, for saved-path reconciliation probes only.
+//! * `getDisplayChildren` (`target`) -> inspect debug-only names, depths, and pending-removal bits.
 //! * `setOwnProperty`/`getOwnProperty` (`target`, `property`, scalar `value` for set) -> mutate
 //!   or inspect an AVM1 display wrapper's own property by dotted instance path; intended for
 //!   checkpoint probes, not the shared NativeSwfRunner worker protocol.
@@ -1343,6 +1344,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "{}",
                     json!({"type":"display-order-result", "target":targetPath,
                           "firstIndex":firstIndex, "secondIndex":secondIndex, "result":value})
+                ),
+                Err(error) => println!("{}", json!({"type":"error", "message":error})),
+            }
+            continue;
+        }
+
+        if name == "getDisplayChildren" {
+            let targetPath = command["target"].as_str().unwrap_or("_root").to_owned();
+            let result = player.mutate_with_update_context(|context| {
+                let Some(root) = context.stage.root_clip() else {
+                    return Err("movie has no root clip".to_owned());
+                };
+                let mut target = root;
+                let remainder = targetPath
+                    .strip_prefix("_root")
+                    .unwrap_or(&targetPath)
+                    .strip_prefix('.')
+                    .unwrap_or_else(|| targetPath.strip_prefix("_root").unwrap_or(&targetPath));
+                for segment in remainder.split('.').filter(|segment| !segment.is_empty()) {
+                    let name = AvmString::new_utf8(context.gc_context, segment);
+                    let Some(child) = target
+                        .as_container()
+                        .and_then(|container| container.child_by_name(name.as_wstr(), false))
+                    else {
+                        return Err(format!("display path segment {segment:?} was not found"));
+                    };
+                    target = child;
+                }
+                let Some(container) = target.as_container() else {
+                    return Err("display target is not a container".to_owned());
+                };
+                Ok(container
+                    .iter_render_list()
+                    .map(|child| {
+                        json!({
+                            "characterId": child.id(),
+                            "depth": child.depth(),
+                            "name": child.name().map(|name| name.to_string()),
+                            "pendingRemoval": child.avm1_pending_removal(),
+                        })
+                    })
+                    .collect::<Vec<_>>())
+            });
+            match result {
+                Ok(children) => println!(
+                    "{}",
+                    json!({"type":"display-children-result", "target":targetPath,
+                          "children":children})
                 ),
                 Err(error) => println!("{}", json!({"type":"error", "message":error})),
             }
