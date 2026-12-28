@@ -15,12 +15,12 @@ use crate::avm2::globals::{
 use crate::avm2::method::{Method, NativeMethodImpl};
 use crate::avm2::object::FunctionObject;
 pub(crate) use crate::avm2::scope::ScopeChain;
-use crate::avm2::script::{Script, TranslationUnit};
+use crate::avm2::script::{Script, TranslationUnit, TranslationUnitWeak};
 use crate::avm2::stack::Stack;
 use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
-use crate::player_state::Avm2DomainRecord;
+use crate::player_state::{Avm2DomainRecord, Avm2TranslationUnitRecord};
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfMovie;
 use crate::{PlayerMode, PlayerRuntime};
@@ -135,6 +135,9 @@ pub struct Avm2<'gc> {
     /// Weak entries avoid making otherwise unreachable ApplicationDomains immortal.
     domains: Vec<DomainWeak<'gc>>,
 
+    /// Weak, stable-index registry for loaded ABC TranslationUnits.
+    translation_units: Vec<TranslationUnitWeak<'gc>>,
+
     /// System classes.
     system_classes: Option<SystemClasses<'gc>>,
 
@@ -212,6 +215,7 @@ impl<'gc> Avm2<'gc> {
             playerglobals_domain,
             stage_domain,
             domains: vec![playerglobals_domain.downgrade(), stage_domain.downgrade()],
+            translation_units: Vec::new(),
             system_classes: None,
             system_class_defs: None,
             toplevel_global_object: None,
@@ -261,6 +265,43 @@ impl<'gc> Avm2<'gc> {
         self.domains.get(id as usize).copied()?.upgrade(mc)
     }
 
+    /// Register a loaded ABC unit and return its stable per-Player ID.
+    pub(crate) fn register_translation_unit(&mut self, unit: TranslationUnit<'gc>) -> u32 {
+        let id = u32::try_from(self.translation_units.len())
+            .expect("AVM2 TranslationUnit registry exceeded its ID space");
+        self.translation_units.push(unit.downgrade());
+        id
+    }
+
+    /// Return the stable ID assigned to a loaded TranslationUnit.
+    pub(crate) fn translation_unit_id(
+        &self,
+        mc: &Mutation<'gc>,
+        unit: TranslationUnit<'gc>,
+    ) -> Option<u32> {
+        self.translation_units
+            .iter()
+            .enumerate()
+            .find_map(|(id, weak)| {
+                weak.upgrade(mc)
+                    .is_some_and(|registered| registered.ptr_eq(unit))
+                    .then(|| u32::try_from(id).ok())
+                    .flatten()
+            })
+    }
+
+    /// Resolve a stable TranslationUnit ID while the ABC unit is still live.
+    pub(crate) fn translation_unit_by_id(
+        &self,
+        mc: &Mutation<'gc>,
+        id: u32,
+    ) -> Option<TranslationUnit<'gc>> {
+        self.translation_units
+            .get(id as usize)
+            .copied()?
+            .upgrade(mc)
+    }
+
     /// Snapshot domain IDs and parent links without retaining weak domains.
     pub(crate) fn snapshot_domain_registry(&self, mc: &Mutation<'gc>) -> Vec<Avm2DomainRecord> {
         self.domains
@@ -279,6 +320,33 @@ impl<'gc> Avm2<'gc> {
                     Avm2DomainRecord {
                         id: id as u32,
                         parent_id: None,
+                        live: false,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Snapshot stable TranslationUnit IDs and their owning domains.
+    pub(crate) fn snapshot_translation_unit_registry(
+        &self,
+        mc: &Mutation<'gc>,
+    ) -> Vec<Avm2TranslationUnitRecord> {
+        self.translation_units
+            .iter()
+            .enumerate()
+            .map(|(id, weak)| {
+                let unit = weak.upgrade(mc);
+                if let Some(unit) = unit {
+                    Avm2TranslationUnitRecord {
+                        id: self.translation_unit_id(mc, unit).unwrap_or(u32::MAX),
+                        domain_id: self.domain_id(mc, unit.domain()),
+                        live: true,
+                    }
+                } else {
+                    Avm2TranslationUnitRecord {
+                        id: u32::try_from(id).unwrap_or(u32::MAX),
+                        domain_id: None,
                         live: false,
                     }
                 }
@@ -574,6 +642,7 @@ impl<'gc> Avm2<'gc> {
 
         let num_scripts = abc.scripts.len();
         let tunit = TranslationUnit::from_abc(abc, domain, name, movie, activation.gc());
+        activation.avm2().register_translation_unit(tunit);
         tunit.load_classes(&mut activation)?;
         for i in 0..num_scripts {
             tunit.load_script(i as u32, &mut activation)?;
@@ -604,6 +673,7 @@ impl<'gc> Avm2<'gc> {
         activation.set_outer(ScopeChain::new(domain));
 
         let tunit = TranslationUnit::from_abc(abc, domain, None, movie, activation.gc());
+        activation.avm2().register_translation_unit(tunit);
 
         globals::init_early_classes(&mut activation, tunit).expect("Early classes should load");
 
