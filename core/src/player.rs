@@ -3437,6 +3437,15 @@ mod player_state_tests {
                 Some(crate::avm2::Value::Object(captured.into())),
                 None,
             );
+            function.set_executable(
+                crate::avm2::BoundMethod::from_method(
+                    method,
+                    scope,
+                    Some(crate::avm2::Value::Object(captured.into())),
+                    Some(context.avm2.classes().object),
+                ),
+                context.gc_context,
+            );
             Avm2ObjectHandle::stash(context, function.into())
         });
         let swf_hash = "a".repeat(64);
@@ -3457,6 +3466,7 @@ mod player_state_tests {
                 .as_bool()
                 .unwrap(),
         );
+        assert!(!function_node.payload["bound_superclass"].is_null());
         let encoded = archive.to_json().unwrap();
         let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
 
@@ -3485,6 +3495,9 @@ mod player_state_tests {
                 == Some(method_key.0)
                 && method.abc_method_index() == method_key.1
                 && method.is_function() == method_key.2;
+            let superclass_matches = executable
+                .bound_superclass()
+                .is_some_and(|superclass| superclass == context.avm2.classes().object);
             let Some(scope) = executable.scope_chain().scope_entries() else {
                 return false;
             };
@@ -3513,7 +3526,11 @@ mod player_state_tests {
                         if Avm2Object::ptr_eq(constructor, Avm2Object::FunctionObject(function))
                 )
             });
-            method_matches && receiver_matches && value_matches && prototype_matches
+            method_matches
+                && superclass_matches
+                && receiver_matches
+                && value_matches
+                && prototype_matches
         });
         assert!(function_matches);
     }
