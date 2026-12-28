@@ -5,6 +5,7 @@ use crate::avm2::activation::Activation;
 use crate::avm2::object::script_object::ScriptObjectData;
 use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::avm2::regexp::RegExp;
+use crate::string::AvmString;
 use core::fmt;
 use gc_arena::barrier::unlock;
 use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::RefLock};
@@ -56,6 +57,23 @@ pub struct RegExpObjectData<'gc> {
 }
 
 impl<'gc> RegExpObject<'gc> {
+    /// Allocate an empty RegExp shell for two-pass state restoration.
+    pub(crate) fn new_for_snapshot(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        RegExpObject(Gc::new(
+            mc,
+            RegExpObjectData {
+                base: ScriptObjectData::new(class),
+                regexp: RefLock::new(RegExp::new(AvmString::new_utf8(mc, ""))),
+            },
+        ))
+    }
+
+    /// Recover a RegExp shell allocated by its state codec.
+    pub(crate) fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: callers check REGEXP_OBJECT_TYPE_TAG before recovering this shell.
+        RegExpObject(unsafe { Gc::cast(shell) })
+    }
+
     pub fn regexp(self) -> Ref<'gc, RegExp<'gc>> {
         Gc::as_ref(self.0).regexp.borrow()
     }

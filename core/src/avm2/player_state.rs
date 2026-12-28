@@ -10,7 +10,7 @@ use crate::avm2::function::BoundMethod;
 use crate::avm2::method::Method;
 use crate::avm2::object::{
     ArrayObject, ClassObject, ClassObjectData, DateObject, FunctionObject, FunctionObjectData,
-    Object, ScriptObject, ScriptObjectData, ScriptObjectWrapper, TObject,
+    Object, RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper, TObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -32,6 +32,7 @@ const CUSTOM_SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.custom_script_object.v1
 const CLASS_OBJECT_TYPE_TAG: &str = "ruffle.avm2.class_object.v1";
 const SCRIPT_GLOBAL_TYPE_TAG: &str = "ruffle.avm2.script_global.v1";
 const DATE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.date_object.v1";
+const REGEXP_OBJECT_TYPE_TAG: &str = "ruffle.avm2.regexp_object.v1";
 
 /// Serializable AVM2 closure environment, including its target domain ID.
 #[derive(Clone, Debug, PartialEq)]
@@ -617,6 +618,89 @@ fn snapshot_date_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_regexp_object<'gc>(
+    regexp: RegExpObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let (id, is_new) = graph.begin_node(regexp.0, REGEXP_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let regexp_state = regexp.regexp();
+    let source = SnapshotString::from_wstr(regexp_state.source().as_wstr());
+    let flags = regexp_state.flags().bits();
+    let last_index = regexp_state.last_index();
+    drop(regexp_state);
+
+    let base = regexp.base();
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in base.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let regexp_class = context.avm2.classes().regexp;
+    let source_prototype = base.proto();
+    let base_prototype_is_default = source_prototype
+        .is_some_and(|prototype| Object::ptr_eq(prototype, regexp_class.prototype()));
+    let base_prototype = if base_prototype_is_default {
+        None
+    } else if let Some(prototype) = source_prototype {
+        let child = snapshot_object_root(prototype, context, graph)?;
+        strong_refs.push(child);
+        Some(child)
+    } else {
+        None
+    };
+    let mut slots = Vec::new();
+    for slot_id in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(slot_id), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":slot_id,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"regexp_object",
+            "source":{"wide":source.wide, "units":source.units},
+            "flags":flags,
+            "last_index":last_index,
+            "properties":properties,
+            "base_prototype_is_default":base_prototype_is_default,
+            "base_prototype":base_prototype.map(|prototype| prototype.get()),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 pub(crate) fn snapshot_loaded_script_globals<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
@@ -928,6 +1012,9 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             Some(DATE_OBJECT_TYPE_TAG) => Ok(Object::DateObject(DateObject::from_snapshot_shell(
                 graph.get_erased(id)?,
             ))),
+            Some(REGEXP_OBJECT_TYPE_TAG) => Ok(Object::RegExpObject(
+                RegExpObject::from_snapshot_shell(graph.get_erased(id)?),
+            )),
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
     }
@@ -1127,6 +1214,138 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2DateObjectNodeCodec<'gc> {
             let value =
                 value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
             date.base().set_slot(index, value, mc);
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct Avm2RegExpObjectNodeCodec<'gc> {
+    regexp_class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm2RegExpObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        REGEXP_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("regexp_object") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(
+            RegExpObject::new_for_snapshot(mc, self.regexp_class).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty() || record.payload["kind"].as_str() != Some("regexp_object")
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let regexp = RegExpObject::from_snapshot_shell(shell);
+        if regexp.base().instance_class() != self.regexp_class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let source = SnapshotString {
+            wide: record.payload["source"]["wide"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            units: record.payload["source"]["units"]
+                .as_array()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                .iter()
+                .map(|unit| {
+                    unit.as_u64()
+                        .and_then(|unit| u16::try_from(unit).ok())
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let flags = record.payload["flags"]
+            .as_u64()
+            .and_then(|flags| u8::try_from(flags).ok())
+            .and_then(crate::avm2::object::RegExpFlags::from_bits)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let last_index = record.payload["last_index"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        {
+            let mut state = regexp.regexp_mut(mc);
+            state.set_source(AvmString::new(
+                mc,
+                source
+                    .to_wstring()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ));
+            state.set_flags(flags);
+            state.set_last_index(last_index);
+        }
+
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            regexp.gc_base(),
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let base_prototype_is_default = record.payload["base_prototype_is_default"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base_prototype = if record.payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = record.payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+        if base_prototype_is_default {
+            if base_prototype.is_some()
+                || !regexp.base().proto().is_some_and(|prototype| {
+                    Object::ptr_eq(prototype, self.regexp_class.prototype())
+                })
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            regexp.base().set_proto_option(mc, base_prototype);
+        }
+
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != regexp.base().vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            let value =
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
+            regexp.base().set_slot(index, value, mc);
         }
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -1922,6 +2141,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
     }
 
     Ok(vec![
+        Box::new(Avm2RegExpObjectNodeCodec {
+            regexp_class: context.avm2.classes().regexp,
+        }),
         Box::new(Avm2DateObjectNodeCodec {
             date_class: context.avm2.classes().date,
         }),
@@ -1973,6 +2195,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::DateObject(date) = object {
         return snapshot_date_object(date, context, graph);
+    }
+    if let Object::RegExpObject(regexp) = object {
+        return snapshot_regexp_object(regexp, context, graph);
     }
     if let Some((script, unit_id, script_index)) = loaded_script_global_identity(context, object) {
         return snapshot_script_global(script, unit_id, script_index, context, graph);
