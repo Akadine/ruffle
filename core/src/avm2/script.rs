@@ -18,7 +18,7 @@ use crate::string::{AvmAtom, AvmString};
 use crate::tag_utils::SwfMovie;
 use gc_arena::barrier::field;
 use gc_arena::lock::OnceLock;
-use gc_arena::{Collect, Gc, Mutation};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use std::cell::Cell;
 use std::fmt::Debug;
 use std::rc::Rc;
@@ -30,6 +30,11 @@ use swf::avm2::types::{
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
 pub struct TranslationUnit<'gc>(Gc<'gc, TranslationUnitData<'gc>>);
+
+/// Weak registry handle for an AVM2 TranslationUnit.
+#[derive(Copy, Clone, Collect)]
+#[collect(no_drop)]
+pub(crate) struct TranslationUnitWeak<'gc>(GcWeak<'gc, TranslationUnitData<'gc>>);
 
 /// A loaded ABC file, with any loaded ABC items alongside it.
 ///
@@ -82,6 +87,14 @@ struct TranslationUnitData<'gc> {
 }
 
 impl<'gc> TranslationUnit<'gc> {
+    pub(crate) fn downgrade(self) -> TranslationUnitWeak<'gc> {
+        TranslationUnitWeak(Gc::downgrade(self.0))
+    }
+
+    pub(crate) fn ptr_eq(self, other: Self) -> bool {
+        Gc::ptr_eq(self.0, other.0)
+    }
+
     /// Construct a new `TranslationUnit` for a given ABC file intended to
     /// execute within a particular domain.
     pub fn from_abc(
@@ -517,6 +530,12 @@ impl<'gc> TranslationUnit<'gc> {
 
             Ok(*double)
         }
+    }
+}
+
+impl<'gc> TranslationUnitWeak<'gc> {
+    pub(crate) fn upgrade(self, mc: &Mutation<'gc>) -> Option<TranslationUnit<'gc>> {
+        GcWeak::upgrade(self.0, mc).map(TranslationUnit)
     }
 }
 
