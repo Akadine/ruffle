@@ -327,6 +327,9 @@ pub struct PlayerStateArchive {
     /// Stable Loader handles and the movie-data records they currently own.
     #[cfg_attr(feature = "serde", serde(default))]
     pub movie_loaders: Vec<MovieLoaderArchiveRecord>,
+    /// Captured LoaderInfo intrinsic state, keyed by the owning Loader handle.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loader_infos: Vec<LoaderInfoArchiveRecord>,
     /// Stable post-frame Loader callback metadata; display roots are graph IDs.
     #[cfg_attr(feature = "serde", serde(default))]
     pub loader_callbacks: Vec<LoaderCallbackArchiveRecord>,
@@ -395,6 +398,58 @@ pub enum MovieLoaderArchiveStatus {
     Failed,
 }
 
+/// LoaderInfo stream variant needed to reconstruct completion behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum LoaderInfoStreamKind {
+    /// A load has not yet installed its final SWF/display root.
+    NotYetLoaded,
+    /// LoaderInfo currently references a loaded SWF root.
+    Swf,
+}
+
+/// Stable LoaderInfo content-type representation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum LoaderInfoContentType {
+    Swf,
+    Jpeg,
+    JpegXr,
+    Png,
+    Gif,
+    Unknown,
+}
+
+/// Intrinsic LoaderInfo state, not including its AVM object or display roots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LoaderInfoArchiveRecord {
+    /// Owning LoadManager entry.
+    pub handle: crate::loader::LoaderHandle,
+    /// Parsed movie table entry held by this stream, if any.
+    pub movie_data: Option<SwfMovieDataId>,
+    /// Current loaded-stream state.
+    pub stream_kind: LoaderInfoStreamKind,
+    /// Whether the stream represents Stage.loaderInfo.
+    pub is_stage: bool,
+    /// Whether a root display object is currently associated.
+    pub has_display_root: bool,
+    /// Whether LoaderInfo is attached to a Loader object.
+    pub has_loader: bool,
+    /// Whether the init event was fired.
+    pub init_event_fired: bool,
+    /// Whether the complete event was fired.
+    pub complete_event_fired: bool,
+    /// Raw content type, including values not yet exposed to ActionScript.
+    pub content_type: LoaderInfoContentType,
+    /// Whether content has been exposed before init (Stage/root behavior).
+    pub expose_content: bool,
+    /// Whether loading has failed.
+    pub errored: bool,
+}
+
 /// Stable discriminator for deferred Loader completion work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -440,6 +495,7 @@ impl PlayerStateArchive {
             timers: None,
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
+            loader_infos: Vec::new(),
             loader_callbacks: Vec::new(),
             root_nodes: Vec::new(),
             nodes: Vec::new(),
@@ -535,6 +591,16 @@ impl PlayerStateArchive {
         }) {
             return Err(PlayerStateArchiveError::InvalidSwfMovieData);
         }
+        let mut loader_info_handles = std::collections::HashSet::new();
+        if self.loader_infos.iter().any(|info| {
+            !loader_handles.contains(&info.handle)
+                || !loader_info_handles.insert(info.handle)
+                || info
+                    .movie_data
+                    .is_some_and(|id| id.0 as usize >= self.swf_movies.len())
+        }) {
+            return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+        }
         if self.loader_callbacks.iter().any(|callback| {
             !loader_handles.contains(&callback.handle)
                 || callback.display_root.is_some_and(|root| {
@@ -600,6 +666,29 @@ impl PlayerStateArchive {
             return Err(PlayerStateArchiveError::InvalidSwfMovieData);
         }
         self.movie_loaders.push(record);
+        Ok(())
+    }
+
+    /// Add intrinsic LoaderInfo state; duplicate owning handles are rejected.
+    pub fn add_loader_info(
+        &mut self,
+        record: LoaderInfoArchiveRecord,
+    ) -> Result<(), PlayerStateArchiveError> {
+        if !self
+            .movie_loaders
+            .iter()
+            .any(|loader| loader.handle == record.handle)
+            || self
+                .loader_infos
+                .iter()
+                .any(|info| info.handle == record.handle)
+            || record
+                .movie_data
+                .is_some_and(|id| id.0 as usize >= self.swf_movies.len())
+        {
+            return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+        }
+        self.loader_infos.push(record);
         Ok(())
     }
 
