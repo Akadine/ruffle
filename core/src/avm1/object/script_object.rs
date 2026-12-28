@@ -76,6 +76,9 @@ pub(crate) const EDIT_TEXT_SNAPSHOT_TYPE_TAG: &str = "avm1.edit_text.v1";
 pub(crate) const FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.function_object.v1";
 /// Snapshot tag for a native callable resolved from a target Player's globals.
 pub(crate) const EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG: &str = "avm1.external_function.v1";
+/// Snapshot tag for a distinct runtime-created wrapper around native code that
+/// is rebound through a canonical external callable node.
+pub(crate) const NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG: &str = "avm1.native_function_alias.v1";
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
@@ -161,15 +164,15 @@ impl<'gc> Object<'gc> {
         self,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<Option<(NodeId, bool)>, PlayerStateGraphError> {
-        if !matches!(
-            self.native_no_super(),
-            NativeObject::Function(function) if function.snapshot_swf_version().is_none()
-        ) {
+        let NativeObject::Function(function) = self.native_no_super() else {
             return Ok(None);
-        }
-        graph
-            .begin_node(self.0, EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG)
-            .map(Some)
+        };
+        let Some(identity) = function.native_identity() else {
+            return Ok(None);
+        };
+        let (id, is_new) = graph.begin_node(self.0, EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG)?;
+        graph.register_native_callable(identity, id);
+        Ok(Some((id, is_new)))
     }
 
     /// Snapshot the mutable AVM1 own-property state of a reserved native
@@ -220,6 +223,7 @@ impl<'gc> Object<'gc> {
                 "interfaces": serde_json::Value::Null,
                 "watchers": [],
                 "function": serde_json::Value::Null,
+                "function_code": serde_json::Value::Null,
             }),
             strong_refs,
             Vec::new(),
@@ -251,33 +255,49 @@ impl<'gc> Object<'gc> {
                 .ok_or(PlayerStateGraphError::UnknownNode);
         }
         let data = self.0.borrow();
-        let (type_tag, native_kind, case_sensitive) = match data.native {
-            NativeObject::None => (OBJECT_SNAPSHOT_TYPE_TAG, "none", true),
-            NativeObject::Array(_) => (OBJECT_SNAPSHOT_TYPE_TAG, "array", true),
+        let (type_tag, native_kind, case_sensitive, native_function_code) = match data.native {
+            NativeObject::None => (OBJECT_SNAPSHOT_TYPE_TAG, "none", true, None),
+            NativeObject::Array(_) => (OBJECT_SNAPSHOT_TYPE_TAG, "array", true, None),
             NativeObject::MovieClip(clip) => (
                 DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
                 "movie_clip",
                 clip.swf_version() >= 7,
+                None,
             ),
             NativeObject::Button(button) => (
                 BUTTON_SNAPSHOT_TYPE_TAG,
                 "button",
                 button.swf_version() >= 7,
+                None,
             ),
             NativeObject::EditText(edit_text) => (
                 EDIT_TEXT_SNAPSHOT_TYPE_TAG,
                 "edit_text",
                 edit_text.swf_version() >= 7,
+                None,
             ),
             NativeObject::Function(function) => {
-                let Some(swf_version) = function.snapshot_swf_version() else {
-                    return Err(PlayerStateGraphError::UnsupportedNativeCallable);
-                };
-                (
-                    FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG,
-                    "function_action",
-                    swf_version >= 7,
-                )
+                if let Some(swf_version) = function.snapshot_swf_version() {
+                    (
+                        FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG,
+                        "function_action",
+                        swf_version >= 7,
+                        None,
+                    )
+                } else {
+                    let identity = function
+                        .native_identity()
+                        .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
+                    let code_node = graph
+                        .native_callable_node(&identity)
+                        .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
+                    (
+                        NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG,
+                        "function_alias",
+                        true,
+                        Some(code_node),
+                    )
+                }
             }
             _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
@@ -287,6 +307,9 @@ impl<'gc> Object<'gc> {
         }
 
         let mut strong_refs = Vec::new();
+        if let Some(code_node) = native_function_code {
+            strong_refs.push(code_node);
+        }
         let mut properties = Vec::new();
         for (name, property) in data.properties.iter_in_insertion_order() {
             if matches!(native_kind, "movie_clip" | "button" | "edit_text")
@@ -355,7 +378,9 @@ impl<'gc> Object<'gc> {
             }));
         }
 
-        let function = if let NativeObject::Function(function) = data.native {
+        let function = if let NativeObject::Function(function) = data.native
+            && native_kind == "function_action"
+        {
             let (payload, refs) = function.snapshot_action(mc, graph)?;
             strong_refs.extend(refs);
             payload
@@ -372,6 +397,7 @@ impl<'gc> Object<'gc> {
                 "interfaces": interfaces,
                 "watchers": watchers,
                 "function": function,
+                "function_code": native_function_code.map(NodeId::get),
             }),
             strong_refs,
             Vec::new(),
@@ -462,6 +488,7 @@ impl<'gc> Object<'gc> {
                 | Some(EDIT_TEXT_SNAPSHOT_TYPE_TAG)
                 | Some(FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG)
                 | Some(EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG)
+                | Some(NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG)
         ) {
             return Err(crate::player_state::PlayerStateRestoreError::NodeTypeMismatch);
         }
@@ -1521,6 +1548,13 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
         let mut expected_refs = Vec::new();
+        if record.payload["native"].as_str() == Some("function_alias") {
+            expected_refs.push(snapshot_node_id_from_json(
+                &record.payload["function_code"],
+            )?);
+        } else if !record.payload["function_code"].is_null() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
         let mut properties = Vec::new();
         let case_sensitive = record.payload["case_sensitive"].as_bool().unwrap_or(true);
         let encoded_properties = record.payload["properties"]
@@ -1672,6 +1706,45 @@ impl PlayerStateNodeCodec for Avm1ExternalFunctionSnapshotCodec {
         payload: &serde_json::Value,
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
         if payload["native"].as_str() != Some("external_function") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(Gc::new(
+            mc,
+            RefLock::new(ObjectData {
+                native: NativeObject::None,
+                properties: PropertyMap::new(),
+                interfaces: None,
+                watchers: PropertyMap::new(),
+            }),
+        )))
+    }
+
+    fn restore_edges<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        Avm1ObjectSnapshotCodec.restore_edges(mc, shell, record, graph)
+    }
+}
+
+/// Restores a distinct AVM1 function object by rebinding it to a canonical
+/// native callable node after graph shells and own properties are restored.
+pub struct Avm1NativeFunctionAliasSnapshotCodec;
+
+impl PlayerStateNodeCodec for Avm1NativeFunctionAliasSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["native"].as_str() != Some("function_alias") {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
         Ok(Gc::erase(Gc::new(

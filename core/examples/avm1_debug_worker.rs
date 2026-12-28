@@ -35,6 +35,9 @@
 //!   executing a frame, while unsupported per-instance/runtime state remains out of scope.
 //! * `callFunction` (`name`, optional scalar `args`) -> invoke a root clip's own AVM1 callable
 //!   property and return a scalar result; intended for cold-restore probes.
+//! * `cloneNativeCallable` (`source`, `name`, `property`, scalar `value`) -> construct a distinct
+//!   runtime AVM1 function object with a known native executable and attach it to the root.
+//!   Intended to verify canonical rebinding, not a shared NativeSwfRunner protocol command.
 //! * `setOwnProperty`/`getOwnProperty` (`target`, `property`, scalar `value` for set) -> mutate
 //!   or inspect an AVM1 display wrapper's own property by dotted instance path; intended for
 //!   checkpoint probes, not the shared NativeSwfRunner worker protocol.
@@ -46,7 +49,7 @@
 #![allow(non_snake_case)]
 
 use ruffle_core::BoundsMode;
-use ruffle_core::avm1::{Activation, ActivationIdentifier, Value as Avm1Value};
+use ruffle_core::avm1::{Activation, ActivationIdentifier, NativeObject, Value as Avm1Value};
 use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
 use ruffle_core::config::NetworkingAccessMode;
 use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
@@ -1180,6 +1183,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(value) => println!(
                     "{}",
                     json!({"type":"function-result", "name":functionName, "result":value})
+                ),
+                Err(error) => println!("{}", json!({"type":"error", "message":error})),
+            }
+            continue;
+        }
+
+        if name == "cloneNativeCallable" {
+            let sourcePath = command["source"].as_str().unwrap_or("").to_owned();
+            let propertyName = command["property"].as_str().unwrap_or("").to_owned();
+            let targetName = command["name"].as_str().unwrap_or("").to_owned();
+            let result = player.mutate_with_update_context(|context| {
+                let Some(root) = context.stage.root_clip() else {
+                    return Err("movie has no root clip".to_owned());
+                };
+                let Some(root_object) = root.object1() else {
+                    return Err("root clip has no AVM1 object".to_owned());
+                };
+                let mut activation = Activation::from_nothing(
+                    context,
+                    ActivationIdentifier::root("debug-worker cloneNativeCallable"),
+                    root,
+                );
+                let mut source = activation.global_object();
+                for segment in sourcePath.split('.').filter(|segment| !segment.is_empty()) {
+                    let segment = AvmString::new_utf8(activation.gc(), segment);
+                    let value = source
+                        .get(segment, &mut activation)
+                        .map_err(|error| format!("{error:?}"))?;
+                    let Avm1Value::Object(next) = value else {
+                        return Err("native callable source path is not an object".to_owned());
+                    };
+                    source = next;
+                }
+                let NativeObject::Function(function) = source.native() else {
+                    return Err("source object is not an AVM1 function".to_owned());
+                };
+                let clone = (*function).build(activation.strings(), None, None);
+                let property = AvmString::new_utf8(activation.gc(), &propertyName);
+                let value = match &command["value"] {
+                    Value::Null => Avm1Value::Null,
+                    Value::Bool(value) => Avm1Value::Bool(*value),
+                    Value::Number(value) => Avm1Value::Number(
+                        value
+                            .as_f64()
+                            .ok_or_else(|| "invalid numeric property value".to_owned())?,
+                    ),
+                    Value::String(value) => {
+                        Avm1Value::String(AvmString::new_utf8(activation.gc(), value))
+                    }
+                    _ => return Err("property values must be scalar JSON values".to_owned()),
+                };
+                clone
+                    .set(property, value, &mut activation)
+                    .map_err(|error| format!("{error:?}"))?;
+                let target = AvmString::new_utf8(activation.gc(), &targetName);
+                root_object
+                    .set(target, clone, &mut activation)
+                    .map_err(|error| format!("{error:?}"))?;
+                Ok(json!({"kind":"cloned"}))
+            });
+            match result {
+                Ok(value) => println!(
+                    "{}",
+                    json!({"type":"native-callable-result", "name":targetName,
+                          "result":value})
                 ),
                 Err(error) => println!("{}", json!({"type":"error", "message":error})),
             }

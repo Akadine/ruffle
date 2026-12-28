@@ -2223,16 +2223,17 @@ impl Player {
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
         self.enter_arena(|mc, root, _| {
-            let object = root_object.fetch_from_root_set(&root.dynamic_root);
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
-            let root_id = object.snapshot_node(mc, &mut graph)?;
-            graph.add_root(root_id);
-            let avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
+            let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 &root.avm1,
                 DisplayObject::Stage(root.stage),
                 mc,
                 &mut graph,
             )?;
+            let object = root_object.fetch_from_root_set(&root.dynamic_root);
+            let root_id = object.snapshot_node(mc, &mut graph)?;
+            graph.add_root(root_id);
+            avm1_runtime.refresh_native_callable_aliases(&graph)?;
             for id in avm1_runtime.root_node_ids() {
                 graph.add_root(id);
             }
@@ -2244,7 +2245,8 @@ impl Player {
     /// Capture the currently supported Player-owned AVM1/runtime roots.
     ///
     /// Library-backed display children and MovieClip wrapper properties are
-    /// restored, but callable objects, other native wrappers, and runtime roots remain unsupported.
+    /// restored. Native callables without a canonical target alias, other native
+    /// wrappers, and runtime roots remain unsupported.
     pub fn snapshot_avm1_runtime_archive(
         &self,
         swf_sha256: &str,

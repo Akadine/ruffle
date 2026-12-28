@@ -643,6 +643,27 @@ impl<'gc> FunctionObject<'gc> {
         }
     }
 
+    /// Identity of the native executable in this process. This must only be
+    /// used to locate a target-player alias while capturing; the identity is
+    /// deliberately not written into a checkpoint.
+    pub(crate) fn native_identity(self) -> Option<Vec<usize>> {
+        let constructor = self.constructor.map_or(0, |function| function as usize);
+        let has_constructor = usize::from(self.constructor.is_some());
+        match self.function {
+            Executable::Native(function) => {
+                Some(vec![0, function as usize, constructor, has_constructor])
+            }
+            Executable::TableNative { native, index } => Some(vec![
+                1,
+                native as usize,
+                usize::from(index),
+                constructor,
+                has_constructor,
+            ]),
+            Executable::Action(_) => None,
+        }
+    }
+
     /// Builds a new function object.
     ///
     /// `fn_proto` refers to the implicit proto of the function object, and the

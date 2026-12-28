@@ -54,6 +54,7 @@ pub fn player_state_node_codecs() -> Vec<Box<dyn crate::player_state::PlayerStat
         Box::new(object::Avm1EditTextSnapshotCodec),
         Box::new(object::Avm1FunctionObjectSnapshotCodec),
         Box::new(object::Avm1ExternalFunctionSnapshotCodec),
+        Box::new(object::Avm1NativeFunctionAliasSnapshotCodec),
         Box::new(object_reference::MovieClipReferenceSnapshotCodec),
     ]
 }
