@@ -3934,6 +3934,25 @@ mod player_state_tests {
         }));
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
 
+        let mut weak_keys_archive = archive.clone();
+        let dictionary_node = weak_keys_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.dictionary_object.v1")
+            .expect("the Script global should retain its Dictionary node");
+        dictionary_node.payload["weak_keys"] = serde_json::Value::Bool(true);
+        let weak_keys_player = make_player();
+        let mut weak_keys_player = weak_keys_player.lock().unwrap();
+        weak_keys_player.set_is_playing(true);
+        weak_keys_player.run_frame();
+        weak_keys_player.set_is_playing(false);
+        assert!(matches!(
+            weak_keys_player.restore_runtime_archive(&weak_keys_archive, &swf_hash),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
+
         let restored_player = make_player();
         let mut restored = restored_player.lock().unwrap();
         restored.set_is_playing(true);
