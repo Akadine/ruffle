@@ -3120,6 +3120,18 @@ mod player_state_tests {
             context.avm2.translation_unit_id(context.gc_context, unit)
         });
         assert_eq!(first_translation_unit_id, Some(0));
+        let source_method_key = source.mutate_with_update_context(|context| {
+            let method =
+                crate::avm2::Avm2::resolve_method_by_snapshot_id(context, 0, 0, false).unwrap()?;
+            Some((
+                context
+                    .avm2
+                    .translation_unit_id(context.gc_context, method.translation_unit())?,
+                method.abc_method_index(),
+                method.is_function(),
+            ))
+        });
+        assert_eq!(source_method_key, Some((0, 0, false)));
 
         let root_handle = source.mutate_with_update_context(|context| {
             let root = crate::avm2::object::ScriptObject::new_object(context);
@@ -3206,6 +3218,18 @@ mod player_state_tests {
         restored.set_is_playing(true);
         restored.run_frame();
         restored.set_is_playing(false);
+        let target_method_key = restored.mutate_with_update_context(|context| {
+            let method =
+                crate::avm2::Avm2::resolve_method_by_snapshot_id(context, 0, 0, false).unwrap()?;
+            Some((
+                context
+                    .avm2
+                    .translation_unit_id(context.gc_context, method.translation_unit())?,
+                method.abc_method_index(),
+                method.is_function(),
+            ))
+        });
+        assert_eq!(target_method_key, source_method_key);
         let mut mismatched_domains = decoded.clone();
         mismatched_domains
             .avm2_domains
