@@ -51,6 +51,22 @@ pub struct DictionaryObjectData<'gc> {
 }
 
 impl<'gc> DictionaryObject<'gc> {
+    /// Allocate an empty Dictionary shell for two-pass state restoration.
+    pub(crate) fn new_for_snapshot(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        DictionaryObject(Gc::new(
+            mc,
+            DictionaryObjectData {
+                base: ScriptObjectData::new(class),
+            },
+        ))
+    }
+
+    /// Recover a Dictionary shell allocated by its state codec.
+    pub(crate) fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: callers check DICTIONARY_OBJECT_TYPE_TAG before recovering this shell.
+        DictionaryObject(unsafe { Gc::cast(shell) })
+    }
+
     /// Retrieve a value in the dictionary's object space.
     pub fn get_property_by_object(self, name: Object<'gc>) -> Value<'gc> {
         self.base()
