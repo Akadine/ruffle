@@ -47,7 +47,7 @@ use crate::tag_utils::{SwfMovie, SwfMovieData};
 use crate::vminterface::Instantiator;
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{UTF_8, WINDOWS_1252};
-use gc_arena::{Collect, Gc};
+use gc_arena::{Collect, Gc, Mutation};
 use indexmap::IndexMap;
 use memchr::memmem;
 use ruffle_common::tag_utils::LoadBytesInfo;
@@ -436,9 +436,15 @@ impl<'gc> LoadManager<'gc> {
     /// edges and must be captured before these records can be cold-restored.
     pub fn append_snapshot_records(
         &self,
+        avm2: &Avm2<'gc>,
+        mc: &Mutation<'gc>,
+        handles: &[LoaderHandle],
         archive: &mut PlayerStateArchive,
     ) -> Result<(), PlayerStateArchiveError> {
         for (handle, loader) in &self.0 {
+            if !handles.contains(&handle) {
+                continue;
+            }
             let movie_data = loader
                 .movie
                 .map(|movie| {
@@ -458,11 +464,19 @@ impl<'gc> LoadManager<'gc> {
                 MovieLoaderVMData::Avm1 { .. } => MovieLoaderVmKind::Avm1,
                 MovieLoaderVMData::Avm2 { .. } => MovieLoaderVmKind::Avm2,
             };
+            let default_domain_id = match loader.vm_data {
+                MovieLoaderVMData::Avm1 { .. } => None,
+                MovieLoaderVMData::Avm2 { default_domain, .. } => Some(
+                    avm2.domain_id(mc, default_domain)
+                        .ok_or(PlayerStateArchiveError::InvalidDomainRegistry)?,
+                ),
+            };
             archive.add_movie_loader(MovieLoaderArchiveRecord {
                 handle,
                 movie_data,
                 status,
                 vm_kind,
+                default_domain_id,
             })?;
             if let MovieLoaderVMData::Avm2 { loader_info, .. } = loader.vm_data {
                 let stream = loader_info.loader_stream();
