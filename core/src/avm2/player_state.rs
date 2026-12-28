@@ -1,11 +1,15 @@
 //! AVM2 value/object graph codecs for Player state.
-#![allow(dead_code)] // The domain-global and function-scope adapters are still being connected.
+#![allow(dead_code)] // The domain-global adapter is still being connected.
 
 use crate::avm2::Avm2;
 use crate::avm2::array::ArrayStorage;
+use crate::avm2::domain::Domain;
 use crate::avm2::dynamic_map::DynamicKey;
+use crate::avm2::function::BoundMethod;
+use crate::avm2::method::Method;
 use crate::avm2::object::{
-    ArrayObject, ClassObject, Object, ScriptObject, ScriptObjectData, ScriptObjectWrapper, TObject,
+    ArrayObject, ClassObject, FunctionObject, FunctionObjectData, Object, ScriptObject,
+    ScriptObjectData, ScriptObjectWrapper, TObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::value::Avm2ValueSnapshot;
@@ -16,9 +20,11 @@ use crate::player_state::{
 };
 use crate::string::AvmString;
 use gc_arena::{DynamicRoot, DynamicRootSet, Gc, Mutation, Rootable};
+use std::collections::HashMap;
 
 const SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.script_object.v1";
 const ARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.array_object.v1";
+const FUNCTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.function_object.v1";
 
 /// Serializable AVM2 closure environment, including its target domain ID.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,8 +41,51 @@ pub(crate) struct ScopeSnapshot {
     pub value: Avm2ValueSnapshot,
 }
 
-/// Capture a closure's explicit scope values and retain their object graph as
-/// roots. The owning FunctionObject codec can embed this payload in its node.
+impl ScopeChainSnapshot {
+    pub(crate) fn root_node_ids(&self) -> Vec<NodeId> {
+        self.scopes
+            .iter()
+            .filter_map(|scope| match scope.value {
+                Avm2ValueSnapshot::Object(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "domain_id": self.domain_id,
+            "scopes": self.scopes.iter().map(|scope| serde_json::json!({
+                "with": scope.with,
+                "value": scope.value.to_json_value(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn from_json_value(value: &serde_json::Value) -> Result<Self, PlayerStateRestoreError> {
+        let domain_id = value["domain_id"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let scopes = value["scopes"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            .iter()
+            .map(|scope| {
+                Ok(ScopeSnapshot {
+                    with: scope["with"]
+                        .as_bool()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                    value: Avm2ValueSnapshot::from_json_value(&scope["value"])?,
+                })
+            })
+            .collect::<Result<Vec<_>, PlayerStateRestoreError>>()?;
+        Ok(Self { domain_id, scopes })
+    }
+}
+
+/// Capture a closure's explicit scope values and visit their object graph.
+/// The owning FunctionObject codec records those values as strong edges.
 pub(crate) fn snapshot_scope_chain<'gc>(
     scope_chain: ScopeChain<'gc>,
     context: &mut UpdateContext<'gc>,
@@ -50,9 +99,7 @@ pub(crate) fn snapshot_scope_chain<'gc>(
     if let Some(entries) = scope_chain.scope_entries() {
         for scope in entries.iter().copied() {
             let value = Avm2ValueSnapshot::capture(scope.values(), |object| {
-                let id = snapshot_object_root(object, context, graph)?;
-                graph.add_root(id);
-                Ok(id)
+                snapshot_object_root(object, context, graph)
             })?;
             scopes.push(ScopeSnapshot {
                 with: scope.with(),
@@ -67,18 +114,19 @@ pub(crate) fn snapshot_scope_chain<'gc>(
 /// are available in the target Player.
 pub(crate) fn restore_scope_chain<'gc>(
     snapshot: &ScopeChainSnapshot,
-    context: &UpdateContext<'gc>,
+    mc: &Mutation<'gc>,
+    domains: &HashMap<u32, Domain<'gc>>,
     graph: &RestoredPlayerGraph<'gc>,
 ) -> Result<ScopeChain<'gc>, PlayerStateRestoreError> {
-    let domain = context
-        .avm2
-        .domain_by_id(context.gc_context, snapshot.domain_id)
+    let domain = domains
+        .get(&snapshot.domain_id)
+        .copied()
         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
     let mut scopes = Vec::with_capacity(snapshot.scopes.len());
     for scope in &snapshot.scopes {
-        let value = scope.value.restore(context.gc_context, |id| {
-            Avm2ObjectNodeCodec::object_from_graph(graph, id)
-        })?;
+        let value = scope
+            .value
+            .restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
         if matches!(
             value,
             crate::avm2::Value::Null | crate::avm2::Value::Undefined
@@ -91,44 +139,156 @@ pub(crate) fn restore_scope_chain<'gc>(
             Scope::new(value)
         });
     }
-    Ok(ScopeChain::from_scope_entries(
-        context.gc_context,
-        domain,
-        &scopes,
-    ))
+    Ok(ScopeChain::from_scope_entries(mc, domain, &scopes))
+}
+
+fn snapshot_function_object<'gc>(
+    object: Object<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let Some(function) = object.as_function_object() else {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    };
+    let function_class = context.avm2.classes().function;
+    if function.base().instance_class() != function_class.inner_class_definition()
+        || !function
+            .base()
+            .proto()
+            .is_some_and(|proto| Object::ptr_eq(proto, function_class.prototype()))
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(function.gc_base(), FUNCTION_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+
+    let executable = function.executable();
+    if executable.bound_superclass().is_some() {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let method = executable.as_method();
+    let unit_id = context
+        .avm2
+        .translation_unit_id(context.gc_context, method.translation_unit())
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let scope = snapshot_scope_chain(executable.scope_chain(), context, graph)?;
+
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in ScriptObjectWrapper(function.gc_base()).values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+
+    let prototype = if let Some(prototype) = function.prototype() {
+        let child = snapshot_object_root(prototype, context, graph)?;
+        strong_refs.push(child);
+        Some(child)
+    } else {
+        None
+    };
+
+    for scope in &scope.scopes {
+        if let Avm2ValueSnapshot::Object(child) = scope.value {
+            strong_refs.push(child);
+        }
+    }
+
+    let receiver = if let Some(receiver) = executable.bound_receiver() {
+        let receiver = Avm2ValueSnapshot::capture(receiver, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if matches!(
+            receiver,
+            Avm2ValueSnapshot::Undefined | Avm2ValueSnapshot::Null
+        ) {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        if let Avm2ValueSnapshot::Object(child) = receiver {
+            strong_refs.push(child);
+        }
+        Some(receiver)
+    } else {
+        None
+    };
+
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"function",
+            "method":{
+                "unit_id":unit_id,
+                "method_index":method.abc_method_index(),
+                "is_function":method.is_function(),
+            },
+            "scope":scope.to_json_value(),
+            "bound_receiver":receiver.map(|receiver| receiver.to_json_value()),
+            "bound_superclass":null,
+            "prototype":prototype.map(|prototype| prototype.get()),
+            "properties":properties,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
 }
 
 #[derive(Clone)]
 pub(crate) struct Avm2ObjectHandle {
     root: DynamicRoot<Rootable![ScriptObjectData<'_>]>,
     array: bool,
+    function: bool,
 }
 
 impl Avm2ObjectHandle {
     pub(crate) fn stash<'gc>(context: &UpdateContext<'gc>, object: Object<'gc>) -> Self {
-        let (base, array) = match object {
-            Object::ScriptObject(object) => (object.0, false),
-            Object::ArrayObject(object) => (object.gc_base(), true),
-            _ => panic!("AVM2 ObjectHandle only supports ScriptObject and ArrayObject roots"),
+        let (base, array, function) = match object {
+            Object::ScriptObject(object) => (object.0, false, false),
+            Object::ArrayObject(object) => (object.gc_base(), true, false),
+            Object::FunctionObject(function) => (function.gc_base(), false, true),
+            _ => panic!("AVM2 ObjectHandle only supports script, array, and function objects"),
         };
         Self {
             root: context.dynamic_root.stash(context.gc_context, base),
             array,
+            function,
         }
     }
 
     pub(crate) fn fetch<'gc>(&self, context: &UpdateContext<'gc>) -> Object<'gc> {
-        Self::fetch_from_root_set(&self.root, self.array, &context.dynamic_root)
+        Self::fetch_from_root_set(&self.root, self.array, self.function, &context.dynamic_root)
     }
 
     fn fetch_from_root_set<'gc>(
         root: &DynamicRoot<Rootable![ScriptObjectData<'_>]>,
         array: bool,
+        function: bool,
         roots: &DynamicRootSet<'gc>,
     ) -> Object<'gc> {
         let base = roots.fetch(root);
         if array {
             Object::ArrayObject(ArrayObject::from_snapshot_shell(Gc::erase(base)))
+        } else if function {
+            Object::FunctionObject(FunctionObject(unsafe { Gc::cast(base) }))
         } else {
             Object::ScriptObject(ScriptObject(base))
         }
@@ -139,14 +299,16 @@ impl Avm2ObjectHandle {
         roots: &DynamicRootSet<'gc>,
         object: Object<'gc>,
     ) -> Self {
-        let (base, array) = match object {
-            Object::ScriptObject(object) => (object.0, false),
-            Object::ArrayObject(object) => (object.gc_base(), true),
-            _ => panic!("AVM2 ObjectHandle only supports ScriptObject and ArrayObject roots"),
+        let (base, array, function) = match object {
+            Object::ScriptObject(object) => (object.0, false, false),
+            Object::ArrayObject(object) => (object.gc_base(), true, false),
+            Object::FunctionObject(function) => (function.gc_base(), false, true),
+            _ => panic!("AVM2 ObjectHandle only supports script, array, and function objects"),
         };
         Self {
             root: roots.stash(mc, base),
             array,
+            function,
         }
     }
 }
@@ -171,7 +333,7 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
     fn object_node(
         &self,
         object: Object<'gc>,
-        mc: &Mutation<'gc>,
+        context: &mut UpdateContext<'gc>,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<NodeId, PlayerStateGraphError> {
         let (base, storage) = match (self.array, object) {
@@ -211,7 +373,7 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                 DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
             };
             let value = Avm2ValueSnapshot::capture(property.value, |child| {
-                self.child_node(child, mc, graph)
+                snapshot_object_root(child, context, graph)
             })?;
             if let Avm2ValueSnapshot::Object(id) = value {
                 strong_refs.push(id);
@@ -233,8 +395,9 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                 let value = storage
                     .get(index)
                     .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
-                let value =
-                    Avm2ValueSnapshot::capture(value, |child| self.child_node(child, mc, graph))?;
+                let value = Avm2ValueSnapshot::capture(value, |child| {
+                    snapshot_object_root(child, context, graph)
+                })?;
                 if let Avm2ValueSnapshot::Object(id) = value {
                     strong_refs.push(id);
                 }
@@ -260,29 +423,6 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
         Ok(id)
     }
 
-    fn child_node(
-        &self,
-        object: Object<'gc>,
-        mc: &Mutation<'gc>,
-        graph: &mut PlayerStateGraphBuilder,
-    ) -> Result<NodeId, PlayerStateGraphError> {
-        if matches!(object, Object::ArrayObject(_)) {
-            Self {
-                object_class: self.object_class,
-                array_class: self.array_class,
-                array: true,
-            }
-            .object_node(object, mc, graph)
-        } else {
-            Self {
-                object_class: self.object_class,
-                array_class: self.array_class,
-                array: false,
-            }
-            .object_node(object, mc, graph)
-        }
-    }
-
     fn object_from_graph(
         graph: &RestoredPlayerGraph<'gc>,
         id: NodeId,
@@ -297,6 +437,13 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             Some(ARRAY_OBJECT_TYPE_TAG) => Ok(Object::ArrayObject(
                 ArrayObject::from_snapshot_shell(graph.get_erased(id)?),
             )),
+            Some(FUNCTION_OBJECT_TYPE_TAG) => {
+                // SAFETY: this tag is allocated by FunctionObjectNodeCodec.
+                let function = unsafe {
+                    graph.resolve_typed::<FunctionObjectData>(id, FUNCTION_OBJECT_TYPE_TAG)?
+                };
+                Ok(Object::FunctionObject(FunctionObject(function)))
+            }
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
     }
@@ -307,6 +454,187 @@ pub(crate) fn restore_object_root<'gc>(
     id: NodeId,
 ) -> Result<Object<'gc>, PlayerStateRestoreError> {
     Avm2ObjectNodeCodec::object_from_graph(graph, id)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct MethodSnapshotKey {
+    unit_id: u32,
+    method_index: u32,
+    is_function: bool,
+}
+
+/// Two-pass codec for FunctionObjects. The executable is filled only after all
+/// graph shells are allocated, so constructor/prototype and closure cycles work.
+struct Avm2FunctionObjectNodeCodec<'gc> {
+    function_class: ClassObject<'gc>,
+    methods: HashMap<MethodSnapshotKey, Method<'gc>>,
+    domains: HashMap<u32, Domain<'gc>>,
+}
+
+fn restore_script_properties<'gc>(
+    mc: &Mutation<'gc>,
+    base: Gc<'gc, ScriptObjectData<'gc>>,
+    encoded_properties: &serde_json::Value,
+    graph: &RestoredPlayerGraph<'gc>,
+    expected_refs: &mut Vec<NodeId>,
+) -> Result<(), PlayerStateRestoreError> {
+    let encoded_properties = encoded_properties
+        .as_array()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let wrapper = ScriptObjectWrapper(base);
+    let mut values = wrapper.values_mut(mc);
+    for property in encoded_properties {
+        let key = match property["key"]["kind"].as_str() {
+            Some("string") => {
+                let name = SnapshotString {
+                    wide: property["key"]["wide"]
+                        .as_bool()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                    units: property["key"]["units"]
+                        .as_array()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                        .iter()
+                        .map(|unit| {
+                            unit.as_u64()
+                                .and_then(|unit| u16::try_from(unit).ok())
+                                .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                DynamicKey::String(AvmString::new(
+                    mc,
+                    name.to_wstring()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ))
+            }
+            Some("uint") => DynamicKey::Uint(
+                property["key"]["value"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ),
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        let value = Avm2ValueSnapshot::from_json_value(&property["value"])?;
+        if let Avm2ValueSnapshot::Object(id) = value {
+            expected_refs.push(id);
+        }
+        let restored = value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
+        let enumerable = property["enumerable"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        values.insert(key, restored);
+        values.set_enumerable(&key, enumerable);
+    }
+    Ok(())
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm2FunctionObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        FUNCTION_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("function") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(
+            FunctionObject::snapshot_shell(mc, self.function_class).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        _shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        let payload = &record.payload;
+        if payload["kind"].as_str() != Some("function") || !record.weak_refs.is_empty() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let method_key = MethodSnapshotKey {
+            unit_id: payload["method"]["unit_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            method_index: payload["method"]["method_index"]
+                .as_u64()
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            is_function: payload["method"]["is_function"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        };
+        let method = self
+            .methods
+            .get(&method_key)
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if !payload["bound_superclass"].is_null() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let scope_snapshot = ScopeChainSnapshot::from_json_value(&payload["scope"])?;
+        let scope = restore_scope_chain(&scope_snapshot, mc, &self.domains, graph)?;
+
+        let function = FunctionObject(unsafe {
+            graph.resolve_typed::<FunctionObjectData>(record.id, FUNCTION_OBJECT_TYPE_TAG)?
+        });
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            function.gc_base(),
+            &payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+
+        let prototype = if payload["prototype"].is_null() {
+            None
+        } else {
+            let id = payload["prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+
+        for scope in &scope_snapshot.scopes {
+            if let Avm2ValueSnapshot::Object(id) = scope.value {
+                expected_refs.push(id);
+            }
+        }
+
+        let receiver = if payload["bound_receiver"].is_null() {
+            None
+        } else {
+            let receiver = Avm2ValueSnapshot::from_json_value(&payload["bound_receiver"])?;
+            if matches!(
+                receiver,
+                Avm2ValueSnapshot::Null | Avm2ValueSnapshot::Undefined
+            ) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            if let Avm2ValueSnapshot::Object(id) = receiver {
+                expected_refs.push(id);
+            }
+            Some(receiver.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?)
+        };
+
+        function.set_executable(BoundMethod::from_method(method, scope, receiver, None), mc);
+        function.set_prototype(prototype, mc);
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
 }
 
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm2ObjectNodeCodec<'gc> {
@@ -447,20 +775,69 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2ObjectNodeCodec<'gc> {
 
 /// Create AVM2 object codecs bound to the target Player's preloaded classes.
 pub(crate) fn player_state_node_codecs<'gc>(
-    avm2: &Avm2<'gc>,
-) -> Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> {
-    vec![
+    context: &mut UpdateContext<'gc>,
+    archive: &crate::player_state::PlayerStateArchive,
+) -> Result<Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>>, PlayerStateRestoreError> {
+    let object_class = context.avm2.classes().object;
+    let array_class = context.avm2.classes().array;
+    let function_class = context.avm2.classes().function;
+    let mut methods = HashMap::new();
+    for record in archive
+        .nodes
+        .iter()
+        .filter(|node| node.type_tag == FUNCTION_OBJECT_TYPE_TAG)
+    {
+        let method_key = MethodSnapshotKey {
+            unit_id: record.payload["method"]["unit_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            method_index: record.payload["method"]["method_index"]
+                .as_u64()
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            is_function: record.payload["method"]["is_function"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        };
+        let method = Avm2::resolve_method_by_snapshot_id(
+            context,
+            method_key.unit_id,
+            method_key.method_index,
+            method_key.is_function,
+        )
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        methods.insert(method_key, method);
+    }
+
+    let domain_records = context.avm2.snapshot_domain_registry(context.gc_context);
+    let mut domains = HashMap::new();
+    for domain in domain_records.iter().filter(|domain| domain.live) {
+        let domain_object = context
+            .avm2
+            .domain_by_id(context.gc_context, domain.id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        domains.insert(domain.id, domain_object);
+    }
+
+    Ok(vec![
         Box::new(Avm2ObjectNodeCodec {
-            object_class: avm2.classes().object,
-            array_class: avm2.classes().array,
+            object_class,
+            array_class,
             array: false,
         }),
         Box::new(Avm2ObjectNodeCodec {
-            object_class: avm2.classes().object,
-            array_class: avm2.classes().array,
+            object_class,
+            array_class,
             array: true,
         }),
-    ]
+        Box::new(Avm2FunctionObjectNodeCodec {
+            function_class,
+            methods,
+            domains,
+        }),
+    ])
 }
 
 /// Snapshot a supported AVM2 object root into an existing typed graph.
@@ -469,6 +846,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
+    if object.as_function_object().is_some() {
+        return snapshot_function_object(object, context, graph);
+    }
     let classes = context.avm2.classes();
     if matches!(object, Object::ArrayObject(_)) {
         Avm2ObjectNodeCodec {
@@ -476,13 +856,13 @@ pub(crate) fn snapshot_object_root<'gc>(
             array_class: classes.array,
             array: true,
         }
-        .object_node(object, context.gc_context, graph)
+        .object_node(object, context, graph)
     } else {
         Avm2ObjectNodeCodec {
             object_class: classes.object,
             array_class: classes.array,
             array: false,
         }
-        .object_node(object, context.gc_context, graph)
+        .object_node(object, context, graph)
     }
 }
