@@ -388,6 +388,24 @@ pub fn reconstruct_load_bytes_target<'gc>(
     target
 }
 
+/// Attach the pending LoadBytes root to its restored Loader display container,
+/// leaving LoaderInfo in the pre-completion state for the queued callback.
+pub fn attach_load_bytes_target<'gc>(
+    context: &mut UpdateContext<'gc>,
+    loader_info: LoaderInfoObject<'gc>,
+    target: DisplayObject<'gc>,
+) -> bool {
+    let Some(loader) = loader_info.loader() else {
+        return false;
+    };
+    let Some(mut container) = loader.display_object().as_container() else {
+        return false;
+    };
+    loader_info.set_expose_content();
+    container.insert_at_index(context, target, 0);
+    true
+}
+
 impl<'gc> LoadManager<'gc> {
     /// Construct a new `LoadManager`.
     pub fn new() -> Self {
@@ -2399,13 +2417,6 @@ impl<'gc> MovieLoader<'gc> {
         if let MovieLoaderVMData::Avm2 { loader_info, .. } = vm_data {
             let dobj = dobj.unwrap();
 
-            let mut loader = loader_info
-                .loader()
-                .expect("Loader should be Some")
-                .display_object()
-                .as_container()
-                .unwrap();
-
             // If the AS3 constructor for the movie clip threw an error, Flash
             // doesn't add the movie clip to the loader, and doesn't expose
             // properties of the loaded child (doesn't call its equivalent of
@@ -2425,8 +2436,6 @@ impl<'gc> MovieLoader<'gc> {
                     "addChild at the correct time"
                 );
 
-                loader_info.set_expose_content();
-
                 // Note that we do *not* use the 'addChild' method here:
                 // Per the flash docs, our implementation always throws
                 // an 'unsupported' error. Also, the AVM2 side of our movie
@@ -2434,10 +2443,19 @@ impl<'gc> MovieLoader<'gc> {
                 // frame constructor will see an 'added' event immediately, and
                 // an 'addedToStage' event *after* the constructor finishes
                 // when we add the movie as a child of the loader.
-                loader.insert_at_index(uc, dobj, 0);
+                assert!(
+                    attach_load_bytes_target(uc, loader_info, dobj),
+                    "LoaderInfo must bind to a Loader display container before completion"
+                );
 
                 if !movie.unwrap().is_action_script_3() {
-                    loader.insert_child_into_depth_list(uc, LOADER_INSERTED_AVM1_DEPTH, dobj);
+                    loader_info
+                        .loader()
+                        .expect("Loader should be Some")
+                        .display_object()
+                        .as_container()
+                        .unwrap()
+                        .insert_child_into_depth_list(uc, LOADER_INSERTED_AVM1_DEPTH, dobj);
                 }
             }
         } else if let Some(dobj) = dobj {
