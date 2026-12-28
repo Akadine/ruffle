@@ -345,6 +345,9 @@ struct DisplayTreeNodeSnapshot {
     depth: String,
     #[cfg_attr(feature = "serde", serde(default))]
     avm1_object: Option<NodeId>,
+    /// AVM1 delayed removal is still present in the render list for one frame.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pending_removal: bool,
     name: Option<SnapshotString>,
     visible: bool,
     matrix: DisplayMatrixSnapshot,
@@ -454,6 +457,7 @@ fn snapshot_display_tree_impl<'gc>(
             character_id: format!("{:?}", display_object.id()),
             depth: format!("{:?}", display_object.depth()),
             avm1_object,
+            pending_removal: display_object.avm1_pending_removal(),
             name: display_object
                 .name()
                 .map(|name| SnapshotString::from_wstr(name.as_wstr())),
@@ -522,15 +526,27 @@ fn restore_display_tree<'gc>(
             return Ok(());
         };
 
-        for child in container.iter_render_list() {
+        for (render_index, child) in container.iter_render_list().enumerate() {
             let child_id = format!("{:?}", child.id());
             let child_depth = format!("{:?}", child.depth());
-            let saved = saved_nodes.iter().find(|saved| {
+            let saved_parent_children = saved_nodes.iter().filter(|saved| {
                 saved.path.len() == saved_parent_path.len() + 1
                     && saved.path[..saved_parent_path.len()] == *saved_parent_path
-                    && saved.character_id == child_id
-                    && saved.depth == child_depth
             });
+            let saved = saved_parent_children
+                .clone()
+                .find(|saved| saved.character_id == child_id && saved.depth == child_depth)
+                .or_else(|| {
+                    let child_name = child
+                        .name()
+                        .map(|name| SnapshotString::from_wstr(name.as_wstr()));
+                    saved_parent_children.into_iter().find(|saved| {
+                        saved.character_id == child_id
+                            && (saved.pending_removal || child.avm1_pending_removal())
+                            && (saved.name == child_name
+                                || saved.path.last().copied() == u32::try_from(render_index).ok())
+                    })
+                });
             let Some(saved) = saved else {
                 tracing::info!(
                     parent_path = ?saved_parent_path,
@@ -600,60 +616,33 @@ fn restore_display_tree<'gc>(
         map_existing(context, child, &saved.path, saved_nodes, &mut resolved)?;
     }
 
-    // Existing children are first matched by character/depth because that is
-    // stable across a cold start. Their archived identity, however, is the
-    // saved render-index path. Restore that order explicitly after missing or
-    // replaced children have been materialized.
-    let parent_paths = saved_nodes
-        .iter()
-        .filter(|parent| {
-            saved_nodes.iter().any(|child| {
-                child.path.len() == parent.path.len() + 1
-                    && child.path[..parent.path.len()] == parent.path
-            })
-        })
-        .map(|parent| parent.path.clone())
-        .collect::<Vec<_>>();
-    for parent_path in parent_paths {
-        let parent = resolved
-            .get(&parent_path)
-            .copied()
-            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-        let mut container = parent
-            .as_container()
-            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-        let mut saved_children = saved_nodes
-            .iter()
-            .filter(|child| {
-                child.path.len() == parent_path.len() + 1
-                    && child.path[..parent_path.len()] == parent_path
-            })
-            .collect::<Vec<_>>();
-        saved_children.sort_by_key(|child| child.path[parent_path.len()]);
-        if container.iter_render_list().count() != saved_children.len() {
-            tracing::warn!(path = ?parent_path, "state display-tree child count did not reconcile");
-            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
-        }
-        for (index, saved_child) in saved_children.into_iter().enumerate() {
-            let child = resolved
-                .get(&saved_child.path)
-                .copied()
-                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-            let current_index = container
-                .iter_render_list()
-                .position(|current| DisplayObject::ptr_eq(current, child))
-                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-            if current_index != index {
-                container.swap_at_index(context, current_index, index);
-            }
-        }
-    }
-
     for saved in saved_nodes {
         let display_object = resolved
             .get(&saved.path)
             .copied()
             .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        let depth = saved
+            .depth
+            .parse::<i32>()
+            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        let parent_path = &saved.path[..saved.path.len().saturating_sub(1)];
+        let parent_container = if saved.path.is_empty() {
+            None
+        } else {
+            Some(
+                resolved
+                    .get(parent_path)
+                    .and_then(|parent| parent.as_container())
+                    .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?,
+            )
+        };
+        if display_object.depth() != depth {
+            let mut parent_container =
+                parent_container.ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            parent_container.remove_child_from_depth_list(context, display_object);
+            parent_container.replace_at_depth(context, display_object, depth);
+        }
+        display_object.set_avm1_pending_removal(saved.pending_removal);
         let name = saved
             .name
             .as_ref()
@@ -729,6 +718,56 @@ fn restore_display_tree<'gc>(
         display_object.invalidate_cached_bitmap();
     }
 
+    // Depth restoration can itself alter render order (pending AVM1 removals
+    // live at negative depths), so apply archived paths after all state fields.
+    let parent_paths = saved_nodes
+        .iter()
+        .filter(|parent| {
+            saved_nodes.iter().any(|child| {
+                child.path.len() == parent.path.len() + 1
+                    && child.path[..parent.path.len()] == parent.path
+            })
+        })
+        .map(|parent| parent.path.clone())
+        .collect::<Vec<_>>();
+    for parent_path in parent_paths {
+        let parent = resolved
+            .get(&parent_path)
+            .copied()
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        let mut container = parent
+            .as_container()
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        let mut saved_children = saved_nodes
+            .iter()
+            .filter(|child| {
+                child.path.len() == parent_path.len() + 1
+                    && child.path[..parent_path.len()] == parent_path
+            })
+            .collect::<Vec<_>>();
+        saved_children.sort_by_key(|child| child.path[parent_path.len()]);
+        if container.iter_render_list().count() != saved_children.len() {
+            tracing::warn!(path = ?parent_path, "state display-tree child count did not reconcile");
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+        }
+        for (index, saved_child) in saved_children.into_iter().enumerate() {
+            let child = resolved
+                .get(&saved_child.path)
+                .copied()
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            let current_index = container
+                .iter_render_list()
+                .position(|current| DisplayObject::ptr_eq(current, child))
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            if current_index != index {
+                container.swap_at_index(context, current_index, index);
+            }
+        }
+        container
+            .raw_container_mut(context.gc())
+            .update_pending_removals();
+    }
+
     let restored = snapshot_display_tree(stage)
         .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
     if restored.len() != saved_nodes.len()
@@ -736,6 +775,7 @@ fn restore_display_tree<'gc>(
             actual.path != saved.path
                 || actual.character_id != saved.character_id
                 || actual.depth != saved.depth
+                || actual.pending_removal != saved.pending_removal
         })
     {
         tracing::warn!(
