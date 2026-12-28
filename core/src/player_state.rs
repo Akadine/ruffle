@@ -5,6 +5,7 @@
 //! its semantic fields and reference edges explicitly.
 
 use crate::avm1::Avm1RuntimeSnapshot;
+use crate::tag_utils::{SwfMovieData, SwfMovieDataSnapshot};
 use gc_arena::{Gc, GcWeak, Mutation};
 use ruffle_wstr::{Units, WStr, WString};
 use std::collections::HashMap;
@@ -319,6 +320,10 @@ pub struct PlayerStateArchive {
     /// Player timer heap, deadlines, callback values, and callback arguments.
     #[cfg_attr(feature = "serde", serde(default))]
     pub timers: Option<crate::timer::TimersSnapshot>,
+    /// Parsed dynamic SWFs referenced by runtime roots such as Loader state.
+    /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub swf_movies: Vec<SwfMovieDataSnapshot>,
     /// Strong roots held by `GcRootData` and `DynamicRootSet`.
     pub root_nodes: Vec<NodeId>,
     /// Typed runtime graph records, emitted in deterministic traversal order.
@@ -326,9 +331,22 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 8;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 9;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
+
+/// Stable index into [`PlayerStateArchive::swf_movies`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct SwfMovieDataId(u32);
+
+impl SwfMovieDataId {
+    /// Return the table index encoded by this ID.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl PlayerStateArchive {
     /// Create an empty archive envelope for a specific SWF.
@@ -343,6 +361,7 @@ impl PlayerStateArchive {
             avm2_domains: Vec::new(),
             avm2_translation_units: Vec::new(),
             timers: None,
+            swf_movies: Vec::new(),
             root_nodes: Vec::new(),
             nodes: Vec::new(),
         }
@@ -351,7 +370,7 @@ impl PlayerStateArchive {
     /// Validate format metadata and ensure every serialized edge is resolvable.
     pub fn validate(&self) -> Result<(), PlayerStateArchiveError> {
         if self.format != PLAYER_STATE_ARCHIVE_FORMAT
-            || !matches!(self.version, 5 | 6 | 7 | PLAYER_STATE_ARCHIVE_VERSION)
+            || !matches!(self.version, 5 | 6 | 7 | 8 | PLAYER_STATE_ARCHIVE_VERSION)
             || self.header.version != PLAYER_STATE_HEADER_VERSION
         {
             return Err(PlayerStateArchiveError::UnsupportedFormat);
@@ -445,6 +464,39 @@ impl PlayerStateArchive {
             return Err(PlayerStateArchiveError::DanglingReference);
         }
         Ok(())
+    }
+
+    /// Add a dynamic parsed movie to the archive and return its stable table ID.
+    /// Repeated references to equal movie data share one table entry.
+    pub fn add_swf_movie_data(
+        &mut self,
+        snapshot: SwfMovieDataSnapshot,
+    ) -> Result<SwfMovieDataId, PlayerStateArchiveError> {
+        if let Some(index) = self
+            .swf_movies
+            .iter()
+            .position(|existing| *existing == snapshot)
+        {
+            return Ok(SwfMovieDataId(index as u32));
+        }
+        let id = u32::try_from(self.swf_movies.len())
+            .map_err(|_| PlayerStateArchiveError::InvalidSwfMovieData)?;
+        self.swf_movies.push(snapshot);
+        Ok(SwfMovieDataId(id))
+    }
+
+    /// Cold-reconstruct a movie table entry before rebinding runtime roots.
+    pub fn restore_swf_movie_data(
+        &self,
+        id: SwfMovieDataId,
+    ) -> Result<SwfMovieData, PlayerStateArchiveError> {
+        let snapshot = self
+            .swf_movies
+            .get(id.0 as usize)
+            .cloned()
+            .ok_or(PlayerStateArchiveError::InvalidSwfMovieData)?;
+        SwfMovieData::from_snapshot(snapshot)
+            .map_err(|_| PlayerStateArchiveError::InvalidSwfMovieData)
     }
 
     /// Reject a snapshot that belongs to a different source SWF.
@@ -557,6 +609,14 @@ impl PlayerStateGraphBuilder {
     /// Attach AVM1 interpreter state captured during this same graph traversal.
     pub fn set_avm1_runtime(&mut self, snapshot: Avm1RuntimeSnapshot) {
         self.archive.avm1_runtime = Some(snapshot);
+    }
+
+    /// Add parsed dynamic SWF data to this archive and return its stable ID.
+    pub fn add_swf_movie_data(
+        &mut self,
+        snapshot: SwfMovieDataSnapshot,
+    ) -> Result<SwfMovieDataId, PlayerStateArchiveError> {
+        self.archive.add_swf_movie_data(snapshot)
     }
 
     /// List node IDs emitted so far with a stable type tag.
@@ -860,6 +920,9 @@ pub enum PlayerStateArchiveError {
     /// JSON is malformed or cannot be encoded.
     #[error("invalid player-state archive JSON")]
     InvalidArchive,
+    /// Dynamic SWF movie table ID or reconstructed movie payload is invalid.
+    #[error("invalid dynamic SWF movie data in player-state archive")]
+    InvalidSwfMovieData,
 }
 
 #[cfg(test)]
@@ -869,6 +932,60 @@ mod tests {
     use crate::tag_utils::SwfMovieData;
     use gc_arena::arena::rootless_mutate;
     use gc_arena::{Arena, Collect, Gc, RefLock, Rootable};
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn archive_round_trips_and_cold_reconstructs_dynamic_swf_table() {
+        let input = [
+            b'F', b'W', b'S', 10, 16, 0, 0, 0, 0x08, 0x00, 0x00, 0x18, 0x01, 0x00, 0x00, 0x00,
+        ];
+        let movie = SwfMovieData::from_data(
+            &input,
+            "https://example.invalid/dynamic.swf".to_owned(),
+            Some("https://example.invalid/loader.swf".to_owned()),
+            Some(ruffle_common::tag_utils::LoadBytesInfo {
+                loader_sandbox_type: ruffle_common::sandbox::SandboxType::Remote,
+            }),
+        )
+        .unwrap();
+        let snapshot = movie.snapshot().unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_autoplay(false)
+            .build();
+        let header = player.lock().unwrap().snapshot_state_header().unwrap();
+        let mut archive = PlayerStateArchive::new("a".repeat(64), header);
+        let root = NodeId::from_u32(1).unwrap();
+        archive.nodes.push(RuntimeNodeRecord {
+            id: root,
+            type_tag: "test_root".to_owned(),
+            payload: serde_json::Value::Null,
+            strong_refs: Vec::new(),
+            weak_refs: Vec::new(),
+        });
+        archive.root_nodes.push(root);
+
+        let movie_id = archive.add_swf_movie_data(snapshot.clone()).unwrap();
+        assert_eq!(movie_id.get(), 0);
+        assert_eq!(archive.add_swf_movie_data(snapshot).unwrap(), movie_id);
+        let bytes = archive.to_json().unwrap();
+        let cold_archive = PlayerStateArchive::from_json(&bytes).unwrap();
+        let restored = cold_archive.restore_swf_movie_data(movie_id).unwrap();
+
+        assert_eq!(restored.data(), movie.data());
+        assert_eq!(restored.url(), movie.url());
+        assert_eq!(restored.loader_url(), movie.loader_url());
+        assert_eq!(restored.is_from_bytes(), movie.is_from_bytes());
+        assert_eq!(restored.sandbox_type(), movie.sandbox_type());
+
+        let mut legacy_json = serde_json::to_value(&cold_archive).unwrap();
+        let legacy_object = legacy_json.as_object_mut().unwrap();
+        legacy_object.insert("version".to_owned(), serde_json::json!(8));
+        legacy_object.remove("swf_movies");
+        let legacy =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        assert!(legacy.swf_movies.is_empty());
+    }
 
     #[test]
     fn strong_and_weak_references_share_snapshot_identity() {
