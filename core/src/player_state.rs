@@ -267,6 +267,19 @@ pub struct RuntimeNodeRecord {
     pub weak_refs: Vec<NodeId>,
 }
 
+/// Stable ID and parent relation for one AVM2 ApplicationDomain registry slot.
+/// Dead weak-registry entries remain as tombstones so later IDs are not reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Avm2DomainRecord {
+    /// Stable registry index within this Player.
+    pub id: u32,
+    /// Parent domain ID, when the domain is live and has a parent.
+    pub parent_id: Option<u32>,
+    /// Whether this registry slot still resolves to a live domain.
+    pub live: bool,
+}
+
 /// Versioned engine-native snapshot envelope. A complete archive contains all
 /// strongly reachable runtime nodes and their type-specific state.
 #[derive(Clone, Debug, PartialEq)]
@@ -285,6 +298,9 @@ pub struct PlayerStateArchive {
     /// AVM1 interpreter-owned values and scalar flags, when captured.
     #[cfg_attr(feature = "serde", serde(default))]
     pub avm1_runtime: Option<Avm1RuntimeSnapshot>,
+    /// AVM2 ApplicationDomain registry identities for scoped runtime nodes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avm2_domains: Vec<Avm2DomainRecord>,
     /// Strong roots held by `GcRootData` and `DynamicRootSet`.
     pub root_nodes: Vec<NodeId>,
     /// Typed runtime graph records, emitted in deterministic traversal order.
@@ -292,7 +308,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 3;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 4;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -306,6 +322,7 @@ impl PlayerStateArchive {
             swf_sha256: swf_sha256.into(),
             header,
             avm1_runtime: None,
+            avm2_domains: Vec::new(),
             root_nodes: Vec::new(),
             nodes: Vec::new(),
         }
@@ -328,6 +345,32 @@ impl PlayerStateArchive {
             || (self.header.rng.seed.is_none() && self.header.rng.draw_count != 0)
         {
             return Err(PlayerStateArchiveError::InvalidRngState);
+        }
+
+        if !self.avm2_domains.is_empty() {
+            if self.avm2_domains.len() < 2
+                || self.avm2_domains.iter().enumerate().any(|(index, domain)| {
+                    domain.id != index as u32
+                        || (!domain.live && domain.parent_id.is_some())
+                        || (domain.live
+                            && if index == 0 {
+                                domain.parent_id.is_some()
+                            } else {
+                                !domain.parent_id.is_some_and(|parent| {
+                                    parent < domain.id
+                                        && self
+                                            .avm2_domains
+                                            .get(parent as usize)
+                                            .is_some_and(|parent| parent.live)
+                                })
+                            })
+                })
+                || !self.avm2_domains[0].live
+                || !self.avm2_domains[1].live
+                || self.avm2_domains[1].parent_id != Some(0)
+            {
+                return Err(PlayerStateArchiveError::InvalidDomainRegistry);
+            }
         }
 
         let mut node_ids = std::collections::HashSet::with_capacity(self.nodes.len());
@@ -742,6 +785,9 @@ pub enum PlayerStateArchiveError {
     /// The RNG seed and draw count do not describe a valid checkpoint cursor.
     #[error("state archive contains an invalid AVM1 RNG cursor")]
     InvalidRngState,
+    /// AVM2 domain IDs, liveness, or parent links are inconsistent.
+    #[error("invalid AVM2 ApplicationDomain registry in player-state archive")]
+    InvalidDomainRegistry,
     /// Node IDs are zero or repeated.
     #[error("duplicate or invalid node ID in player-state archive")]
     DuplicateOrInvalidNodeId,
