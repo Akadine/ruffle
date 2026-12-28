@@ -20,6 +20,7 @@ use crate::avm2::stack::Stack;
 use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
+use crate::player_state::Avm2DomainRecord;
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfMovie;
 use crate::{PlayerMode, PlayerRuntime};
@@ -258,6 +259,31 @@ impl<'gc> Avm2<'gc> {
     /// Resolve a stable per-Player ApplicationDomain ID while the domain is live.
     pub fn domain_by_id(&self, mc: &Mutation<'gc>, id: u32) -> Option<Domain<'gc>> {
         self.domains.get(id as usize).copied()?.upgrade(mc)
+    }
+
+    /// Snapshot domain IDs and parent links without retaining weak domains.
+    pub(crate) fn snapshot_domain_registry(&self, mc: &Mutation<'gc>) -> Vec<Avm2DomainRecord> {
+        self.domains
+            .iter()
+            .enumerate()
+            .map(|(id, weak)| {
+                if let Some(domain) = weak.upgrade(mc) {
+                    Avm2DomainRecord {
+                        id: id as u32,
+                        parent_id: domain
+                            .parent_domain()
+                            .and_then(|parent| self.domain_id(mc, parent)),
+                        live: true,
+                    }
+                } else {
+                    Avm2DomainRecord {
+                        id: id as u32,
+                        parent_id: None,
+                        live: false,
+                    }
+                }
+            })
+            .collect()
     }
 
     /// Register a newly-created ApplicationDomain without owning it strongly.
