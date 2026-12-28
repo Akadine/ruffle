@@ -152,12 +152,7 @@ fn snapshot_function_object<'gc>(
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     };
     let function_class = context.avm2.classes().function;
-    if function.base().instance_class() != function_class.inner_class_definition()
-        || !function
-            .base()
-            .proto()
-            .is_some_and(|proto| Object::ptr_eq(proto, function_class.prototype()))
-    {
+    if function.base().instance_class() != function_class.inner_class_definition() {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
     let (id, is_new) = graph.begin_node(function.gc_base(), FUNCTION_OBJECT_TYPE_TAG)?;
@@ -216,6 +211,19 @@ fn snapshot_function_object<'gc>(
         }));
     }
 
+    let source_base_prototype = function.base().proto();
+    let base_prototype_is_default = source_base_prototype
+        .is_some_and(|proto| Object::ptr_eq(proto, function_class.prototype()));
+    let base_prototype = if base_prototype_is_default {
+        None
+    } else if let Some(proto) = source_base_prototype {
+        let child = snapshot_object_root(proto, context, graph)?;
+        strong_refs.push(child);
+        Some(child)
+    } else {
+        None
+    };
+
     let prototype = if let Some(prototype) = function.prototype() {
         let child = snapshot_object_root(prototype, context, graph)?;
         strong_refs.push(child);
@@ -260,6 +268,8 @@ fn snapshot_function_object<'gc>(
             "scope":scope.to_json_value(),
             "bound_receiver":receiver.map(|receiver| receiver.to_json_value()),
             "bound_superclass":bound_superclass,
+            "base_prototype_is_default":base_prototype_is_default,
+            "base_prototype":base_prototype.map(|prototype| prototype.get()),
             "prototype":prototype.map(|prototype| prototype.get()),
             "properties":properties,
         }),
@@ -330,8 +340,8 @@ impl Avm2ObjectHandle {
     }
 }
 
-/// A deliberately narrow AVM2 object codec. Only plain Object and Array
-/// instances with their standard target-Player prototype are accepted.
+/// Codec for plain AVM2 Object and Array instances, including custom prototype
+/// edges while retaining their standard target-Player instance classes.
 pub(crate) struct Avm2ObjectNodeCodec<'gc> {
     object_class: ClassObject<'gc>,
     array_class: ClassObject<'gc>,
@@ -353,22 +363,26 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
         context: &mut UpdateContext<'gc>,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<NodeId, PlayerStateGraphError> {
-        let (base, storage) = match (self.array, object) {
+        let (base, storage, base_prototype, default_prototype) = match (self.array, object) {
             (false, Object::ScriptObject(object))
-                if object.base().instance_class() == self.object_class.inner_class_definition()
-                    && object.base().proto().is_some_and(|proto| {
-                        Object::ptr_eq(proto, self.object_class.prototype())
-                    }) =>
+                if object.base().instance_class() == self.object_class.inner_class_definition() =>
             {
-                (object.0, None)
+                (
+                    object.0,
+                    None,
+                    object.base().proto(),
+                    Some(self.object_class.prototype()),
+                )
             }
             (true, Object::ArrayObject(object))
-                if object.base().instance_class() == self.array_class.inner_class_definition()
-                    && object.base().proto().is_some_and(|proto| {
-                        Object::ptr_eq(proto, self.array_class.prototype())
-                    }) =>
+                if object.base().instance_class() == self.array_class.inner_class_definition() =>
             {
-                (object.gc_base(), Some(object.storage().clone()))
+                (
+                    object.gc_base(),
+                    Some(object.storage().clone()),
+                    object.base().proto(),
+                    Some(self.array_class.prototype()),
+                )
             }
             _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
@@ -402,6 +416,19 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             }));
         }
 
+        let base_prototype_is_default = base_prototype.is_some_and(|proto| {
+            default_prototype.is_some_and(|default| Object::ptr_eq(proto, default))
+        });
+        let base_prototype = if base_prototype_is_default {
+            None
+        } else if let Some(proto) = base_prototype {
+            let child = snapshot_object_root(proto, context, graph)?;
+            strong_refs.push(child);
+            Some(child)
+        } else {
+            None
+        };
+
         let mut elements = Vec::new();
         let mut array_length = None;
         if let Some(storage) = storage {
@@ -431,6 +458,8 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             serde_json::json!({
                 "kind": if self.array { "array" } else { "object" },
                 "properties":properties,
+                "base_prototype_is_default":base_prototype_is_default,
+                "base_prototype":base_prototype.map(|prototype| prototype.get()),
                 "array_length":array_length,
                 "elements":elements,
             }),
@@ -625,6 +654,31 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2FunctionObjectNodeCodec<'gc> {
             &mut expected_refs,
         )?;
 
+        let base_prototype_is_default = match payload.get("base_prototype_is_default") {
+            Some(value) => value
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            None => true,
+        };
+        let base_prototype = if payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+        if base_prototype_is_default {
+            if base_prototype.is_some() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            ScriptObjectWrapper(function.gc_base()).set_proto_option(mc, base_prototype);
+        }
+
         let prototype = if payload["prototype"].is_null() {
             None
         } else {
@@ -764,6 +818,31 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2ObjectNodeCodec<'gc> {
             values.set_enumerable(&key, enumerable);
         }
         drop(values);
+
+        let base_prototype_is_default = match record.payload.get("base_prototype_is_default") {
+            Some(value) => value
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            None => true,
+        };
+        let base_prototype = if record.payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = record.payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Self::object_from_graph(graph, id)?)
+        };
+        if base_prototype_is_default {
+            if base_prototype.is_some() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            base.set_proto_option(mc, base_prototype);
+        }
 
         if self.array {
             let array = ArrayObject::from_snapshot_shell(shell);
