@@ -83,6 +83,27 @@ pub struct ByteArrayObjectData<'gc> {
 }
 
 impl<'gc> ByteArrayObject<'gc> {
+    /// Allocate a ByteArray shell for two-pass state restoration.
+    pub(crate) fn new_for_snapshot(
+        mc: &gc_arena::Mutation<'gc>,
+        class: ClassObject<'gc>,
+        object_encoding: crate::avm2::bytearray::ObjectEncoding,
+    ) -> Self {
+        ByteArrayObject(Gc::new(
+            mc,
+            ByteArrayObjectData {
+                base: ScriptObjectData::new(class),
+                storage: RefCell::new(ByteArrayStorage::empty_for_snapshot(object_encoding)),
+            },
+        ))
+    }
+
+    /// Recover a ByteArray shell allocated by its state codec.
+    pub(crate) fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: callers check BYTEARRAY_OBJECT_TYPE_TAG before recovering this shell.
+        ByteArrayObject(unsafe { Gc::cast(shell) })
+    }
+
     pub fn from_storage(context: &mut UpdateContext<'gc>, bytes: ByteArrayStorage) -> Self {
         let class = context.avm2.classes().bytearray;
         let base = ScriptObjectData::new(class);
