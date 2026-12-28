@@ -492,11 +492,11 @@ fn snapshot_display_tree_impl<'gc>(
 }
 
 fn restore_display_tree<'gc>(
+    stage: DisplayObject<'gc>,
     saved_nodes: &[DisplayTreeNodeSnapshot],
     context: &mut UpdateContext<'gc>,
     graph: &RestoredPlayerGraph<'gc>,
 ) -> Result<(), PlayerStateRestoreError> {
-    let stage = DisplayObject::Stage(context.stage);
     let root = saved_nodes
         .iter()
         .find(|node| node.path.is_empty())
@@ -504,7 +504,7 @@ fn restore_display_tree<'gc>(
     if root.character_id != format!("{:?}", stage.id())
         || root.depth != format!("{:?}", stage.depth())
     {
-        tracing::warn!("state display-tree stage identity mismatch");
+        tracing::warn!("state display-tree root identity mismatch");
         return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
     }
 
@@ -939,6 +939,9 @@ impl Avm1RuntimeSnapshot {
         let global_case_sensitive = avm1.env_case_sensitive.snapshot_user_globals(mc, graph)?;
         let global_case_insensitive = avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?;
         let display_tree = snapshot_display_tree_with_avm1(stage, mc, graph)?;
+        let clip_exec_entries = snapshot_clip_exec_entries(avm1, stage, mc, graph)?;
+        let function_object_ids =
+            graph.node_ids_with_type_tag(crate::avm1::object::FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG);
         let native_callable_aliases = graph
             .node_ids_with_type_tag(crate::avm1::object::NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG)
             .into_iter()
@@ -958,12 +961,11 @@ impl Avm1RuntimeSnapshot {
             global_case_sensitive,
             global_case_insensitive,
             display_tree,
-            function_object_ids: graph
-                .node_ids_with_type_tag(crate::avm1::object::FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG),
+            function_object_ids,
             external_callable_bindings,
             native_callable_aliases,
             clip_exec_paths: Vec::new(),
-            clip_exec_entries: snapshot_clip_exec_entries(avm1, stage)?,
+            clip_exec_entries,
             halted: avm1.halted,
             max_recursion_depth: avm1.max_recursion_depth,
             has_mouse_listener: avm1.has_mouse_listener,
@@ -979,6 +981,15 @@ impl Avm1RuntimeSnapshot {
             .chain(self.constant_pool.iter())
             .filter_map(Avm1ValueSnapshot::strong_node_id)
             .chain(self.display_tree.iter().filter_map(|node| node.avm1_object))
+            .chain(self.clip_exec_entries.iter().flat_map(|entry| {
+                match entry {
+                    ClipExecEntrySnapshot::DetachedClip { display_tree } => display_tree
+                        .iter()
+                        .filter_map(|node| node.avm1_object)
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                }
+            }))
             .chain(self.function_object_ids.iter().copied())
             .chain(
                 self.external_callable_bindings
@@ -1012,7 +1023,12 @@ impl Avm1RuntimeSnapshot {
         context: &mut UpdateContext<'gc>,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Result<(), PlayerStateRestoreError> {
-        restore_display_tree(&self.display_tree, context, graph)?;
+        restore_display_tree(
+            DisplayObject::Stage(context.stage),
+            &self.display_tree,
+            context,
+            graph,
+        )?;
         let mc = context.gc_context;
         let stage = DisplayObject::Stage(context.stage);
         let avm1 = &mut *context.avm1;
@@ -1134,7 +1150,7 @@ impl Avm1RuntimeSnapshot {
         let restore_clip_exec_result = if self.clip_exec_entries.is_empty() {
             avm1.restore_clip_exec_list(mc, stage, &self.clip_exec_paths)
         } else {
-            avm1.restore_clip_exec_entries(mc, stage, &self.clip_exec_entries)
+            restore_clip_exec_entries(context, stage, &self.clip_exec_entries, graph)
         };
         if let Err(error) = restore_clip_exec_result {
             tracing::warn!(?error, "failed to restore AVM1 clip execution list");
@@ -1171,6 +1187,12 @@ struct NativeCallableAliasSnapshot {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 enum ClipExecEntrySnapshot {
     DisplayPath(Vec<u32>),
+    /// A detached clip's own structural identity and display subtree.
+    DetachedClip {
+        display_tree: Vec<DisplayTreeNodeSnapshot>,
+    },
+    /// Legacy schema-v5 archives used execution-list positions for detached clips.
+    #[allow(dead_code)] // Read only when loading legacy schema-v5 state files.
     ExistingOrdinal(u32),
 }
 
@@ -1214,11 +1236,12 @@ fn resolve_display_path<'gc>(
 fn snapshot_clip_exec_entries<'gc>(
     avm1: &Avm1<'gc>,
     stage: DisplayObject<'gc>,
+    mc: &Mutation<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
 ) -> Result<Vec<ClipExecEntrySnapshot>, PlayerStateGraphError> {
     let mut entries = Vec::new();
     let mut seen = Vec::new();
     let mut next = avm1.clip_exec_list;
-    let mut ordinal = 0u32;
     while let Some(clip) = next {
         let display_object = DisplayObject::from(clip);
         if seen
@@ -1232,14 +1255,119 @@ fn snapshot_clip_exec_entries<'gc>(
         if find_display_path(stage, display_object, &mut path) {
             entries.push(ClipExecEntrySnapshot::DisplayPath(path));
         } else {
-            entries.push(ClipExecEntrySnapshot::ExistingOrdinal(ordinal));
+            let display_tree = snapshot_display_tree_with_avm1(display_object, mc, graph)?;
+            entries.push(ClipExecEntrySnapshot::DetachedClip { display_tree });
         }
         next = clip.next_avm1_clip();
-        ordinal = ordinal
-            .checked_add(1)
-            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
     }
     Ok(entries)
+}
+
+fn restore_clip_exec_entries<'gc>(
+    context: &mut UpdateContext<'gc>,
+    stage: DisplayObject<'gc>,
+    entries: &[ClipExecEntrySnapshot],
+    graph: &RestoredPlayerGraph<'gc>,
+) -> Result<(), PlayerStateRestoreError> {
+    let mut target_clips = Vec::new();
+    let mut current = context.avm1.clip_exec_list;
+    while let Some(clip) = current {
+        let display_object = DisplayObject::from(clip);
+        if target_clips.iter().any(|previous: &MovieClip<'gc>| {
+            DisplayObject::ptr_eq(DisplayObject::from(*previous), display_object)
+        }) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        target_clips.push(clip);
+        current = clip.next_avm1_clip();
+    }
+
+    let mut clips = Vec::with_capacity(entries.len());
+    let mut used_detached = Vec::new();
+    for entry in entries {
+        let clip = match entry {
+            ClipExecEntrySnapshot::DisplayPath(path) => resolve_display_path(stage, path)
+                .and_then(DisplayObject::as_movie_clip)
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?,
+            ClipExecEntrySnapshot::ExistingOrdinal(index) => target_clips
+                .get(
+                    usize::try_from(*index)
+                        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?,
+                )
+                .copied()
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?,
+            ClipExecEntrySnapshot::DetachedClip { display_tree } => {
+                let root = display_tree
+                    .iter()
+                    .find(|node| node.path.is_empty())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let mut matches = target_clips.iter().copied().filter(|clip| {
+                    let display_object = DisplayObject::from(*clip);
+                    let mut path = Vec::new();
+                    !find_display_path(stage, display_object, &mut path)
+                        && !used_detached.iter().any(|used: &MovieClip<'gc>| {
+                            DisplayObject::ptr_eq(DisplayObject::from(*used), display_object)
+                        })
+                        && detached_clip_identity_matches(root, *clip)
+                });
+                let first_match = matches.next();
+                let second_match = matches.next();
+                let clip = match (first_match, second_match) {
+                    (Some(clip), None) => clip,
+                    _ => instantiate_detached_clip(context, stage, root)?,
+                };
+                used_detached.push(clip);
+                let depth = root
+                    .depth
+                    .parse::<i32>()
+                    .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                let display_object = DisplayObject::from(clip);
+                if display_object.depth() != depth {
+                    display_object.set_depth(depth);
+                }
+                restore_display_tree(display_object, display_tree, context, graph)?;
+                clip
+            }
+        };
+        clips.push(clip);
+    }
+    let gc_context = context.gc_context;
+    context.avm1.restore_clip_exec_list_nodes(gc_context, clips)
+}
+
+fn detached_clip_identity_matches(root: &DisplayTreeNodeSnapshot, clip: MovieClip<'_>) -> bool {
+    let display_object = DisplayObject::from(clip);
+    root.character_id == format!("{:?}", display_object.id())
+        && root.depth == format!("{:?}", display_object.depth())
+        && root.name
+            == display_object
+                .name()
+                .map(|name| SnapshotString::from_wstr(name.as_wstr()))
+}
+
+fn instantiate_detached_clip<'gc>(
+    context: &mut UpdateContext<'gc>,
+    stage: DisplayObject<'gc>,
+    root: &DisplayTreeNodeSnapshot,
+) -> Result<MovieClip<'gc>, PlayerStateRestoreError> {
+    let character_id = root
+        .character_id
+        .parse::<CharacterId>()
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+    let movie = stage.movie();
+    let depth = root
+        .depth
+        .parse::<i32>()
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+    let library = context.library.library_for_movie_mut(movie);
+    let display_object = library
+        .instantiate_by_id(character_id, context.gc_context)
+        .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+    display_object.post_instantiation(context, None, Instantiator::Movie, false);
+    display_object.set_depth(depth);
+    display_object
+        .as_movie_clip()
+        .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)
 }
 
 impl<'gc> Avm1<'gc> {
@@ -1711,36 +1839,6 @@ impl<'gc> Avm1<'gc> {
             let clip = resolve_display_path(stage, path)
                 .and_then(DisplayObject::as_movie_clip)
                 .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-            clips.push(clip);
-        }
-        self.restore_clip_exec_list_nodes(mc, clips)
-    }
-
-    fn restore_clip_exec_entries(
-        &mut self,
-        mc: &Mutation<'gc>,
-        stage: DisplayObject<'gc>,
-        entries: &[ClipExecEntrySnapshot],
-    ) -> Result<(), PlayerStateRestoreError> {
-        let mut clips = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let clip = match entry {
-                ClipExecEntrySnapshot::DisplayPath(path) => resolve_display_path(stage, path)
-                    .and_then(DisplayObject::as_movie_clip)
-                    .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?,
-                ClipExecEntrySnapshot::ExistingOrdinal(index) => {
-                    let mut current = self.clip_exec_list;
-                    let mut found = None;
-                    for _ in 0..=*index {
-                        let Some(clip) = current else {
-                            break;
-                        };
-                        found = Some(clip);
-                        current = clip.next_avm1_clip();
-                    }
-                    found.ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?
-                }
-            };
             clips.push(clip);
         }
         self.restore_clip_exec_list_nodes(mc, clips)
