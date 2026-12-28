@@ -3372,26 +3372,29 @@ mod player_state_tests {
             let movie_data = archive.restore_swf_movie_data(movie_id).unwrap();
             let movie = crate::tag_utils::SwfMovie::new(context.gc(), movie_data);
             let mut activation = Avm2Activation::from_nothing(context);
-            let loader_display =
-                crate::display_object::LoaderDisplay::empty(&mut activation, movie);
-            let loader_stage_object = crate::avm2::object::StageObject::for_display_object(
-                activation.gc(),
-                loader_display.into(),
-                activation.avm2().classes().loader,
-            );
-            crate::display_object::TDisplayObject::set_object2(
-                loader_display,
-                activation.context,
-                loader_stage_object,
-            );
             let cold_loader_info = crate::avm2::object::LoaderInfoObject::not_yet_loaded(
                 &mut activation,
                 movie,
-                Some(loader_stage_object),
+                None,
                 None,
                 false,
             )
             .unwrap();
+            let loader_stage_object =
+                crate::avm2::globals::flash::display::loader::restore_loader_shell(
+                    &mut activation,
+                    movie,
+                    cold_loader_info,
+                    handle,
+                )
+                .unwrap()
+                .expect("restored LoaderInfo should bind its matching owner handle");
+            assert_eq!(cold_loader_info.owner_loader_handle(), Some(handle));
+            assert!(
+                cold_loader_info
+                    .loader()
+                    .is_some_and(|loader| Gc::ptr_eq(loader.0, loader_stage_object.0))
+            );
             drop(activation);
             let cold_target =
                 crate::loader::reconstruct_load_bytes_target(context, movie, cold_loader_info);
