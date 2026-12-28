@@ -2308,6 +2308,40 @@ impl Player {
         })
     }
 
+    /// Capture AVM1 runtime state and loaded AVM2 Script globals into one
+    /// deterministic typed graph for a paused Player.
+    pub fn snapshot_runtime_archive(
+        &mut self,
+        swf_sha256: &str,
+    ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
+        let header = self.snapshot_state_header()?;
+        self.mutate_with_update_context(|context| {
+            let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header.clone());
+            let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
+                context.avm1,
+                DisplayObject::Stage(context.stage),
+                context.gc_context,
+                &mut graph,
+            )?;
+            for id in avm1_runtime.root_node_ids() {
+                graph.add_root(id);
+            }
+            for global_id in crate::avm2::player_state::snapshot_loaded_script_globals(
+                context, &mut graph, &header,
+            )? {
+                graph.add_root(global_id);
+            }
+            avm1_runtime.refresh_native_callable_aliases(&graph)?;
+            graph.set_avm1_runtime(avm1_runtime);
+            let mut archive = graph.finish()?;
+            archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
+            archive.avm2_translation_units = context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context);
+            Ok(archive)
+        })
+    }
+
     /// Capture a rooted AVM2 object graph plus every loaded Script global object.
     /// Script initializers are inspected but never run by snapshotting.
     #[allow(dead_code)] // Kept as an internal seam until per-domain roots call it.
@@ -2426,6 +2460,72 @@ impl Player {
             restore_shells.clear();
             let result = (|| {
                 let codecs = crate::avm1::player_state_node_codecs();
+                let codec_refs = codecs
+                    .iter()
+                    .map(|codec| codec.as_ref())
+                    .collect::<Vec<_>>();
+                let graph = restore_player_state_graph(
+                    archive,
+                    context.gc_context,
+                    restore_shells,
+                    &codec_refs,
+                )?;
+                archive
+                    .avm1_runtime
+                    .as_ref()
+                    .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
+                    .restore_into(context, &graph)?;
+                Ok::<_, PlayerStateOperationError>(())
+            })();
+            restore_shells.clear();
+            result
+        })?;
+        self.restore_state_header(&archive.header)?;
+        Ok(())
+    }
+
+    /// Restore the combined AVM1/AVM2 runtime graph into a cold Player whose
+    /// ApplicationDomain and TranslationUnit registries match the archive.
+    pub fn restore_runtime_archive(
+        &mut self,
+        archive: &PlayerStateArchive,
+        swf_sha256: &str,
+    ) -> Result<(), PlayerStateOperationError> {
+        if self.frame_phase != FramePhase::Idle {
+            return Err(PlayerStateHeaderError::NotAtFrameBoundary.into());
+        }
+        if self.is_playing() {
+            return Err(PlayerStateHeaderError::NotPaused.into());
+        }
+        archive.validate_swf(swf_sha256)?;
+        if archive.avm1_runtime.is_none() {
+            return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
+        }
+
+        self.mutate_with_update_context_and_shells(|context, restore_shells| {
+            restore_shells.clear();
+            let result = (|| {
+                if context.avm2.snapshot_domain_registry(context.gc_context) != archive.avm2_domains
+                    || context
+                        .avm2
+                        .snapshot_translation_unit_registry(context.gc_context)
+                        != archive.avm2_translation_units
+                    || archive.avm2_translation_units.iter().any(|unit| {
+                        unit.live
+                            && context
+                                .avm2
+                                .translation_unit_by_id(context.gc_context, unit.id)
+                                .is_none()
+                    })
+                {
+                    return Err(
+                        crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                    );
+                }
+                let mut codecs = crate::avm1::player_state_node_codecs();
+                codecs.extend(crate::avm2::player_state::player_state_node_codecs(
+                    context, archive,
+                )?);
                 let codec_refs = codecs
                     .iter()
                     .map(|codec| codec.as_ref())
@@ -3327,6 +3427,10 @@ mod player_state_tests {
         source.set_is_playing(true);
         source.run_frame();
         source.set_is_playing(false);
+        let avm1_archive = source
+            .snapshot_avm1_runtime_archive(&"d".repeat(64))
+            .expect("AVM1 clip execution roots should survive detached display children");
+        assert!(avm1_archive.avm1_runtime.is_some());
 
         let (object_handle, class_key, slot_count, global_key) =
             source.mutate_with_update_context(|context| {
@@ -3604,6 +3708,92 @@ mod player_state_tests {
         });
 
         assert!(scope_restored);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_avm1_and_avm2_script_globals() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/array_holes/test.swf");
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        let global_key = source.mutate_with_update_context(|context| {
+            let units = context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context);
+            for unit_record in units.iter().filter(|unit| unit.live) {
+                let Some(unit) = context
+                    .avm2
+                    .translation_unit_by_id(context.gc_context, unit_record.id)
+                else {
+                    continue;
+                };
+                for script_index in 0..unit.abc().scripts.len() as u32 {
+                    let Some(script) = unit.get_script(script_index as usize) else {
+                        continue;
+                    };
+                    if script.domain().is_playerglobals_domain(&context.avm2) {
+                        continue;
+                    }
+                    let crate::avm2::object::Object::ScriptObject(global) =
+                        script.global_object_for_snapshot()
+                    else {
+                        continue;
+                    };
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "fullRuntimeMarker"),
+                        crate::avm2::Value::Integer(731),
+                        context.gc_context,
+                    );
+                    return (unit_record.id, script_index);
+                }
+            }
+            panic!("fixture should expose an application Script global")
+        });
+
+        let swf_hash = "a".repeat(64);
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert!(archive.avm1_runtime.is_some());
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.script_global.v1")
+        );
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let global_matches = restored.mutate_with_update_context(|context| {
+            context
+                .avm2
+                .translation_unit_by_id(context.gc_context, global_key.0)
+                .and_then(|unit| unit.get_script(global_key.1 as usize))
+                .is_some_and(|script| {
+                    matches!(
+                        script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "fullRuntimeMarker"),
+                        ),
+                        Some(crate::avm2::Value::Integer(731))
+                    )
+                })
+        });
+        assert!(global_matches);
     }
 
     #[test]
