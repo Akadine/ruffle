@@ -255,6 +255,29 @@ impl<'gc> Object<'gc> {
                 .ok_or(PlayerStateGraphError::UnknownNode);
         }
         let data = self.0.borrow();
+        if let NativeObject::Super(super_object) = data.native {
+            let (id, is_new) = graph.begin_node(self.0, OBJECT_SNAPSHOT_TYPE_TAG)?;
+            if !is_new {
+                return Ok(id);
+            }
+            let this_id = super_object.this().snapshot_node(mc, graph)?;
+            graph.complete_node(
+                id,
+                json!({
+                    "native": "super",
+                    "case_sensitive": true,
+                    "properties": [],
+                    "interfaces": serde_json::Value::Null,
+                    "watchers": [],
+                    "function": serde_json::Value::Null,
+                    "function_code": serde_json::Value::Null,
+                    "super": {"this": this_id.get(), "depth": super_object.depth()},
+                }),
+                vec![this_id],
+                Vec::new(),
+            )?;
+            return Ok(id);
+        }
         let (type_tag, native_kind, case_sensitive, native_function_code) = match data.native {
             NativeObject::None => (OBJECT_SNAPSHOT_TYPE_TAG, "none", true, None),
             NativeObject::Array(_) => (OBJECT_SNAPSHOT_TYPE_TAG, "array", true, None),
@@ -1600,6 +1623,7 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
         let native = match payload["native"].as_str() {
             Some("none") => NativeObject::None,
             Some("array") => NativeObject::Array(()),
+            Some("super") => NativeObject::None,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         Ok(Gc::erase(Gc::new(
@@ -1624,6 +1648,35 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
         let mut expected_refs = Vec::new();
+        let super_object = if record.payload["native"].as_str() == Some("super") {
+            if !record.payload["function"].is_null()
+                || !record.payload["function_code"].is_null()
+                || !record.payload["interfaces"].is_null()
+                || record.payload["properties"]
+                    .as_array()
+                    .is_none_or(|properties| !properties.is_empty())
+                || record.payload["watchers"]
+                    .as_array()
+                    .is_none_or(|watchers| !watchers.is_empty())
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let this_id = snapshot_node_id_from_json(&record.payload["super"]["this"])?;
+            let depth = record.payload["super"]["depth"]
+                .as_u64()
+                .and_then(|depth| u8::try_from(depth).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(this_id);
+            Some(SuperObject::new(
+                Object::from_snapshot_node(graph, this_id)?,
+                depth,
+            ))
+        } else {
+            if !record.payload["super"].is_null() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            None
+        };
         if record.payload["native"].as_str() == Some("function_alias") {
             expected_refs.push(snapshot_node_id_from_json(
                 &record.payload["function_code"],
@@ -1720,6 +1773,9 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
         // SAFETY: the restorer dispatched this record to its registered object codec.
         let object = unsafe { Gc::cast::<RefLock<ObjectData<'gc>>>(shell) };
         let mut data = object.borrow_mut(mc);
+        if let Some(super_object) = super_object {
+            data.native = NativeObject::Super(super_object);
+        }
         if let Some(function) = function {
             data.native = NativeObject::Function(Gc::new(mc, function));
         }
