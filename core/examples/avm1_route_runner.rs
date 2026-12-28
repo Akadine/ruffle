@@ -48,14 +48,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: avm1_route_runner [run-root]")?;
     // Absolute config path (see avm1_debug_worker): the optional second argument names
     // worker.json explicitly; the route json lives next to it.
-    let workerPath = args.next().map(PathBuf::from)
+    let workerPath = args
+        .next()
+        .map(PathBuf::from)
         .unwrap_or(root.join("debug-tmp/json/worker.json"));
-    let routeDir = std::path::Path::parent(workerPath.as_path()).unwrap_or(workerPath.as_path()).to_path_buf(); // dir of the config
+    let routeDir = std::path::Path::parent(workerPath.as_path())
+        .unwrap_or(workerPath.as_path())
+        .to_path_buf(); // dir of the config
     let worker = read_json(workerPath);
-    let tag = worker.get("tag").unwrap_or(&Value::Null).as_str().unwrap_or("run?");
-    let routeRel = worker.get("route").unwrap_or(&Value::Null).as_str().unwrap_or("route.json");
-    let swfRel = worker.get("swf").unwrap_or(&Value::Null).as_str().unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
-    eprintln!("[ruffle.route] tag={} route={} swf={}", tag, routeRel, swfRel);
+    let tag = worker
+        .get("tag")
+        .unwrap_or(&Value::Null)
+        .as_str()
+        .unwrap_or("run?");
+    let routeRel = worker
+        .get("route")
+        .unwrap_or(&Value::Null)
+        .as_str()
+        .unwrap_or("route.json");
+    let swfRel = worker
+        .get("swf")
+        .unwrap_or(&Value::Null)
+        .as_str()
+        .unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
+    eprintln!(
+        "[ruffle.route] tag={} route={} swf={}",
+        tag, routeRel, swfRel
+    );
 
     let movie = movie_from_path(root.join(swfRel), None)?;
     let player = PlayerBuilder::new()
@@ -71,7 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(steps) = route.get("route").unwrap_or(&Value::Null).as_array() {
         for step in steps {
             // {"tick": n}: advance n frames, then move to the next step.
-            let frames = step.get("tick").unwrap_or(&Value::Null).as_f64().unwrap_or(-1.0);
+            let frames = step
+                .get("tick")
+                .unwrap_or(&Value::Null)
+                .as_f64()
+                .unwrap_or(-1.0);
             if frames >= 0.0 {
                 for _ in 0..(frames as usize) {
                     player.tick(FloatDuration::from_millis(TICK_MS));
@@ -90,7 +113,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     button: MouseButton::Left,
                     index: None,
                 });
-                player.handle_event(PlayerEvent::MouseUp { x, y, button: MouseButton::Left });
+                player.handle_event(PlayerEvent::MouseUp {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                });
                 continue;
             }
 
@@ -100,11 +127,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(pair) = points.get(name).unwrap_or(&Value::Null).as_array() {
                     let x = pair[0].as_f64().unwrap_or(0.0);
                     let y = pair[1].as_f64().unwrap_or(0.0);
-                    if step.get("trace_start").unwrap_or(&Value::Null).as_str().is_some() {
+                    if step
+                        .get("trace_start")
+                        .unwrap_or(&Value::Null)
+                        .as_str()
+                        .is_some()
+                    {
                         logger::avm1_opcodes_enable();
                         logger::display_place_enable();
-                        eprintln!("[ruffle.route] TRACE-MARKER {}",
-                            step.get("trace_start").unwrap_or(&Value::Null).as_str().unwrap_or(""));
+                        eprintln!(
+                            "[ruffle.route] TRACE-MARKER {}",
+                            step.get("trace_start")
+                                .unwrap_or(&Value::Null)
+                                .as_str()
+                                .unwrap_or("")
+                        );
                     }
 
                     player.handle_event(PlayerEvent::MouseMove { x, y });
@@ -122,7 +159,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         player.tick(FloatDuration::from_millis(TICK_MS));
                     }
 
-                    player.handle_event(PlayerEvent::MouseUp { x, y, button: MouseButton::Left });
+                    player.handle_event(PlayerEvent::MouseUp {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                    });
                     for _ in 0..5 {
                         player.tick(FloatDuration::from_millis(TICK_MS));
                     }
@@ -136,7 +177,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // {"wait": "name"}: headless has no debug state, so take the bounded
             // fallback tick count the route author wrote for exactly this case.
             if let Some(name) = step.get("wait").unwrap_or(&Value::Null).as_str() {
-                let fallback = waits.get(name).unwrap_or(&Value::Null).get("fallback_ticks").unwrap_or(&Value::Null).as_f64().unwrap_or(60.0);
+                let fallback = waits
+                    .get(name)
+                    .unwrap_or(&Value::Null)
+                    .get("fallback_ticks")
+                    .unwrap_or(&Value::Null)
+                    .as_f64()
+                    .unwrap_or(60.0);
                 for _ in 0..(fallback as usize) {
                     player.tick(FloatDuration::from_millis(TICK_MS));
                 }

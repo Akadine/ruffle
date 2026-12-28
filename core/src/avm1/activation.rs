@@ -2400,7 +2400,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 frame_num,
                 waitClip.frames_loaded(),
                 waitClip.header_frames(),
-                if loaded { 0 } else { action.num_actions_to_skip },
+                if loaded {
+                    0
+                } else {
+                    action.num_actions_to_skip
+                },
             );
         }
 

@@ -1003,7 +1003,10 @@ pub fn clone_sprite<'gc>(
     // Set name and attach to parent.
     cloned_sprite.set_name(context.gc(), target);
     if crate::logger::avm1_exec_list_trace_active() {
-        let srcName = sprite.name().map(|name| name.to_string()).unwrap_or_default();
+        let srcName = sprite
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_default();
         eprintln!(
             "[ruffle.clone] src={} id={} depth={}",
             srcName,

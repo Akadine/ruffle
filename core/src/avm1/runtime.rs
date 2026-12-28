@@ -16,11 +16,11 @@ use crate::display_object::{
 };
 use crate::frame_lifecycle::FramePhase;
 use crate::logger;
-use crate::prelude::CharacterId;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
     RestoredPlayerGraph, SnapshotString,
 };
+use crate::prelude::CharacterId;
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfSlice;
 use crate::vminterface::Instantiator;
@@ -411,19 +411,14 @@ fn restore_display_tree<'gc>(
             continue;
         }
         let parent_path = &saved.path[..saved.path.len() - 1];
-        let parent = resolved
-            .get(parent_path)
-            .copied()
-            .ok_or_else(|| {
-                tracing::warn!(path = ?saved.path, "state display-tree parent was not resolved");
-                PlayerStateRestoreError::UnsupportedRuntimeNode
-            })?;
-        let parent_container = parent
-            .as_container()
-            .ok_or_else(|| {
-                tracing::warn!(path = ?saved.path, "state display-tree parent is not a container");
-                PlayerStateRestoreError::UnsupportedRuntimeNode
-            })?;
+        let parent = resolved.get(parent_path).copied().ok_or_else(|| {
+            tracing::warn!(path = ?saved.path, "state display-tree parent was not resolved");
+            PlayerStateRestoreError::UnsupportedRuntimeNode
+        })?;
+        let parent_container = parent.as_container().ok_or_else(|| {
+            tracing::warn!(path = ?saved.path, "state display-tree parent is not a container");
+            PlayerStateRestoreError::UnsupportedRuntimeNode
+        })?;
         let character_id = saved
             .character_id
             .parse::<CharacterId>()

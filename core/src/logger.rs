@@ -6,10 +6,10 @@
 //! moment of a replay needs tracing — for example the headless route runner
 //! flipping the AVM1 opcode gate on the mouse-up that completes a puzzle.
 //! Line format keeps the legacy `[ruffle.<area>]` prefix so existing greps match.
+use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-use std::env;
 
 static avm1OpcodeGate: AtomicBool = AtomicBool::new(false);
 static avm1OpcodeCostGate: AtomicBool = AtomicBool::new(false);
@@ -84,9 +84,11 @@ impl Drop for Avm1OpcodeCostScope {
             return;
         };
         let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let mut costs = AVM1_OPCODE_COSTS.lock().unwrap_or_else(|error| error.into_inner());
-        costs.nanoseconds[self.opcode as usize] = costs.nanoseconds[self.opcode as usize]
-            .saturating_add(elapsed);
+        let mut costs = AVM1_OPCODE_COSTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        costs.nanoseconds[self.opcode as usize] =
+            costs.nanoseconds[self.opcode as usize].saturating_add(elapsed);
         costs.samples[self.opcode as usize] = costs.samples[self.opcode as usize].saturating_add(1);
     }
 }
@@ -136,14 +138,18 @@ pub fn avm1_opcode_costs_disable() {
 
 /// Clear accumulated opcode timings at the start of a profile window.
 pub fn avm1_opcode_costs_reset() {
-    let mut costs = AVM1_OPCODE_COSTS.lock().unwrap_or_else(|error| error.into_inner());
+    let mut costs = AVM1_OPCODE_COSTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     costs.nanoseconds = [0; 256];
     costs.samples = [0; 256];
 }
 
 /// Return the highest-cost opcodes in NSR's `0xnn:us/count` format.
 pub fn avm1_opcode_costs_top(limit: usize) -> Vec<String> {
-    let costs = AVM1_OPCODE_COSTS.lock().unwrap_or_else(|error| error.into_inner());
+    let costs = AVM1_OPCODE_COSTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let mut ranked: Vec<(u64, u8, u64)> = costs
         .samples
         .iter()

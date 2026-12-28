@@ -27,7 +27,6 @@ use crate::display_object::{
     EditText, Graphic, MorphShape, Text, Video,
 };
 use crate::drawing::Drawing;
-use crate::logger;
 use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult};
 use crate::font::{Font, FontType};
 use crate::frame_lifecycle::{FramePhase, run_inner_goto_frame};
@@ -35,6 +34,7 @@ use crate::library::MovieLibrary;
 use crate::limits::ExecutionLimit;
 use crate::loader::LoadManager;
 use crate::loader::{self, ContentType};
+use crate::logger;
 use crate::prelude::*;
 use crate::streams::NetStream;
 use crate::string::{AvmString, SwfStrExt as _, WStr, WString};
@@ -493,7 +493,9 @@ impl<'gc> MovieClip<'gc> {
             // Diagnostic: record the flag at THIS pass before the frame's actions can re-arm it.
             self.0.avm1_playing_at_exec_pass.set(self.playing());
             if self.playing() {
-                self.0.avm1_frame_entries.set(self.0.avm1_frame_entries.get() + 1);
+                self.0
+                    .avm1_frame_entries
+                    .set(self.0.avm1_frame_entries.get() + 1);
                 self.run_frame_internal(context, true, true, false);
             }
         }
@@ -4662,7 +4664,10 @@ impl<'gc, 'a> MovieClip<'gc> {
 
         if let Some(child) = self.child_by_depth(remove_object.depth.into()) {
             if logger::display_place_active() {
-                let removedName = child.name().map(|name| name.to_string()).unwrap_or("".to_string());
+                let removedName = child
+                    .name()
+                    .map(|name| name.to_string())
+                    .unwrap_or("".to_string());
                 logger::display_place_print(format!(
                     "clip_path={:?} clip_id={} frame={} remove_depth={} removed_path={:?} removed_id={} removed_name={}",
                     self.path(),

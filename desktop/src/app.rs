@@ -75,20 +75,28 @@ struct MainWindow {
 /// commands take.
 fn format_player_event(event: PlayerEvent, frame: u64) -> Option<String> {
     match event {
-        PlayerEvent::MouseMove { x, y } =>
-            Some(format!("{{\"frame\":{frame},\"event\":\"mousemove\",\"x\":{x},\"y\":{y}}}")),
-        PlayerEvent::MouseDown { x, y, .. } =>
-            Some(format!("{{\"frame\":{frame},\"event\":\"mouse\",\"x\":{x},\"y\":{y},\"pressed\":true}}")),
-        PlayerEvent::MouseUp { x, y, .. } =>
-            Some(format!("{{\"frame\":{frame},\"event\":\"mouse\",\"x\":{x},\"y\":{y},\"pressed\":false}}")),
-        PlayerEvent::MouseLeave =>
-            Some(format!("{{\"frame\":{frame},\"event\":\"mouse-leave\"}}")),
-        PlayerEvent::KeyDown { key } =>
-            Some(format!("{{\"frame\":{frame},\"event\":\"key\",\"pressed\":true,\"key\":{:?}}}", key.logical_key)),
-        PlayerEvent::KeyUp { key } =>
-            Some(format!("{{\"frame\":{frame},\"event\":\"key\",\"pressed\":false,\"key\":{:?}}}", key.logical_key)),
-        PlayerEvent::TextInput { codepoint } =>
-            Some(format!("{{\"frame\":{frame},\"event\":\"text\",\"codepoint\":{:?}}}", codepoint)),
+        PlayerEvent::MouseMove { x, y } => Some(format!(
+            "{{\"frame\":{frame},\"event\":\"mousemove\",\"x\":{x},\"y\":{y}}}"
+        )),
+        PlayerEvent::MouseDown { x, y, .. } => Some(format!(
+            "{{\"frame\":{frame},\"event\":\"mouse\",\"x\":{x},\"y\":{y},\"pressed\":true}}"
+        )),
+        PlayerEvent::MouseUp { x, y, .. } => Some(format!(
+            "{{\"frame\":{frame},\"event\":\"mouse\",\"x\":{x},\"y\":{y},\"pressed\":false}}"
+        )),
+        PlayerEvent::MouseLeave => Some(format!("{{\"frame\":{frame},\"event\":\"mouse-leave\"}}")),
+        PlayerEvent::KeyDown { key } => Some(format!(
+            "{{\"frame\":{frame},\"event\":\"key\",\"pressed\":true,\"key\":{:?}}}",
+            key.logical_key
+        )),
+        PlayerEvent::KeyUp { key } => Some(format!(
+            "{{\"frame\":{frame},\"event\":\"key\",\"pressed\":false,\"key\":{:?}}}",
+            key.logical_key
+        )),
+        PlayerEvent::TextInput { codepoint } => Some(format!(
+            "{{\"frame\":{frame},\"event\":\"text\",\"codepoint\":{:?}}}",
+            codepoint
+        )),
         _ => None,
     }
 }
@@ -438,7 +446,8 @@ impl MainWindow {
             if dt.as_millis() > 0.0 {
                 self.time = new_time;
                 let timing_enabled = std::env::var_os("RUFFLE_TRACE_TIMING").is_some();
-                let tick_interval_ms = self.timing_last_tick
+                let tick_interval_ms = self
+                    .timing_last_tick
                     .map(|last| new_time.duration_since(last).as_secs_f64() * 1000.0);
                 self.timing_last_tick = Some(new_time);
                 let tick_started = Instant::now();
@@ -453,7 +462,8 @@ impl MainWindow {
                     self.timing_tick_cost_max = self.timing_tick_cost_max.max(cost_ms);
                     if let Some(interval_ms) = tick_interval_ms {
                         self.timing_tick_interval_sum += interval_ms;
-                        self.timing_tick_interval_max = self.timing_tick_interval_max.max(interval_ms);
+                        self.timing_tick_interval_max =
+                            self.timing_tick_interval_max.max(interval_ms);
                     }
                     if self.timing_report_start.elapsed().as_secs_f64() >= 1.0 {
                         let window_ms = self.timing_report_start.elapsed().as_secs_f64() * 1000.0;
@@ -461,7 +471,11 @@ impl MainWindow {
                             "RUFFLE_TIMING window_ms={window_ms:.1} updates={} update_hz={:.1} update_interval_avg_ms={:.2} update_interval_max_ms={:.2} tick_avg_ms={:.3} tick_max_ms={:.3} renders={} render_hz={:.1} render_avg_ms={:.3} render_max_ms={:.3}",
                             self.timing_ticks,
                             self.timing_ticks as f64 * 1000.0 / window_ms,
-                            if self.timing_ticks > 1 { self.timing_tick_interval_sum / (self.timing_ticks - 1) as f64 } else { 0.0 },
+                            if self.timing_ticks > 1 {
+                                self.timing_tick_interval_sum / (self.timing_ticks - 1) as f64
+                            } else {
+                                0.0
+                            },
                             self.timing_tick_interval_max,
                             self.timing_tick_cost_sum / self.timing_ticks.max(1) as f64,
                             self.timing_tick_cost_max,
@@ -498,7 +512,12 @@ impl MainWindow {
         // The monotonic simulation-frame clock, not the root playhead: leo56's
         // stopped root parks `current_frame`, which collapses a whole playthrough
         // onto a handful of frames and cannot order a replay.
-        let frame = self.player.get().as_ref().map(|player| player.frames_advanced_total()).unwrap_or_default();
+        let frame = self
+            .player
+            .get()
+            .as_ref()
+            .map(|player| player.frames_advanced_total())
+            .unwrap_or_default();
         if let Some(line) = format_player_event(event, frame) {
             self.input_log_lines.push(line);
             let text = self.input_log_lines.join("\n") + "\n";
@@ -726,10 +745,19 @@ impl ApplicationHandler<RuffleEvent> for App {
 
         match (&mut self.main_window, event) {
             (Some(main_window), RuffleEvent::DebugWorker(request)) => match request {
-                DebugWorkerRequest::Input { id, event, native_resolution_coordinates } => {
+                DebugWorkerRequest::Input {
+                    id,
+                    event,
+                    native_resolution_coordinates,
+                } => {
                     let mut event = event;
                     if let Some(mut player) = main_window.player.get() {
-                        if matches!(&event, PlayerEvent::MouseMove { .. } | PlayerEvent::MouseDown { .. } | PlayerEvent::MouseUp { .. }) {
+                        if matches!(
+                            &event,
+                            PlayerEvent::MouseMove { .. }
+                                | PlayerEvent::MouseDown { .. }
+                                | PlayerEvent::MouseUp { .. }
+                        ) {
                             player.set_mouse_in_stage(true);
                         }
                         let stage_width = player.movie_width().max(1) as f64;
@@ -771,7 +799,10 @@ impl ApplicationHandler<RuffleEvent> for App {
                     }
                     let handled = main_window.player.handle_event(event);
                     main_window.gui.window().request_redraw();
-                    println!("{}", serde_json::json!({"type":"input-accepted", "id":id, "handled":handled, "coordinateSpace":if native_resolution_coordinates {"native-650x550"} else {"stage"}}));
+                    println!(
+                        "{}",
+                        serde_json::json!({"type":"input-accepted", "id":id, "handled":handled, "coordinateSpace":if native_resolution_coordinates {"native-650x550"} else {"stage"}})
+                    );
                 }
                 DebugWorkerRequest::State { id } => {
                     if let Some(mut player) = main_window.player.get() {
@@ -789,20 +820,26 @@ impl ApplicationHandler<RuffleEvent> for App {
                                 matrix.ty.get() as f64,
                             ]
                         });
-                        println!("{}", serde_json::json!({
-                            "type":"debug-state", "id":id,
-                            "frame":player.current_frame(),
-                            "width":stage_width, "height":stage_height,
-                            "inputWidth":650, "inputHeight":550,
-                            "viewMatrix":view,
-                            "frameRate":player.frame_rate(), "playing":player.is_playing(),
-                            "viewportWidth":window_size.width,
-                            "viewportHeight":window_size.height,
-                            "menuOffset":main_window.gui.height_offset(),
-                            "scaleFactor":main_window.gui.window().scale_factor()
-                        }));
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "type":"debug-state", "id":id,
+                                "frame":player.current_frame(),
+                                "width":stage_width, "height":stage_height,
+                                "inputWidth":650, "inputHeight":550,
+                                "viewMatrix":view,
+                                "frameRate":player.frame_rate(), "playing":player.is_playing(),
+                                "viewportWidth":window_size.width,
+                                "viewportHeight":window_size.height,
+                                "menuOffset":main_window.gui.height_offset(),
+                                "scaleFactor":main_window.gui.window().scale_factor()
+                            })
+                        );
                     } else {
-                        println!("{}", serde_json::json!({"type":"debug-state", "id":id, "loaded":false}));
+                        println!(
+                            "{}",
+                            serde_json::json!({"type":"debug-state", "id":id, "loaded":false})
+                        );
                     }
                 }
                 DebugWorkerRequest::Focus { id, focused } => {
@@ -811,7 +848,10 @@ impl ApplicationHandler<RuffleEvent> for App {
                     } else {
                         PlayerEvent::FocusLost
                     });
-                    println!("{}", serde_json::json!({"type":"focus", "id":id, "focused":focused, "handled":handled}));
+                    println!(
+                        "{}",
+                        serde_json::json!({"type":"focus", "id":id, "focused":focused, "handled":handled})
+                    );
                 }
                 DebugWorkerRequest::Quit { id } => {
                     println!("{}", serde_json::json!({"type":"bye", "id":id}));
