@@ -40,7 +40,12 @@ mod script_object;
 pub mod stage_object;
 pub mod super_object;
 
-pub(crate) use script_object::{Avm1ObjectSnapshotCodec, OBJECT_SNAPSHOT_TYPE_TAG};
+pub(crate) use script_object::{
+    Avm1ButtonSnapshotCodec, Avm1DisplayObjectSnapshotCodec, Avm1EditTextSnapshotCodec,
+    Avm1ExternalFunctionSnapshotCodec, Avm1FunctionObjectSnapshotCodec, Avm1ObjectSnapshotCodec,
+    BUTTON_SNAPSHOT_TYPE_TAG, DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG, EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+    FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG, OBJECT_SNAPSHOT_TYPE_TAG,
+};
 pub use script_object::{Object, ObjectHandle, ObjectWeak};
 
 /// Opt-in AVM1 variable trace used by the dual-engine probe drivers. `RUFFLE_TRACE_VAR`

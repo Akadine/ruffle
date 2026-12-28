@@ -1009,6 +1009,11 @@ impl<'gc> MovieClip<'gc> {
         self.0.tag_stream_pos.set(position);
     }
 
+    /// Replace the AVM1 wrapper when restoring a MovieClip instance checkpoint.
+    pub(crate) fn restore_object1(self, mc: &Mutation<'gc>, object: Avm1Object<'gc>) {
+        unlock!(Gc::write(mc, self.0), MovieClipData, object1).set(Some(object));
+    }
+
     /// Number of this clip's AVM1 frame-action blocks that have entered.
     pub fn avm1_frame_entries(self) -> u64 {
         self.0.avm1_frame_entries.get()

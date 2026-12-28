@@ -760,7 +760,7 @@ impl<'gc> EditText<'gc> {
         self.0.layout_debug_boxes_flags.set(flags);
     }
 
-    fn set_object(self, value: Option<AvmObject<'gc>>, mc: &Mutation<'gc>) {
+    pub(crate) fn set_object(self, value: Option<AvmObject<'gc>>, mc: &Mutation<'gc>) {
         unlock!(Gc::write(mc, self.0), EditTextData, object).set(value);
     }
 

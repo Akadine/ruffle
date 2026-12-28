@@ -38,12 +38,12 @@ pub struct PlayerStateHeader {
     pub time_til_next_timer_ms: Option<f64>,
     /// Timeout-check work counter.
     pub actions_since_timeout_check: u32,
-    /// AVM1/AVM2 random-generator state.
+    /// AVM1 generator seed and number of draws from that seed.
     pub rng: AvmRngState,
 }
 
 /// Current version of [`PlayerStateHeader`].
-pub const PLAYER_STATE_HEADER_VERSION: u16 = 1;
+pub const PLAYER_STATE_HEADER_VERSION: u16 = 3;
 
 /// Lossless representation of a Flash string for snapshot payloads.
 ///
@@ -91,20 +91,20 @@ impl SnapshotString {
     }
 }
 
-/// Serializable state of Ruffle's AVM random generator.
+/// Portable checkpoint cursor for Ruffle's AVM1 random generator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AvmRngState {
-    /// Internal LFSR value (zero means not initialized yet).
-    pub value: u32,
+    /// Original generator seed, or `None` if no random draw has occurred.
+    pub seed: Option<u32>,
     /// Number of random draws since initialization.
     pub draw_count: u64,
 }
 
 impl AvmRngState {
-    /// Construct a state from the generator's stable scalar fields.
-    pub const fn new(value: u32, draw_count: u64) -> Self {
-        Self { value, draw_count }
+    /// Construct a state from a portable seed and draw cursor.
+    pub const fn new(seed: Option<u32>, draw_count: u64) -> Self {
+        Self { seed, draw_count }
     }
 }
 
@@ -126,6 +126,9 @@ pub enum PlayerStateHeaderError {
     /// The timer value is non-finite or outside its valid range.
     #[error("invalid timer state in player-state header")]
     InvalidTimerState,
+    /// The RNG seed/draw cursor pair is inconsistent.
+    #[error("invalid AVM1 RNG seed and draw-count state in player-state header")]
+    InvalidRngState,
 }
 
 /// Failure while capturing/restoring a Player-rooted AVM1 object subgraph.
@@ -180,6 +183,12 @@ pub struct GcNodeIds {
 }
 
 impl GcNodeIds {
+    /// Look up a pointer that was already interned without assigning a new ID.
+    pub fn lookup<'gc, T: ?Sized + 'gc>(&self, pointer: Gc<'gc, T>) -> Option<NodeId> {
+        let address = NonNull::new(Gc::as_ptr(pointer) as *mut ())?;
+        self.ids.get(&address).copied()
+    }
+
     /// Intern a strong GC pointer and return its snapshot-local ID.
     pub fn intern<'gc, T: ?Sized + 'gc>(
         &mut self,
@@ -314,6 +323,11 @@ impl PlayerStateArchive {
             || !self.swf_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             return Err(PlayerStateArchiveError::InvalidSwfHash);
+        }
+        if self.header.rng.seed == Some(0)
+            || (self.header.rng.seed.is_none() && self.header.rng.draw_count != 0)
+        {
+            return Err(PlayerStateArchiveError::InvalidRngState);
         }
 
         let mut node_ids = std::collections::HashSet::with_capacity(self.nodes.len());
@@ -452,6 +466,42 @@ impl PlayerStateGraphBuilder {
         self.archive.avm1_runtime = Some(snapshot);
     }
 
+    /// List node IDs emitted so far with a stable type tag.
+    pub fn node_ids_with_type_tag(&self, type_tag: &'static str) -> Vec<NodeId> {
+        self.archive
+            .nodes
+            .iter()
+            .filter(|record| record.type_tag == type_tag)
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// Return the type tag already assigned to a pointer, if it is in this graph.
+    pub fn existing_type_tag<'gc, T: ?Sized + 'gc>(&self, pointer: Gc<'gc, T>) -> Option<&str> {
+        let id = self.ids.lookup(pointer)?;
+        let position = self.node_positions.get(&id)?;
+        Some(self.archive.nodes[*position].type_tag.as_str())
+    }
+
+    /// Resolve the already-interned ID for a pointer.
+    pub fn existing_node_id<'gc, T: ?Sized + 'gc>(&self, pointer: Gc<'gc, T>) -> Option<NodeId> {
+        self.ids.lookup(pointer)
+    }
+
+    /// Add a pre-resolvable runtime object as an external alias node.
+    pub fn register_external_node<'gc, T: ?Sized + 'gc>(
+        &mut self,
+        pointer: Gc<'gc, T>,
+        type_tag: &'static str,
+        payload: serde_json::Value,
+    ) -> Result<NodeId, PlayerStateGraphError> {
+        let (id, is_new) = self.begin_node(pointer, type_tag)?;
+        if is_new {
+            self.complete_node(id, payload, Vec::new(), Vec::new())?;
+        }
+        Ok(id)
+    }
+
     /// Complete one placeholder after recursively visiting its fields.
     pub fn complete_node(
         &mut self,
@@ -495,6 +545,9 @@ pub enum PlayerStateGraphError {
     /// This runtime-node kind does not have a complete serializer yet.
     #[error("runtime node kind is not yet supported by the player-state serializer")]
     UnsupportedRuntimeNode,
+    /// A Ruffle-native or table-native AVM1 callable cannot be recreated from SWF bytecode.
+    #[error("native AVM1 callable is not yet supported by the player-state serializer")]
+    UnsupportedNativeCallable,
     /// A node was completed without a matching placeholder.
     #[error("runtime-node completion referenced an unknown node")]
     UnknownNode,
@@ -664,6 +717,9 @@ pub enum PlayerStateArchiveError {
     /// Source hash is not a 64-digit hexadecimal SHA-256.
     #[error("invalid SWF SHA-256 in player-state archive")]
     InvalidSwfHash,
+    /// The RNG seed and draw count do not describe a valid checkpoint cursor.
+    #[error("state archive contains an invalid AVM1 RNG cursor")]
+    InvalidRngState,
     /// Node IDs are zero or repeated.
     #[error("duplicate or invalid node ID in player-state archive")]
     DuplicateOrInvalidNodeId,
@@ -759,7 +815,7 @@ mod tests {
                 forced_frame_rate: false,
                 time_til_next_timer_ms: Some(8.0),
                 actions_since_timeout_check: 9,
-                rng: AvmRngState::new(123, 7),
+                rng: AvmRngState::new(Some(123), 7),
             };
             let mut archive = PlayerStateArchive::new("a".repeat(64), header);
             archive.root_nodes.push(id);

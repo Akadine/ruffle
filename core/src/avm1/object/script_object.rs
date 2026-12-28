@@ -12,7 +12,7 @@ use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateNodeCodec,
     PlayerStateRestoreError, RestoredPlayerGraph, RuntimeNodeRecord, SnapshotString,
 };
-use crate::string::{AvmString, StringContext};
+use crate::string::{AvmString, StringContext, WStr};
 use core::{fmt, mem};
 use gc_arena::lock::RefLock;
 use gc_arena::{Collect, DynamicRoot, DynamicRootSet, Gc, GcWeak, Mutation, Rootable};
@@ -66,6 +66,16 @@ pub struct Object<'gc>(Gc<'gc, RefLock<ObjectData<'gc>>>);
 
 /// Stable snapshot tag shared by AVM1 script objects and native wrappers.
 pub(crate) const OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.object.v1";
+/// Snapshot tag for an AVM1 MovieClip wrapper whose native side is rebound to a display clip.
+pub(crate) const DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.display_object.v1";
+/// Snapshot tag for an AVM1 Button wrapper.
+pub(crate) const BUTTON_SNAPSHOT_TYPE_TAG: &str = "avm1.button.v1";
+/// Snapshot tag for an AVM1 EditText wrapper.
+pub(crate) const EDIT_TEXT_SNAPSHOT_TYPE_TAG: &str = "avm1.edit_text.v1";
+/// Snapshot tag for an AVM1 bytecode-backed function object.
+pub(crate) const FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.function_object.v1";
+/// Snapshot tag for a native callable resolved from a target Player's globals.
+pub(crate) const EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG: &str = "avm1.external_function.v1";
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
@@ -145,27 +155,98 @@ impl fmt::Debug for Object<'_> {
 }
 
 impl<'gc> Object<'gc> {
-    /// Capture a plain AVM1 script object, recursively visiting its object edges.
-    /// Native wrappers are deliberately rejected until their native state has
-    /// an explicit codec of its own.
+    /// Register a native callable as an external global alias rather than serializing its Rust pointer.
+    pub(crate) fn snapshot_external_callable(
+        self,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<Option<NodeId>, PlayerStateGraphError> {
+        if !matches!(
+            self.native_no_super(),
+            NativeObject::Function(function) if function.snapshot_swf_version().is_none()
+        ) {
+            return Ok(None);
+        }
+        graph
+            .register_external_node(
+                self.0,
+                EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG,
+                json!({"native": "external_function"}),
+            )
+            .map(Some)
+    }
+
+    pub(crate) fn snapshot_identity(self) -> usize {
+        Gc::as_ptr(self.0) as usize
+    }
+
+    /// Rebind an external callable shell to the matching native object in the restored Player.
+    pub(crate) fn rebind_external_callable(self, mc: &Mutation<'gc>, source: Object<'gc>) {
+        let source = source.0.borrow();
+        let mut target = self.0.borrow_mut(mc);
+        target.native = source.native;
+        target.properties = source.properties.clone();
+        target.interfaces = source.interfaces.clone();
+        target.watchers = source.watchers.clone();
+    }
+
+    /// Capture a plain AVM1 object or MovieClip/Button/EditText wrapper, recursively visiting its object edges.
+    /// Other native wrappers are deliberately rejected until their native state has a codec.
     pub(crate) fn snapshot_node(
         self,
         mc: &Mutation<'gc>,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<NodeId, PlayerStateGraphError> {
-        let (id, is_new) = graph.begin_node(self.0, OBJECT_SNAPSHOT_TYPE_TAG)?;
+        if graph.existing_type_tag(self.0) == Some(EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG) {
+            return graph
+                .existing_node_id(self.0)
+                .ok_or(PlayerStateGraphError::UnknownNode);
+        }
+        let data = self.0.borrow();
+        let (type_tag, native_kind, case_sensitive) = match data.native {
+            NativeObject::None => (OBJECT_SNAPSHOT_TYPE_TAG, "none", true),
+            NativeObject::Array(_) => (OBJECT_SNAPSHOT_TYPE_TAG, "array", true),
+            NativeObject::MovieClip(clip) => (
+                DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
+                "movie_clip",
+                clip.swf_version() >= 7,
+            ),
+            NativeObject::Button(button) => (
+                BUTTON_SNAPSHOT_TYPE_TAG,
+                "button",
+                button.swf_version() >= 7,
+            ),
+            NativeObject::EditText(edit_text) => (
+                EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+                "edit_text",
+                edit_text.swf_version() >= 7,
+            ),
+            NativeObject::Function(function) => {
+                let Some(swf_version) = function.snapshot_swf_version() else {
+                    return Err(PlayerStateGraphError::UnsupportedNativeCallable);
+                };
+                (
+                    FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG,
+                    "function_action",
+                    swf_version >= 7,
+                )
+            }
+            _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let (id, is_new) = graph.begin_node(self.0, type_tag)?;
         if !is_new {
             return Ok(id);
-        }
-
-        let data = self.0.borrow();
-        if !matches!(data.native, NativeObject::None) {
-            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
         }
 
         let mut strong_refs = Vec::new();
         let mut properties = Vec::new();
         for (name, property) in data.properties.iter_in_insertion_order() {
+            if matches!(native_kind, "movie_clip" | "button" | "edit_text")
+                && name
+                    .as_wstr()
+                    .eq_ignore_case(WStr::from_units(b"__proto__"))
+            {
+                continue;
+            }
             let value = Avm1ValueSnapshot::capture(property.data(), mc, graph)?;
             if let Some(node_id) = value.strong_node_id() {
                 strong_refs.push(node_id);
@@ -225,13 +306,23 @@ impl<'gc> Object<'gc> {
             }));
         }
 
+        let function = if let NativeObject::Function(function) = data.native {
+            let (payload, refs) = function.snapshot_action(mc, graph)?;
+            strong_refs.extend(refs);
+            payload
+        } else {
+            serde_json::Value::Null
+        };
+
         graph.complete_node(
             id,
             json!({
-                "native": "none",
+                "native": native_kind,
+                "case_sensitive": case_sensitive,
                 "properties": properties,
                 "interfaces": interfaces,
                 "watchers": watchers,
+                "function": function,
             }),
             strong_refs,
             Vec::new(),
@@ -289,13 +380,18 @@ impl<'gc> Object<'gc> {
     }
 
     /// Read one own stored binding without invoking AVM1 accessors.
-    #[cfg(test)]
-    pub(crate) fn get_snapshot_property(self, name: AvmString<'gc>) -> Option<Value<'gc>> {
+    pub fn get_own_stored_property(self, name: AvmString<'gc>) -> Option<Value<'gc>> {
         self.0
             .borrow()
             .properties
             .get(name, true)
             .map(Property::data)
+    }
+
+    /// Read one own stored binding without invoking AVM1 accessors in snapshot tests.
+    #[cfg(test)]
+    pub(crate) fn get_snapshot_property(self, name: AvmString<'gc>) -> Option<Value<'gc>> {
+        self.get_own_stored_property(name)
     }
 
     /// Delete an own binding directly for snapshot tests.
@@ -309,11 +405,19 @@ impl<'gc> Object<'gc> {
         graph: &crate::player_state::RestoredPlayerGraph<'gc>,
         id: NodeId,
     ) -> Result<Self, crate::player_state::PlayerStateRestoreError> {
-        if graph.type_tag(id) != Some(OBJECT_SNAPSHOT_TYPE_TAG) {
+        if !matches!(
+            graph.type_tag(id),
+            Some(OBJECT_SNAPSHOT_TYPE_TAG)
+                | Some(DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG)
+                | Some(BUTTON_SNAPSHOT_TYPE_TAG)
+                | Some(EDIT_TEXT_SNAPSHOT_TYPE_TAG)
+                | Some(FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG)
+                | Some(EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG)
+        ) {
             return Err(crate::player_state::PlayerStateRestoreError::NodeTypeMismatch);
         }
         let pointer = graph.get_erased(id)?;
-        // SAFETY: the checked type tag is assigned only by the AVM1 object codec.
+        // SAFETY: every checked type tag uses the same ObjectData shell layout.
         Ok(Self(unsafe { Gc::cast(pointer) }))
     }
 
@@ -1125,6 +1229,18 @@ impl<'gc> Object<'gc> {
         }
     }
 
+    /// Copy a live display-object wrapper's prototype onto a restored wrapper shell.
+    pub(crate) fn restore_display_object_prototype(self, mc: &Mutation<'gc>, source: Self) {
+        let proto_name = AvmString::new_utf8(mc, "__proto__");
+        let proto = source.0.borrow().properties.get(proto_name, true).cloned();
+        if let Some(proto) = proto {
+            self.0
+                .borrow_mut(mc)
+                .properties
+                .insert(proto_name, proto, true);
+        }
+    }
+
     /// Get the underlying super object, if it exists.
     pub(super) fn as_super_object(self) -> Option<SuperObject<'gc>> {
         if let NativeObject::Super(zuper) = self.native_no_super() {
@@ -1272,9 +1388,19 @@ fn parse_array_index(name: AvmString<'_>) -> Option<i32> {
     name.parse::<std::num::Wrapping<i32>>().ok().map(|i| i.0)
 }
 
-/// Codec for ordinary AVM1 script objects and their ordered property state.
-/// Native wrappers require their own type-specific codecs and are rejected.
+/// Codec for ordinary AVM1 script objects and Array marker objects.
 pub(crate) struct Avm1ObjectSnapshotCodec;
+
+/// Codec for AVM1 MovieClip wrappers; display-tree restore rebinds their native clip.
+pub(crate) struct Avm1DisplayObjectSnapshotCodec;
+/// Codec for AVM1 Button wrappers.
+pub(crate) struct Avm1ButtonSnapshotCodec;
+/// Codec for AVM1 EditText wrappers.
+pub(crate) struct Avm1EditTextSnapshotCodec;
+/// Codec for bytecode-backed AVM1 function objects.
+pub(crate) struct Avm1FunctionObjectSnapshotCodec;
+/// Codec for native function aliases rebound from the target Player globals.
+pub(crate) struct Avm1ExternalFunctionSnapshotCodec;
 
 fn snapshot_string_from_json<'gc>(
     mc: &Mutation<'gc>,
@@ -1319,13 +1445,15 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
-        if payload["native"].as_str() != Some("none") {
-            return Err(PlayerStateRestoreError::InvalidNodeData);
-        }
+        let native = match payload["native"].as_str() {
+            Some("none") => NativeObject::None,
+            Some("array") => NativeObject::Array(()),
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
         Ok(Gc::erase(Gc::new(
             mc,
             RefLock::new(ObjectData {
-                native: NativeObject::None,
+                native,
                 properties: PropertyMap::new(),
                 interfaces: None,
                 watchers: PropertyMap::new(),
@@ -1345,6 +1473,7 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
         }
         let mut expected_refs = Vec::new();
         let mut properties = Vec::new();
+        let case_sensitive = record.payload["case_sensitive"].as_bool().unwrap_or(true);
         let encoded_properties = record.payload["properties"]
             .as_array()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
@@ -1412,6 +1541,19 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
             }
             watchers.push((name, Watcher::new(callback, user_data.restore(mc, graph)?)));
         }
+        let function = if record.payload["native"].as_str() == Some("function_action") {
+            Some(FunctionObject::restore_action(
+                mc,
+                &record.payload["function"],
+                graph,
+                &mut expected_refs,
+            )?)
+        } else {
+            if !record.payload["function"].is_null() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            None
+        };
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -1419,16 +1561,197 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
         // SAFETY: the restorer dispatched this record to its registered object codec.
         let object = unsafe { Gc::cast::<RefLock<ObjectData<'gc>>>(shell) };
         let mut data = object.borrow_mut(mc);
+        if let Some(function) = function {
+            data.native = NativeObject::Function(Gc::new(mc, function));
+        }
         data.properties = PropertyMap::new();
         for (name, property) in properties {
-            data.properties.insert(name, property, true);
+            data.properties.insert(name, property, case_sensitive);
         }
         data.interfaces = interfaces;
         data.watchers = PropertyMap::new();
         for (name, watcher) in watchers {
-            data.watchers.insert(name, watcher, true);
+            data.watchers.insert(name, watcher, case_sensitive);
         }
         Ok(())
+    }
+}
+
+impl PlayerStateNodeCodec for Avm1FunctionObjectSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["native"].as_str() != Some("function_action") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(Gc::new(
+            mc,
+            RefLock::new(ObjectData {
+                native: NativeObject::None,
+                properties: PropertyMap::new(),
+                interfaces: None,
+                watchers: PropertyMap::new(),
+            }),
+        )))
+    }
+
+    fn restore_edges<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        Avm1ObjectSnapshotCodec.restore_edges(mc, shell, record, graph)
+    }
+}
+
+impl PlayerStateNodeCodec for Avm1ExternalFunctionSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["native"].as_str() != Some("external_function") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(Gc::new(
+            mc,
+            RefLock::new(ObjectData {
+                native: NativeObject::None,
+                properties: PropertyMap::new(),
+                interfaces: None,
+                watchers: PropertyMap::new(),
+            }),
+        )))
+    }
+
+    fn restore_edges<'gc>(
+        &self,
+        _mc: &Mutation<'gc>,
+        _shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        _graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.strong_refs.is_empty() || !record.weak_refs.is_empty() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+impl PlayerStateNodeCodec for Avm1DisplayObjectSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["native"].as_str() != Some("movie_clip") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(Gc::new(
+            mc,
+            RefLock::new(ObjectData {
+                native: NativeObject::None,
+                properties: PropertyMap::new(),
+                interfaces: None,
+                watchers: PropertyMap::new(),
+            }),
+        )))
+    }
+
+    fn restore_edges<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        Avm1ObjectSnapshotCodec.restore_edges(mc, shell, record, graph)
+    }
+}
+
+impl PlayerStateNodeCodec for Avm1ButtonSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        BUTTON_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["native"].as_str() != Some("button") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(Gc::new(
+            mc,
+            RefLock::new(ObjectData {
+                native: NativeObject::None,
+                properties: PropertyMap::new(),
+                interfaces: None,
+                watchers: PropertyMap::new(),
+            }),
+        )))
+    }
+
+    fn restore_edges<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        Avm1ObjectSnapshotCodec.restore_edges(mc, shell, record, graph)
+    }
+}
+
+impl PlayerStateNodeCodec for Avm1EditTextSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        EDIT_TEXT_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["native"].as_str() != Some("edit_text") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(Gc::new(
+            mc,
+            RefLock::new(ObjectData {
+                native: NativeObject::None,
+                properties: PropertyMap::new(),
+                interfaces: None,
+                watchers: PropertyMap::new(),
+            }),
+        )))
+    }
+
+    fn restore_edges<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        Avm1ObjectSnapshotCodec.restore_edges(mc, shell, record, graph)
     }
 }
 

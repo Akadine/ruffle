@@ -2,7 +2,7 @@ use crate::avm1;
 use crate::avm1::function::ExecutionReason;
 use crate::avm1::globals::create_globals;
 use crate::avm1::globals::object::broadcast_internal;
-use crate::avm1::object::{ObjectWeak, stage_object};
+use crate::avm1::object::{NativeObject, ObjectWeak, stage_object};
 use crate::avm1::property::Property;
 use crate::avm1::property_map::PropertyMap;
 use crate::avm1::scope::Scope;
@@ -127,6 +127,76 @@ impl<'gc> GlobalEnv<'gc> {
         Ok(bindings)
     }
 
+    fn snapshot_external_callables(
+        &self,
+        is_case_sensitive: bool,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<Vec<ExternalCallableBindingSnapshot>, PlayerStateGraphError> {
+        let mut bindings = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut seen_callables = std::collections::HashSet::new();
+        fn visit<'gc>(
+            object: Object<'gc>,
+            path: &mut Vec<SnapshotString>,
+            is_case_sensitive: bool,
+            graph: &mut PlayerStateGraphBuilder,
+            visited: &mut std::collections::HashSet<usize>,
+            seen_callables: &mut std::collections::HashSet<NodeId>,
+            bindings: &mut Vec<ExternalCallableBindingSnapshot>,
+        ) -> Result<(), PlayerStateGraphError> {
+            if !visited.insert(object.snapshot_identity()) {
+                return Ok(());
+            }
+            if let Some(node_id) = object.snapshot_external_callable(graph)?
+                && seen_callables.insert(node_id)
+            {
+                bindings.push(ExternalCallableBindingSnapshot {
+                    node_id,
+                    is_case_sensitive,
+                    path: path.clone(),
+                });
+            }
+            for (name, property) in object.snapshot_properties() {
+                let value = property.data();
+                if let Value::Object(child) = value {
+                    path.push(SnapshotString::from_wstr(name.as_wstr()));
+                    visit(
+                        child,
+                        path,
+                        is_case_sensitive,
+                        graph,
+                        visited,
+                        seen_callables,
+                        bindings,
+                    )?;
+                    path.pop();
+                }
+            }
+            Ok(())
+        }
+
+        let roots = if self.baseline_initialized {
+            self.baseline_properties.clone()
+        } else {
+            self.global_scope.locals_cell().snapshot_properties()
+        };
+        for (name, property) in roots {
+            if let Value::Object(object) = property.data() {
+                let mut path = vec![SnapshotString::from_wstr(name.as_wstr())];
+                visit(
+                    object,
+                    &mut path,
+                    is_case_sensitive,
+                    graph,
+                    &mut visited,
+                    &mut seen_callables,
+                    &mut bindings,
+                )?;
+            }
+        }
+        Ok(bindings)
+    }
+
     fn restore_user_globals(
         &self,
         mc: &Mutation<'gc>,
@@ -235,6 +305,8 @@ struct DisplayTreeNodeSnapshot {
     path: Vec<u32>,
     character_id: String,
     depth: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    avm1_object: Option<NodeId>,
     name: Option<SnapshotString>,
     visible: bool,
     matrix: DisplayMatrixSnapshot,
@@ -289,11 +361,29 @@ struct MovieClipTimelineSnapshot {
 fn snapshot_display_tree(
     stage: DisplayObject<'_>,
 ) -> Result<Vec<DisplayTreeNodeSnapshot>, PlayerStateGraphError> {
+    snapshot_display_tree_impl(stage, None, None)
+}
+
+fn snapshot_display_tree_with_avm1<'gc>(
+    stage: DisplayObject<'gc>,
+    mc: &Mutation<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<Vec<DisplayTreeNodeSnapshot>, PlayerStateGraphError> {
+    snapshot_display_tree_impl(stage, Some(mc), Some(graph))
+}
+
+fn snapshot_display_tree_impl<'gc>(
+    stage: DisplayObject<'gc>,
+    mc: Option<&Mutation<'gc>>,
+    mut graph: Option<&mut PlayerStateGraphBuilder>,
+) -> Result<Vec<DisplayTreeNodeSnapshot>, PlayerStateGraphError> {
     fn walk<'gc>(
         display_object: DisplayObject<'gc>,
         path: &mut Vec<u32>,
         seen: &mut Vec<DisplayObject<'gc>>,
         result: &mut Vec<DisplayTreeNodeSnapshot>,
+        mc: Option<&Mutation<'gc>>,
+        graph: &mut Option<&mut PlayerStateGraphBuilder>,
     ) -> Result<(), PlayerStateGraphError> {
         if path.len() > 512
             || seen
@@ -311,10 +401,21 @@ fn snapshot_display_tree(
                 playing: clip.playing(),
                 tag_stream_pos: clip.tag_stream_position(),
             });
+        let has_supported_avm1_wrapper = display_object.as_movie_clip().is_some()
+            || display_object.as_avm1_button().is_some()
+            || display_object.as_edit_text().is_some();
+        let avm1_object = match (mc, graph.as_mut(), has_supported_avm1_wrapper) {
+            (Some(mc), Some(graph), true) => display_object
+                .object1()
+                .map(|object| object.snapshot_node(mc, &mut **graph))
+                .transpose()?,
+            _ => None,
+        };
         result.push(DisplayTreeNodeSnapshot {
             path: path.clone(),
             character_id: format!("{:?}", display_object.id()),
             depth: format!("{:?}", display_object.depth()),
+            avm1_object,
             name: display_object
                 .name()
                 .map(|name| SnapshotString::from_wstr(name.as_wstr())),
@@ -328,7 +429,7 @@ fn snapshot_display_tree(
                     u32::try_from(index)
                         .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?,
                 );
-                walk(child, path, seen, result)?;
+                walk(child, path, seen, result, mc, graph)?;
                 path.pop();
             }
         }
@@ -337,13 +438,21 @@ fn snapshot_display_tree(
     }
 
     let mut result = Vec::new();
-    walk(stage, &mut Vec::new(), &mut Vec::new(), &mut result)?;
+    walk(
+        stage,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut result,
+        mc,
+        &mut graph,
+    )?;
     Ok(result)
 }
 
 fn restore_display_tree<'gc>(
     saved_nodes: &[DisplayTreeNodeSnapshot],
     context: &mut UpdateContext<'gc>,
+    graph: &RestoredPlayerGraph<'gc>,
 ) -> Result<(), PlayerStateRestoreError> {
     let stage = DisplayObject::Stage(context.stage);
     let root = saved_nodes
@@ -446,6 +555,11 @@ fn restore_display_tree<'gc>(
         parent_container.replace_at_depth(context, child, depth);
         child.post_instantiation(context, None, Instantiator::Movie, false);
         resolved.insert(saved.path.clone(), child);
+        // Instantiating a timeline container (notably a Button) can immediately
+        // materialize its own authored children. Match those against the saved
+        // manifest now so the later path pass reuses them instead of treating
+        // their occupied depths as an unsupported conflict.
+        map_existing(child, &saved.path, saved_nodes, &mut resolved)?;
     }
 
     for saved in saved_nodes {
@@ -488,6 +602,42 @@ fn restore_display_tree<'gc>(
             }
         } else if display_object.as_movie_clip().is_some() {
             return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        if let Some(object_id) = saved.avm1_object {
+            let native = match graph.type_tag(object_id) {
+                Some(crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG) => {
+                    NativeObject::MovieClip(
+                        display_object
+                            .as_movie_clip()
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                    )
+                }
+                Some(crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG) => NativeObject::Button(
+                    display_object
+                        .as_avm1_button()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+                Some(crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG) => NativeObject::EditText(
+                    display_object
+                        .as_edit_text()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+                _ => return Err(PlayerStateRestoreError::NodeTypeMismatch),
+            };
+            let object = Object::from_snapshot_node(graph, object_id)?;
+            let current_object = display_object
+                .object1()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            object.restore_display_object_prototype(context.gc_context, current_object);
+            object.set_native(context.gc_context, native);
+            match native {
+                NativeObject::MovieClip(clip) => clip.restore_object1(context.gc_context, object),
+                NativeObject::Button(button) => button.restore_object1(context.gc_context, object),
+                NativeObject::EditText(edit_text) => {
+                    edit_text.set_object(Some(object.into()), context.gc_context)
+                }
+                _ => return Err(PlayerStateRestoreError::NodeTypeMismatch),
+            }
         }
         display_object.invalidate_cached_bitmap();
     }
@@ -586,6 +736,12 @@ pub struct Avm1RuntimeSnapshot {
     display_tree: Vec<DisplayTreeNodeSnapshot>,
     /// Display-list child-index paths in AVM1 execution order.
     clip_exec_paths: Vec<Vec<u32>>,
+    /// Bytecode-backed function objects whose global scope placeholders must be rebound.
+    #[cfg_attr(feature = "serde", serde(default))]
+    function_object_ids: Vec<NodeId>,
+    /// Native callables referenced through global aliases; restored from the new Player's globals.
+    #[cfg_attr(feature = "serde", serde(default))]
+    external_callable_bindings: Vec<ExternalCallableBindingSnapshot>,
     halted: bool,
     max_recursion_depth: u16,
     has_mouse_listener: bool,
@@ -600,6 +756,13 @@ impl Avm1RuntimeSnapshot {
         mc: &Mutation<'gc>,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<Self, PlayerStateGraphError> {
+        let mut external_callable_bindings = avm1
+            .env_case_sensitive
+            .snapshot_external_callables(true, graph)?;
+        external_callable_bindings.extend(
+            avm1.env_case_insensitive
+                .snapshot_external_callables(false, graph)?,
+        );
         Ok(Self {
             stack: avm1
                 .stack
@@ -621,7 +784,10 @@ impl Avm1RuntimeSnapshot {
                 .collect::<Result<_, _>>()?,
             global_case_sensitive: avm1.env_case_sensitive.snapshot_user_globals(mc, graph)?,
             global_case_insensitive: avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?,
-            display_tree: snapshot_display_tree(stage)?,
+            display_tree: snapshot_display_tree_with_avm1(stage, mc, graph)?,
+            function_object_ids: graph
+                .node_ids_with_type_tag(crate::avm1::object::FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG),
+            external_callable_bindings,
             clip_exec_paths: snapshot_clip_exec_paths(avm1, stage)?,
             halted: avm1.halted,
             max_recursion_depth: avm1.max_recursion_depth,
@@ -637,6 +803,13 @@ impl Avm1RuntimeSnapshot {
             .chain(self.registers.iter())
             .chain(self.constant_pool.iter())
             .filter_map(Avm1ValueSnapshot::strong_node_id)
+            .chain(self.display_tree.iter().filter_map(|node| node.avm1_object))
+            .chain(self.function_object_ids.iter().copied())
+            .chain(
+                self.external_callable_bindings
+                    .iter()
+                    .map(|binding| binding.node_id),
+            )
             .chain(
                 self.global_case_sensitive
                     .iter()
@@ -659,10 +832,47 @@ impl Avm1RuntimeSnapshot {
         context: &mut UpdateContext<'gc>,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Result<(), PlayerStateRestoreError> {
-        restore_display_tree(&self.display_tree, context)?;
+        restore_display_tree(&self.display_tree, context, graph)?;
         let mc = context.gc_context;
         let stage = DisplayObject::Stage(context.stage);
         let avm1 = &mut *context.avm1;
+        let case_sensitive_globals = avm1.env_case_sensitive.global_scope.locals_cell();
+        let case_insensitive_globals = avm1.env_case_insensitive.global_scope.locals_cell();
+        for binding in &self.external_callable_bindings {
+            let mut source = if binding.is_case_sensitive {
+                case_sensitive_globals
+            } else {
+                case_insensitive_globals
+            };
+            for segment in &binding.path {
+                let name = AvmString::new(
+                    mc,
+                    segment
+                        .to_wstring()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                );
+                source = source
+                    .snapshot_properties()
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == name)
+                    .map(|(_, property)| property.data())
+                    .and_then(|value| match value {
+                        Value::Object(object) => Some(object),
+                        _ => None,
+                    })
+                    .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            }
+            let placeholder = Object::from_snapshot_node(graph, binding.node_id)?;
+            placeholder.rebind_external_callable(mc, source);
+        }
+        for id in &self.function_object_ids {
+            let object = Object::from_snapshot_node(graph, *id)?;
+            if let NativeObject::Function(function) = object.native() {
+                function.rebind_global_scopes(mc, case_sensitive_globals, case_insensitive_globals);
+            } else {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            }
+        }
         let stack = self
             .stack
             .iter()
@@ -706,6 +916,14 @@ impl Avm1RuntimeSnapshot {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct ExternalCallableBindingSnapshot {
+    node_id: NodeId,
+    is_case_sensitive: bool,
+    path: Vec<SnapshotString>,
 }
 
 fn find_display_path<'gc>(

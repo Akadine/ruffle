@@ -33,6 +33,11 @@
 //! * `stateSlot`, `saveState`, `restore`, and startup `--stateFile` -> partial AVM1 Player
 //!   archives. Replies say `partial: true`; startup preloads definitions and restores before
 //!   executing a frame, while unsupported per-instance/runtime state remains out of scope.
+//! * `callFunction` (`name`, optional scalar `args`) -> invoke a root clip's own AVM1 callable
+//!   property and return a scalar result; intended for cold-restore probes.
+//! * `setOwnProperty`/`getOwnProperty` (`target`, `property`, scalar `value` for set) -> mutate
+//!   or inspect an AVM1 display wrapper's own property by dotted instance path; intended for
+//!   checkpoint probes, not the shared NativeSwfRunner worker protocol.
 //!
 //! Trace lines still honour the checkout's env gates (`RUFFLE_TRACE_AVM1`, `RUFFLE_TRACE_DISPLAY`),
 //! so a run sets the env for the lines it wants and the `trace` steps for when to open the gate.
@@ -41,6 +46,7 @@
 #![allow(non_snake_case)]
 
 use ruffle_core::BoundsMode;
+use ruffle_core::avm1::{Activation, ActivationIdentifier, Value as Avm1Value};
 use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
 use ruffle_core::config::NetworkingAccessMode;
 use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
@@ -49,6 +55,7 @@ use ruffle_core::focus_tracker::{DisplayObject, TDisplayObject, TDisplayObjectCo
 use ruffle_core::limits::ExecutionLimit;
 use ruffle_core::logger;
 use ruffle_core::player_state::PlayerStateArchive;
+use ruffle_core::string::AvmString;
 use ruffle_core::tag_utils::movie_from_path;
 use ruffle_core::{FloatDuration, PlayerBuilder};
 use ruffle_render::backend::ViewportDimensions;
@@ -1116,6 +1123,149 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
+        if name == "callFunction" {
+            let functionName = command["name"].as_str().unwrap_or("").to_owned();
+            let args_json = command["args"].as_array().cloned().unwrap_or_default();
+            let result = player.mutate_with_update_context(|context| {
+                let Some(root) = context.stage.root_clip() else {
+                    return Err("movie has no root clip".to_owned());
+                };
+                let Some(object) = root.object1() else {
+                    return Err("root clip has no AVM1 object".to_owned());
+                };
+                let property_name = AvmString::new_utf8(context.gc_context, &functionName);
+                let function = object
+                    .get_own_stored_property(property_name)
+                    .ok_or_else(|| "named AVM1 property is missing".to_owned())?;
+                let Avm1Value::Object(function) = function else {
+                    return Err("named AVM1 property is not callable".to_owned());
+                };
+                let mut activation = Activation::from_nothing(
+                    context,
+                    ActivationIdentifier::root("debug-worker callFunction"),
+                    root,
+                );
+                let args = args_json
+                    .iter()
+                    .map(|value| match value {
+                        Value::Null => Ok(Avm1Value::Null),
+                        Value::Bool(value) => Ok(Avm1Value::Bool(*value)),
+                        Value::Number(value) => value
+                            .as_f64()
+                            .map(Avm1Value::Number)
+                            .ok_or_else(|| "invalid numeric function argument".to_owned()),
+                        Value::String(value) => Ok(Avm1Value::String(AvmString::new_utf8(
+                            activation.gc(),
+                            value,
+                        ))),
+                        _ => Err("function arguments must be scalar JSON values".to_owned()),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let result = function
+                    .call(property_name, &mut activation, object.into(), &args)
+                    .map_err(|error| format!("{error:?}"))?;
+                Ok(match result {
+                    Avm1Value::Undefined => json!({"kind":"undefined"}),
+                    Avm1Value::Null => json!({"kind":"null"}),
+                    Avm1Value::Bool(value) => json!({"kind":"boolean", "value":value}),
+                    Avm1Value::Number(value) => json!({"kind":"number", "value":value}),
+                    Avm1Value::String(value) => {
+                        json!({"kind":"string", "value":value.to_utf8_lossy().into_owned()})
+                    }
+                    Avm1Value::Object(_) => json!({"kind":"object"}),
+                    Avm1Value::MovieClip(_) => json!({"kind":"movieClip"}),
+                })
+            });
+            match result {
+                Ok(value) => println!(
+                    "{}",
+                    json!({"type":"function-result", "name":functionName, "result":value})
+                ),
+                Err(error) => println!("{}", json!({"type":"error", "message":error})),
+            }
+            continue;
+        }
+
+        if name == "setOwnProperty" || name == "getOwnProperty" {
+            let targetPath = command["target"].as_str().unwrap_or("_root").to_owned();
+            let propertyName = command["property"].as_str().unwrap_or("").to_owned();
+            let result = player.mutate_with_update_context(|context| {
+                let Some(root) = context.stage.root_clip() else {
+                    return Err("movie has no root clip".to_owned());
+                };
+                let mut activation = Activation::from_nothing(
+                    context,
+                    ActivationIdentifier::root("debug-worker property probe"),
+                    root,
+                );
+                let remainder = targetPath
+                    .strip_prefix("_root")
+                    .unwrap_or(&targetPath)
+                    .strip_prefix('.')
+                    .unwrap_or_else(|| targetPath.strip_prefix("_root").unwrap_or(&targetPath));
+                let mut target = root;
+                for segment in remainder.split('.').filter(|segment| !segment.is_empty()) {
+                    let child_name = AvmString::new_utf8(activation.gc(), segment);
+                    let Some(child) = target
+                        .as_container()
+                        .and_then(|container| container.child_by_name(child_name.as_wstr(), false))
+                    else {
+                        return Err(format!("display path segment {segment:?} was not found"));
+                    };
+                    target = child;
+                }
+                let Some(object) = target.object1() else {
+                    return Err("target display object has no AVM1 wrapper".to_owned());
+                };
+                let property = AvmString::new_utf8(activation.gc(), &propertyName);
+                if name == "getOwnProperty" {
+                    return Ok(match object.get_own_stored_property(property) {
+                        Some(Avm1Value::Undefined) => json!({"kind":"undefined"}),
+                        Some(Avm1Value::Null) => json!({"kind":"null"}),
+                        Some(Avm1Value::Bool(value)) => {
+                            json!({"kind":"boolean", "value":value})
+                        }
+                        Some(Avm1Value::Number(value)) => {
+                            json!({"kind":"number", "value":value})
+                        }
+                        Some(Avm1Value::String(value)) => json!({
+                            "kind":"string",
+                            "value":value.to_utf8_lossy().into_owned()
+                        }),
+                        Some(Avm1Value::Object(_)) => json!({"kind":"object"}),
+                        Some(Avm1Value::MovieClip(_)) => json!({"kind":"movieClip"}),
+                        None => json!({"kind":"missing"}),
+                    });
+                }
+                let value = match &command["value"] {
+                    Value::Null => Avm1Value::Null,
+                    Value::Bool(value) => Avm1Value::Bool(*value),
+                    Value::Number(value) => Avm1Value::Number(
+                        value
+                            .as_f64()
+                            .ok_or_else(|| "invalid numeric property value".to_owned())?,
+                    ),
+                    Value::String(value) => {
+                        Avm1Value::String(AvmString::new_utf8(activation.gc(), value))
+                    }
+                    _ => return Err("property values must be scalar JSON values".to_owned()),
+                };
+                object
+                    .set(property, value, &mut activation)
+                    .map_err(|error| format!("{error:?}"))?;
+                Ok(json!({"kind":"set"}))
+            });
+            match result {
+                Ok(value) => println!(
+                    "{}",
+                    json!({"type":"property-result", "target":targetPath,
+                          "property":propertyName, "result":value})
+                ),
+                Err(error) => println!("{}", json!({"type":"error", "message":error})),
+            }
+            continue;
+        }
+
         if name == "debug-state" || name == "state" {
             // The clip scan runs inside the arena update, so the closure returns the scan.
             let mut scalars = player.mutate_with_update_context(|context| {
@@ -1145,7 +1295,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "avm1.player.quality_samples".to_string(),
                     f64::from(context.stage.quality().sample_count()),
                 ));
-                let (rngDrawCount, rngState) = context.rng.debug_state();
+                let (rngDrawCount, rngSeed, rngState) = context.rng.debug_state();
+                found.push(("avm1.player.rng_seed".to_string(), rngSeed as f64));
                 found.push((
                     "avm1.player.rng_draw_count".to_string(),
                     rngDrawCount as f64,
