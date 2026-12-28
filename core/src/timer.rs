@@ -13,7 +13,11 @@ use crate::avm2::{
 };
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject};
+use crate::player_state::{
+    NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError, SnapshotString,
+};
 use crate::string::AvmString;
+use crate::{avm1::Avm1ValueSnapshot, avm2::Avm2ValueSnapshot};
 use gc_arena::Collect;
 use ruffle_common::duration::FloatDuration;
 use std::collections::{BinaryHeap, binary_heap::PeekMut};
@@ -30,6 +34,248 @@ pub struct Timers<'gc> {
 
     /// The current global time.
     cur_time: u64,
+}
+
+/// Portable scheduler and callback state for all Player timers.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TimersSnapshot {
+    timer_counter: i32,
+    cur_time: u64,
+    timers: Vec<TimerSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct TimerSnapshot {
+    id: i32,
+    tick_time: u64,
+    interval: u64,
+    is_timeout: bool,
+    callback: TimerCallbackSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum TimerCallbackSnapshot {
+    Avm1Function {
+        func: Avm1ValueSnapshot,
+        params: Vec<Avm1ValueSnapshot>,
+    },
+    Avm1Method {
+        this: Avm1ValueSnapshot,
+        method_name: SnapshotString,
+        params: Vec<Avm1ValueSnapshot>,
+    },
+    Avm2Callback {
+        closure: Option<NodeId>,
+        params: Vec<Avm2ValueSnapshot>,
+    },
+}
+
+impl TimersSnapshot {
+    /// Strong callback/argument edges that must remain roots in the archive.
+    pub fn root_node_ids(&self) -> Vec<NodeId> {
+        let mut roots = Vec::new();
+        for timer in &self.timers {
+            match &timer.callback {
+                TimerCallbackSnapshot::Avm1Function { func, params } => {
+                    for value in std::iter::once(func).chain(params) {
+                        if let Avm1ValueSnapshot::Object(id) | Avm1ValueSnapshot::MovieClip(id) =
+                            value
+                        {
+                            roots.push(*id);
+                        }
+                    }
+                }
+                TimerCallbackSnapshot::Avm1Method { this, params, .. } => {
+                    for value in std::iter::once(this).chain(params) {
+                        if let Avm1ValueSnapshot::Object(id) | Avm1ValueSnapshot::MovieClip(id) =
+                            value
+                        {
+                            roots.push(*id);
+                        }
+                    }
+                }
+                TimerCallbackSnapshot::Avm2Callback { closure, params } => {
+                    roots.extend(closure.iter().copied());
+                    for value in params {
+                        if let Avm2ValueSnapshot::Object(id) = value {
+                            roots.push(*id);
+                        }
+                    }
+                }
+            }
+        }
+        roots.sort_by_key(|id| id.get());
+        roots.dedup();
+        roots
+    }
+}
+
+/// Capture the Player's timer heap, including callback objects and arguments.
+pub(crate) fn snapshot_timers<'gc>(
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<TimersSnapshot, PlayerStateGraphError> {
+    let timer_counter = context.timers.timer_counter;
+    let cur_time = context.timers.cur_time;
+    // End the heap borrow before callbacks recursively add graph nodes.
+    let mut timers = context.timers.timers.iter().cloned().collect::<Vec<_>>();
+    timers.sort_by_key(|timer| (timer.tick_time, timer.id));
+    let mut records = Vec::with_capacity(timers.len());
+    for timer in timers {
+        let callback = match timer.callback {
+            TimerCallback::Avm1Function { func, params } => TimerCallbackSnapshot::Avm1Function {
+                func: Avm1ValueSnapshot::capture(
+                    Avm1Value::Object(func),
+                    context.gc_context,
+                    graph,
+                )?,
+                params: params
+                    .into_iter()
+                    .map(|value| Avm1ValueSnapshot::capture(value, context.gc_context, graph))
+                    .collect::<Result<_, _>>()?,
+            },
+            TimerCallback::Avm1Method {
+                this,
+                method_name,
+                params,
+            } => TimerCallbackSnapshot::Avm1Method {
+                this: Avm1ValueSnapshot::capture(
+                    Avm1Value::Object(this),
+                    context.gc_context,
+                    graph,
+                )?,
+                method_name: SnapshotString::from_wstr(method_name.as_wstr()),
+                params: params
+                    .into_iter()
+                    .map(|value| Avm1ValueSnapshot::capture(value, context.gc_context, graph))
+                    .collect::<Result<_, _>>()?,
+            },
+            TimerCallback::Avm2Callback { closure, params } => {
+                let closure = closure
+                    .map(|closure| {
+                        crate::avm2::player_state::snapshot_object_root(
+                            crate::avm2::Object::FunctionObject(closure),
+                            context,
+                            graph,
+                        )
+                    })
+                    .transpose()?;
+                TimerCallbackSnapshot::Avm2Callback {
+                    closure,
+                    params: params
+                        .into_iter()
+                        .map(|value| {
+                            Avm2ValueSnapshot::capture(value, |object| {
+                                crate::avm2::player_state::snapshot_object_root(
+                                    object, context, graph,
+                                )
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+        };
+        records.push(TimerSnapshot {
+            id: timer.id,
+            tick_time: timer.tick_time,
+            interval: timer.interval,
+            is_timeout: timer.is_timeout,
+            callback,
+        });
+    }
+    Ok(TimersSnapshot {
+        timer_counter,
+        cur_time,
+        timers: records,
+    })
+}
+
+/// Restore timer callbacks after all graph nodes have been allocated and filled.
+pub(crate) fn restore_timers<'gc>(
+    context: &mut UpdateContext<'gc>,
+    snapshot: &TimersSnapshot,
+    graph: &crate::player_state::RestoredPlayerGraph<'gc>,
+) -> Result<(), PlayerStateRestoreError> {
+    let mut ids = std::collections::HashSet::with_capacity(snapshot.timers.len());
+    let mut timers = Vec::with_capacity(snapshot.timers.len());
+    for timer in &snapshot.timers {
+        if !ids.insert(timer.id) || timer.interval == 0 {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let callback = match &timer.callback {
+            TimerCallbackSnapshot::Avm1Function { func, params } => {
+                let Avm1Value::Object(func) = func.restore(context.gc_context, graph)? else {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                };
+                TimerCallback::Avm1Function {
+                    func,
+                    params: params
+                        .iter()
+                        .map(|value| value.restore(context.gc_context, graph))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            TimerCallbackSnapshot::Avm1Method {
+                this,
+                method_name,
+                params,
+            } => {
+                let Avm1Value::Object(this) = this.restore(context.gc_context, graph)? else {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                };
+                TimerCallback::Avm1Method {
+                    this,
+                    method_name: AvmString::new(
+                        context.gc_context,
+                        method_name
+                            .to_wstring()
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                    ),
+                    params: params
+                        .iter()
+                        .map(|value| value.restore(context.gc_context, graph))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            TimerCallbackSnapshot::Avm2Callback { closure, params } => {
+                let closure = closure
+                    .map(
+                        |id| match crate::avm2::player_state::restore_object_root(graph, id)? {
+                            crate::avm2::Object::FunctionObject(function) => Ok(function),
+                            _ => Err(PlayerStateRestoreError::InvalidNodeData),
+                        },
+                    )
+                    .transpose()?;
+                TimerCallback::Avm2Callback {
+                    closure,
+                    params: params
+                        .iter()
+                        .map(|value| {
+                            value.restore(context.gc_context, |id| {
+                                crate::avm2::player_state::restore_object_root(graph, id)
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+        };
+        timers.push(Timer {
+            id: timer.id,
+            callback,
+            tick_time: timer.tick_time,
+            interval: timer.interval,
+            is_timeout: timer.is_timeout,
+        });
+    }
+    *context.timers = Timers {
+        timers: BinaryHeap::from(timers),
+        timer_counter: snapshot.timer_counter,
+        cur_time: snapshot.cur_time,
+    };
+    Ok(())
 }
 
 impl<'gc> Timers<'gc> {
@@ -350,7 +596,7 @@ pub struct Timer<'gc> {
 // Implement `Ord` so that timers can be stored in the BinaryHeap (as a min-heap).
 impl PartialEq for Timer<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.tick_time == other.tick_time
+        self.tick_time == other.tick_time && self.id == other.id
     }
 }
 
@@ -364,7 +610,10 @@ impl PartialOrd for Timer<'_> {
 
 impl Ord for Timer<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.tick_time.cmp(&other.tick_time).reverse()
+        self.tick_time
+            .cmp(&other.tick_time)
+            .reverse()
+            .then_with(|| other.id.cmp(&self.id))
     }
 }
 
@@ -388,4 +637,27 @@ pub enum TimerCallback<'gc> {
         closure: Option<Avm2FunctionObject<'gc>>,
         params: Vec<Avm2Value<'gc>>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_deadline_timers_pop_in_creation_order() {
+        let make_timer = |id| Timer {
+            id,
+            callback: TimerCallback::Avm2Callback {
+                closure: None,
+                params: Vec::new(),
+            },
+            tick_time: 100,
+            interval: 10,
+            is_timeout: false,
+        };
+        let mut timers = BinaryHeap::from(vec![make_timer(3), make_timer(1), make_timer(2)]);
+        assert_eq!(timers.pop().map(|timer| timer.id), Some(1));
+        assert_eq!(timers.pop().map(|timer| timer.id), Some(2));
+        assert_eq!(timers.pop().map(|timer| timer.id), Some(3));
+    }
 }

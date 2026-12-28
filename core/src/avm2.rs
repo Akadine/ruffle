@@ -98,7 +98,7 @@ pub use crate::avm2::object::{
     SharedObjectObject, SoundChannelObject, Stage3DObject, StageObject, TObject,
 };
 pub use crate::avm2::qname::QName;
-pub use crate::avm2::value::Value;
+pub use crate::avm2::value::{Avm2ValueSnapshot, Value};
 
 use self::api_version::ApiVersion;
 use self::object::WeakObject;
