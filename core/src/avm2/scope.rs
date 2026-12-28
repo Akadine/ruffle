@@ -138,6 +138,20 @@ impl<'gc> ScopeChain<'gc> {
         self.domain
     }
 
+    /// Return the captured scope entries, if this chain has any.
+    pub(crate) fn scope_entries(&self) -> Option<Gc<'gc, Vec<Scope<'gc>>>> {
+        self.scopes
+    }
+
+    /// Rebuild a chain from its captured entries and target domain.
+    pub(crate) fn from_scope_entries(
+        mc: &Mutation<'gc>,
+        domain: Domain<'gc>,
+        scopes: &[Scope<'gc>],
+    ) -> Self {
+        Self::new(domain).chain(mc, scopes)
+    }
+
     pub fn find(
         &self,
         multiname: &Multiname<'gc>,
