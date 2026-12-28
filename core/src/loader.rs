@@ -34,7 +34,7 @@ use crate::display_object::{
 };
 use crate::events::ClipEvent;
 use crate::limits::ExecutionLimit;
-use crate::player::{Player, PostFrameCallback};
+use crate::player::{Player, PostFrameCallback, PostFrameCallbackKind};
 use crate::streams::{NetStream, NetStreamHandle};
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::{SwfMovie, SwfMovieData};
@@ -55,6 +55,40 @@ use std::time::Duration;
 use swf::read::{extract_swz, read_compression_type};
 use thiserror::Error;
 use url::{ParseError, Url, form_urlencoded};
+
+/// Execute one typed post-frame callback. Delayed image completion queues the
+/// second callback into the next frame's work list, matching the old closure.
+pub(crate) fn run_post_frame_callback<'gc>(
+    context: &mut UpdateContext<'gc>,
+    callback: PostFrameCallback<'gc>,
+) {
+    if let Some(kind) = callback.kind.next_frame() {
+        context.post_frame_callbacks.push(PostFrameCallback {
+            kind,
+            data: callback.data,
+        });
+        return;
+    }
+
+    let (handle, status, redirected) = match callback.kind {
+        PostFrameCallbackKind::LoaderMovieComplete {
+            handle,
+            status,
+            redirected,
+        }
+        | PostFrameCallbackKind::LoaderImageComplete {
+            handle,
+            status,
+            redirected,
+        } => (handle, status, redirected),
+        PostFrameCallbackKind::LoaderImageCompletionDelay { .. } => unreachable!(),
+    };
+    if let Err(error) =
+        MovieLoader::movie_loader_complete(handle, context, Some(callback.data), status, redirected)
+    {
+        tracing::error!("Error finishing Loader.loadBytes completion: {error:?}");
+    }
+}
 
 new_key_type! {
     pub struct LoaderHandle;
@@ -1833,13 +1867,11 @@ impl<'gc> MovieLoader<'gc> {
                             mc.compressed_total_bytes() as usize,
                         )?;
                         uc.post_frame_callbacks.push(PostFrameCallback {
-                            callback: Box::new(move |uc, dobj: DisplayObject<'_>| {
-                                if let Err(e) =
-                                    MovieLoader::movie_loader_complete(handle, uc, Some(dobj), 0, false)
-                                {
-                                    tracing::error!("Error finishing loading of Loader.loadBytes movie {dobj:?}: {e:?}");
-                                }
-                            }),
+                            kind: PostFrameCallbackKind::LoaderMovieComplete {
+                                handle,
+                                status: 0,
+                                redirected: false,
+                            },
                             data: clip,
                         });
                     }
@@ -1936,22 +1968,11 @@ impl<'gc> MovieLoader<'gc> {
                 if from_bytes {
                     // Note - flash player seems to delay this for *two* frames for some reason
                     uc.post_frame_callbacks.push(PostFrameCallback {
-                        callback: Box::new(move |uc, bitmap_obj| {
-                            uc.post_frame_callbacks.push(PostFrameCallback {
-                                callback: Box::new(move |uc, bitmap_obj| {
-                                    if let Err(e) = MovieLoader::movie_loader_complete(
-                                        handle,
-                                        uc,
-                                        Some(bitmap_obj),
-                                        status,
-                                        redirected,
-                                    ) {
-                                        tracing::error!("Error finishing loading of Loader.loadBytes image {bitmap_obj:?}: {e:?}");
-                                    }
-                                }),
-                                data: bitmap_obj,
-                            })
-                        }),
+                        kind: PostFrameCallbackKind::LoaderImageCompletionDelay {
+                            handle,
+                            status,
+                            redirected,
+                        },
                         data: bitmap_dobj,
                     });
                 } else {

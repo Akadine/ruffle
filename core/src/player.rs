@@ -248,10 +248,52 @@ struct GcRootData<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct PostFrameCallback<'gc> {
-    #[collect(require_static)]
-    #[expect(clippy::type_complexity)]
-    pub callback: Box<dyn for<'b> FnOnce(&mut UpdateContext<'b>, DisplayObject<'b>) + 'static>,
+    pub(crate) kind: PostFrameCallbackKind,
     pub data: DisplayObject<'gc>,
+}
+
+/// Stable, serializable callback discriminator. Loader-manager state and
+/// callback display-object roots still need their own archive codecs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Collect)]
+#[collect(require_static)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case"))]
+pub(crate) enum PostFrameCallbackKind {
+    /// Complete an AVM2 `Loader.loadBytes` movie after this frame.
+    LoaderMovieComplete {
+        handle: crate::loader::LoaderHandle,
+        status: u16,
+        redirected: bool,
+    },
+    /// Wait one more frame before completing an image loaded by `loadBytes`.
+    LoaderImageCompletionDelay {
+        handle: crate::loader::LoaderHandle,
+        status: u16,
+        redirected: bool,
+    },
+    /// Complete an image loaded by `loadBytes` after its second-frame delay.
+    LoaderImageComplete {
+        handle: crate::loader::LoaderHandle,
+        status: u16,
+        redirected: bool,
+    },
+}
+
+impl PostFrameCallbackKind {
+    pub(crate) fn next_frame(self) -> Option<Self> {
+        match self {
+            Self::LoaderImageCompletionDelay {
+                handle,
+                status,
+                redirected,
+            } => Some(Self::LoaderImageComplete {
+                handle,
+                status,
+                redirected,
+            }),
+            Self::LoaderMovieComplete { .. } | Self::LoaderImageComplete { .. } => None,
+        }
+    }
 }
 
 impl<'gc> GcRootData<'gc> {
@@ -2054,7 +2096,7 @@ impl Player {
             // Only run the current list of callbacks - any callbacks added during callback execution
             // will be run at the end of the *next* frame.
             for cb in std::mem::take(context.post_frame_callbacks) {
-                (cb.callback)(context, cb.data);
+                crate::loader::run_post_frame_callback(context, cb);
             }
         });
 
@@ -3133,6 +3175,38 @@ mod player_state_tests {
     use crate::avm2::{Scope, ScopeChain};
     use crate::display_object::{DisplayObjectBase, TDisplayObjectContainer};
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn loader_post_frame_callback_kinds_serialize_and_preserve_two_frame_delay() {
+        let handle = crate::loader::LoaderHandle::default();
+        let delayed = PostFrameCallbackKind::LoaderImageCompletionDelay {
+            handle,
+            status: 206,
+            redirected: true,
+        };
+        let expected_next = PostFrameCallbackKind::LoaderImageComplete {
+            handle,
+            status: 206,
+            redirected: true,
+        };
+        assert_eq!(delayed.next_frame(), Some(expected_next));
+        for kind in [
+            PostFrameCallbackKind::LoaderMovieComplete {
+                handle,
+                status: 0,
+                redirected: false,
+            },
+            delayed,
+            expected_next,
+        ] {
+            let bytes = serde_json::to_vec(&kind).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<PostFrameCallbackKind>(&bytes).unwrap(),
+                kind
+            );
+        }
+    }
+
     #[test]
     fn combined_archive_restores_detached_clip_without_execution_ordinal() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3840,7 +3914,11 @@ mod player_state_tests {
         assert!(cleanup_queue_drained);
         source.mutate_with_update_context(|context| {
             context.post_frame_callbacks.push(PostFrameCallback {
-                callback: Box::new(|_, _| {}),
+                kind: PostFrameCallbackKind::LoaderMovieComplete {
+                    handle: crate::loader::LoaderHandle::default(),
+                    status: 0,
+                    redirected: false,
+                },
                 data: DisplayObject::Stage(context.stage),
             });
         });
