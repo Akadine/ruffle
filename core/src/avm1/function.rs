@@ -8,15 +8,39 @@ use crate::avm1::object_reference::MovieClipReference;
 use crate::avm1::property::Attribute;
 use crate::avm1::property_decl::PropertyOrder;
 use crate::avm1::scope::Scope;
-use crate::avm1::value::Value;
+use crate::avm1::value::{Avm1ValueSnapshot, Value};
 use crate::avm1::{ArrayBuilder, Object};
 use crate::display_object::TDisplayObject;
-use crate::string::{AvmString, StringContext, SwfStrExt as _};
+use crate::player_state::{
+    NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
+    RestoredPlayerGraph, SnapshotString,
+};
+use crate::string::{AvmString, StringContext, SwfStrExt as _, WString};
 use crate::tag_utils::SwfSlice;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::istr;
+use serde_json::json;
 use std::{borrow::Cow, cell::Cell, num::NonZeroU8};
 use swf::{SwfStr, avm1::types::FunctionFlags};
+
+fn snapshot_wstring(payload: &serde_json::Value) -> Result<WString, PlayerStateRestoreError> {
+    let wide = payload["wide"]
+        .as_bool()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let units = payload["units"]
+        .as_array()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+        .iter()
+        .map(|unit| {
+            unit.as_u64()
+                .and_then(|unit| u16::try_from(unit).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    SnapshotString { wide, units }
+        .to_wstring()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)
+}
 
 /// Represents a function defined in Ruffle's code.
 pub type NativeFunction = for<'gc> fn(
@@ -144,6 +168,148 @@ impl<'gc> Avm1Function<'gc> {
 
     pub fn register_count(&self) -> u8 {
         self.register_count
+    }
+
+    fn snapshot_payload(
+        &self,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<(serde_json::Value, Vec<NodeId>), PlayerStateGraphError> {
+        let (scope, mut strong_refs) =
+            Scope::snapshot_chain(self.scope, self.swf_version >= 7, mc, graph)?;
+        let mut constant_pool = Vec::with_capacity(self.constant_pool.len());
+        for value in self.constant_pool.iter() {
+            let value = Avm1ValueSnapshot::capture(*value, mc, graph)?;
+            if let Some(id) = value.strong_node_id() {
+                strong_refs.push(id);
+            }
+            constant_pool.push(value.to_json_value());
+        }
+        let base_clip = self.base_clip.snapshot_node(mc, graph)?;
+        strong_refs.push(base_clip);
+        let name = self.name.map(|name| {
+            let name = SnapshotString::from_wstr(name.as_wstr());
+            json!({"wide": name.wide, "units": name.units})
+        });
+        let params = self
+            .params
+            .iter()
+            .map(|param| {
+                let name = SnapshotString::from_wstr(param.name.as_wstr());
+                json!({
+                    "register": param.register.map(NonZeroU8::get),
+                    "name": {"wide": name.wide, "units": name.units},
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok((
+            json!({
+                "swf_version": self.swf_version,
+                "data": self.data.data(),
+                "name": name,
+                "register_count": self.register_count,
+                "params": params,
+                "scope": scope,
+                "constant_pool": constant_pool,
+                "base_clip": base_clip.get(),
+                "flags": self.flags.bits(),
+            }),
+            strong_refs,
+        ))
+    }
+
+    fn restore_payload(
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+        graph: &RestoredPlayerGraph<'gc>,
+        expected_refs: &mut Vec<NodeId>,
+    ) -> Result<Self, PlayerStateRestoreError> {
+        let swf_version = payload["swf_version"]
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let bytes = payload["data"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            .iter()
+            .map(|byte| {
+                byte.as_u64()
+                    .and_then(|value| u8::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let data = SwfSlice::from_bytes(bytes, swf_version);
+        let name = if payload["name"].is_null() {
+            None
+        } else {
+            Some(AvmString::new(mc, snapshot_wstring(&payload["name"])?))
+        };
+        let register_count = payload["register_count"]
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let params = payload["params"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            .iter()
+            .map(|param| {
+                let register = if param["register"].is_null() {
+                    None
+                } else {
+                    Some(
+                        u8::try_from(
+                            param["register"]
+                                .as_u64()
+                                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                        )
+                        .ok()
+                        .and_then(NonZeroU8::new)
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                    )
+                };
+                Ok(Param {
+                    register,
+                    name: AvmString::new(mc, snapshot_wstring(&param["name"])?),
+                })
+            })
+            .collect::<Result<Vec<_>, PlayerStateRestoreError>>()?;
+        let scope = Scope::restore_chain(mc, &payload["scope"], graph, expected_refs)?;
+        let constant_pool = payload["constant_pool"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            .iter()
+            .map(|encoded| {
+                let value = Avm1ValueSnapshot::from_json_value(encoded)?;
+                if let Some(id) = value.strong_node_id() {
+                    expected_refs.push(id);
+                }
+                value.restore(mc, graph)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let raw_base_clip = payload["base_clip"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base_clip =
+            NodeId::from_u32(raw_base_clip).ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        expected_refs.push(base_clip);
+        let base_clip = MovieClipReference::from_snapshot_node(graph, base_clip)?;
+        let flags = payload["flags"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .map(FunctionFlags::from_bits_retain)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(Self {
+            swf_version,
+            data,
+            name,
+            register_count,
+            params,
+            scope,
+            constant_pool: Gc::new(mc, constant_pool),
+            base_clip,
+            flags,
+        })
     }
 
     fn debug_string_for_call(
@@ -470,6 +636,13 @@ pub struct FunctionObject<'gc> {
 }
 
 impl<'gc> FunctionObject<'gc> {
+    pub(crate) fn snapshot_swf_version(self) -> Option<u8> {
+        match (self.constructor, self.function) {
+            (None, Executable::Action(function)) => Some(function.swf_version),
+            _ => None,
+        }
+    }
+
     /// Builds a new function object.
     ///
     /// `fn_proto` refers to the implicit proto of the function object, and the
@@ -558,6 +731,43 @@ impl<'gc> FunctionObject<'gc> {
         Self {
             function: Executable::Action(function),
             constructor: None,
+        }
+    }
+
+    pub(crate) fn snapshot_action(
+        self,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<(serde_json::Value, Vec<NodeId>), PlayerStateGraphError> {
+        if self.constructor.is_some() {
+            return Err(PlayerStateGraphError::UnsupportedNativeCallable);
+        }
+        match self.function {
+            Executable::Action(function) => function.snapshot_payload(mc, graph),
+            Executable::Native(_) | Executable::TableNative { .. } => {
+                Err(PlayerStateGraphError::UnsupportedNativeCallable)
+            }
+        }
+    }
+
+    pub(crate) fn restore_action(
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+        graph: &RestoredPlayerGraph<'gc>,
+        expected_refs: &mut Vec<NodeId>,
+    ) -> Result<Self, PlayerStateRestoreError> {
+        let function = Avm1Function::restore_payload(mc, payload, graph, expected_refs)?;
+        Ok(Self::bytecode(Gc::new(mc, function)))
+    }
+
+    pub(crate) fn rebind_global_scopes(
+        self,
+        mc: &Mutation<'gc>,
+        case_sensitive: Object<'gc>,
+        case_insensitive: Object<'gc>,
+    ) {
+        if let Executable::Action(function) = self.function {
+            Scope::rebind_snapshot_globals(function.scope, mc, case_sensitive, case_insensitive);
         }
     }
 

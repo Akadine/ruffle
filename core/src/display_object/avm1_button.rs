@@ -220,6 +220,11 @@ impl<'gc> Avm1Button<'gc> {
         Some(self.0.state.get())
     }
 
+    /// Replace the AVM1 wrapper when restoring a Button instance checkpoint.
+    pub(crate) fn restore_object1(self, mc: &Mutation<'gc>, object: Object<'gc>) {
+        unlock!(Gc::write(mc, self.0), Avm1ButtonData, object).set(Some(object));
+    }
+
     fn get_boolean_property(
         self,
         name: AvmString<'gc>,

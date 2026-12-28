@@ -12,7 +12,10 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::istr;
 use serde_json::json;
 
-use super::object::OBJECT_SNAPSHOT_TYPE_TAG;
+use super::object::{
+    BUTTON_SNAPSHOT_TYPE_TAG, DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG, EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+    OBJECT_SNAPSHOT_TYPE_TAG,
+};
 
 /// Stable archive tag for AVM1 movie-clip path references.
 pub(crate) const MOVIE_CLIP_REFERENCE_SNAPSHOT_TYPE_TAG: &str = "avm1.movie_clip_reference.v1";
@@ -308,7 +311,13 @@ impl PlayerStateNodeCodec for MovieClipReferenceSnapshotCodec {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
         let cached_object = if let Some(id) = record.weak_refs.first().copied() {
-            if graph.type_tag(id) != Some(OBJECT_SNAPSHOT_TYPE_TAG) {
+            if !matches!(
+                graph.type_tag(id),
+                Some(OBJECT_SNAPSHOT_TYPE_TAG)
+                    | Some(DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG)
+                    | Some(BUTTON_SNAPSHOT_TYPE_TAG)
+                    | Some(EDIT_TEXT_SNAPSHOT_TYPE_TAG)
+            ) {
                 return Err(PlayerStateRestoreError::NodeTypeMismatch);
             }
             let object = Object::from_snapshot_node(graph, id)?;

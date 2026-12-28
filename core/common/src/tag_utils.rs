@@ -459,6 +459,18 @@ impl AsRef<[u8]> for SwfSlice {
 }
 
 impl SwfSlice {
+    /// Construct a self-contained slice for archived AVM1 bytecode.
+    #[inline]
+    pub fn from_bytes(data: Vec<u8>, swf_version: u8) -> Self {
+        let end = data.len();
+        Self {
+            entire_data: Arc::new(data),
+            swf_version,
+            start: 0,
+            end,
+        }
+    }
+
     /// Creates an empty SwfSlice.
     #[inline]
     pub fn empty(movie: SwfMovie<'_>) -> Self {

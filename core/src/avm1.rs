@@ -49,6 +49,11 @@ pub use value::{Avm1ValueSnapshot, Value};
 pub fn player_state_node_codecs() -> Vec<Box<dyn crate::player_state::PlayerStateNodeCodec>> {
     vec![
         Box::new(object::Avm1ObjectSnapshotCodec),
+        Box::new(object::Avm1DisplayObjectSnapshotCodec),
+        Box::new(object::Avm1ButtonSnapshotCodec),
+        Box::new(object::Avm1EditTextSnapshotCodec),
+        Box::new(object::Avm1FunctionObjectSnapshotCodec),
+        Box::new(object::Avm1ExternalFunctionSnapshotCodec),
         Box::new(object_reference::MovieClipReferenceSnapshotCodec),
     ]
 }

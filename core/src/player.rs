@@ -2227,6 +2227,9 @@ impl Player {
         {
             return Err(PlayerStateHeaderError::InvalidTimerState);
         }
+        if header.rng.seed == Some(0) || (header.rng.seed.is_none() && header.rng.draw_count != 0) {
+            return Err(PlayerStateHeaderError::InvalidRngState);
+        }
         let elapsed = Duration::from_millis(header.wall_clock_elapsed_ms);
         let restored_start_time = Instant::now()
             .checked_sub(elapsed)
@@ -2251,7 +2254,7 @@ impl Player {
     /// Capture a typed AVM1 script-object subgraph using this Player's GC arena.
     ///
     /// This is a rooted graph building block, not yet a complete Player save:
-    /// native AVM1 wrappers and the display/AVM2/runtime roots are not covered.
+    /// native AVM1 wrappers other than MovieClip, Button, and EditText and AVM2/runtime roots are not covered.
     pub fn snapshot_avm1_object_archive(
         &self,
         root_object: &ObjectHandle,
@@ -2279,8 +2282,8 @@ impl Player {
 
     /// Capture the currently supported Player-owned AVM1/runtime roots.
     ///
-    /// Display children are represented by a matching-tree manifest, not yet
-    /// allocated as portable nodes; this archive is therefore not a full save.
+    /// Library-backed display children and MovieClip wrapper properties are
+    /// restored, but callable objects, other native wrappers, and runtime roots remain unsupported.
     pub fn snapshot_avm1_runtime_archive(
         &self,
         swf_sha256: &str,
@@ -2893,19 +2896,196 @@ mod player_state_tests {
     use crate::display_object::DisplayObjectBase;
 
     #[test]
-    fn player_round_trips_runtime_archive_without_gc_nodes() {
+    fn player_round_trips_runtime_archive_with_display_object_nodes() {
         let player = PlayerBuilder::new().build();
         let mut player = player.lock().unwrap();
         let swf_hash = "b".repeat(64);
 
         let archive = player.snapshot_avm1_runtime_archive(&swf_hash).unwrap();
-        assert!(archive.root_nodes.is_empty());
-        assert!(archive.nodes.is_empty());
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.payload["native"] == "movie_clip")
+        );
         let encoded = archive.to_json().unwrap();
         let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
         player
             .restore_avm1_runtime_archive(&decoded, &swf_hash)
             .unwrap();
+    }
+
+    #[test]
+    fn runtime_archive_round_trips_avm1_function_scopes_and_native_aliases() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/define_function2/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut source = player.lock().unwrap();
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.enter_arena_mut(|mc, root, _| {
+            let clip = root
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("test movie should have a root MovieClip");
+            clip.object1()
+                .expect("AVM1 root has an object wrapper")
+                .set_snapshot_property(
+                    mc,
+                    AvmString::new_utf8(mc, "checkpointMutation"),
+                    Value::Number(43.25),
+                    Attribute::empty(),
+                );
+        });
+
+        let swf_hash = "d".repeat(64);
+        let archive = source.snapshot_avm1_runtime_archive(&swf_hash).unwrap();
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| { node.type_tag == "avm1.function_object.v1" })
+        );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| { node.type_tag == "avm1.external_function.v1" })
+        );
+        let encoded = archive.to_json().unwrap();
+        let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
+
+        let movie = crate::tag_utils::movie_from_path(movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut restored = player.lock().unwrap();
+        restored
+            .restore_avm1_runtime_archive(&decoded, &swf_hash)
+            .unwrap();
+        let property_and_call_restored = restored.update(|context| {
+            let clip = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("restored test movie should have a root MovieClip");
+            let object = clip
+                .object1()
+                .expect("restored AVM1 root has an object wrapper");
+            let property = object.get_snapshot_property(AvmString::new_utf8(
+                context.gc_context,
+                "checkpointMutation",
+            ));
+            let property_restored =
+                matches!(property, Some(Value::Number(value)) if value == 43.25);
+            let function =
+                object.get_snapshot_property(AvmString::new_utf8(context.gc_context, "f"));
+            let Some(Value::Object(function)) = function else {
+                return false;
+            };
+            let mut activation = Activation::from_nothing(
+                context,
+                ActivationIdentifier::root("restored checkpoint function"),
+                DisplayObject::MovieClip(clip),
+            );
+            property_restored
+                && function
+                    .call("f", &mut activation, object.into(), &[])
+                    .is_ok()
+        });
+        assert!(property_and_call_restored);
+    }
+
+    #[test]
+    fn object_archive_restores_movie_clip_instance_properties() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/has_own_property/test.swf");
+        let movie = crate::tag_utils::movie_from_path(movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        let swf_hash = "c".repeat(64);
+        let property_name = "checkpointInstanceValue";
+        let header = player.snapshot_state_header().unwrap();
+
+        let archive = player.enter_arena(|mc, root, _| {
+            let clip = root
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("test movie should have a root MovieClip");
+            let object = clip.object1().expect("AVM1 root has an object wrapper");
+            object.set_snapshot_property(
+                mc,
+                AvmString::new_utf8(mc, property_name),
+                Value::Number(43.25),
+                Attribute::empty(),
+            );
+            let mut graph = PlayerStateGraphBuilder::new(&swf_hash, header);
+            let object_id = object.snapshot_node(mc, &mut graph).unwrap();
+            graph.add_root(object_id);
+            graph.finish().unwrap()
+        });
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.payload["native"] == "movie_clip")
+        );
+        let encoded = archive.to_json().unwrap();
+        let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
+
+        player.enter_arena_mut(|mc, root, _| {
+            let clip = root
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .unwrap();
+            clip.object1().unwrap().set_snapshot_property(
+                mc,
+                AvmString::new_utf8(mc, property_name),
+                Value::Number(-1.0),
+                Attribute::empty(),
+            );
+        });
+        let restored_handles = player
+            .restore_avm1_object_archive(&decoded, &swf_hash)
+            .expect("MovieClip own properties should restore");
+        player.enter_arena_mut(|mc, root, _| {
+            let clip = root
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .unwrap();
+            let restored_object = restored_handles[0].fetch_from_root_set(&root.dynamic_root);
+            restored_object.restore_display_object_prototype(mc, clip.object1().unwrap());
+            restored_object.set_native(mc, crate::avm1::NativeObject::MovieClip(clip));
+            clip.restore_object1(mc, restored_object);
+        });
+
+        let restored_matches = player.enter_arena(|mc, root, _| {
+            let clip = root
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .unwrap();
+            matches!(
+                clip.object1()
+                    .unwrap()
+                    .get_snapshot_property(AvmString::new_utf8(mc, property_name)),
+                Some(Value::Number(43.25))
+            )
+        });
+        assert!(restored_matches);
     }
 
     #[test]
@@ -2983,8 +3163,8 @@ mod player_state_tests {
         let archive = player
             .snapshot_avm1_object_archive(&object, &swf_hash)
             .unwrap();
-        assert_eq!(archive.root_nodes.len(), 1);
-        assert_eq!(archive.nodes.len(), 1);
+        assert!(archive.root_nodes.len() >= 1);
+        assert!(archive.nodes.len() >= 1);
 
         let encoded = archive.to_json().unwrap();
         let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
@@ -3553,6 +3733,7 @@ impl PlayerBuilder {
 
         let player_version = self.player_version.unwrap_or(DEFAULT_PLAYER_VERSION);
         let language = ui.language();
+        let rng = AvmRng::new(locale.as_ref());
 
         // Instantiate the player.
         let frame_rate = self.frame_rate.unwrap_or(12.0);
@@ -3595,7 +3776,7 @@ impl PlayerBuilder {
                 // Misc. state
                 // TODO: AVM1 and AVM2 use separate RNGs (though algorithm is same), so this is technically incorrect.
                 // See: https://github.com/ruffle-rs/ruffle/issues/20244
-                rng: AvmRng::default(),
+                rng,
                 system: SystemProperties::new(language, self.player_runtime),
                 page_url: self.page_url.clone(),
                 transform_stack: TransformStack::new(),
