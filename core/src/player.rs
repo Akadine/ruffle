@@ -3207,6 +3207,31 @@ mod player_state_tests {
     }
 
     #[test]
+    fn runtime_archive_rejects_pending_load_bytes_movie_completion() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/large_preload_from_bytes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let has_load_bytes_completion = player.mutate_with_update_context(|context| {
+            !context.post_frame_callbacks.is_empty() && !context.load_manager.is_empty()
+        });
+        assert!(has_load_bytes_completion);
+        assert!(matches!(
+            player.snapshot_runtime_archive(&"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Graph(
+                crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode
+            ))
+        ));
+    }
+
+    #[test]
     fn combined_archive_restores_detached_clip_without_execution_ordinal() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
