@@ -4735,6 +4735,8 @@ dependencies = [
  "regress",
  "ruffle_macros",
  "ruffle_wstr",
+ "serde",
+ "serde_json",
  "swf 0.4.0",
  "thiserror 2.0.18",
  "tracing",

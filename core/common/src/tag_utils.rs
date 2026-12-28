@@ -116,6 +116,50 @@ pub struct SwfMovieData {
 }
 
 impl SwfMovieData {
+    /// Capture the parsed movie and its security/loading metadata as a portable
+    /// value. A canonical uncompressed FWS payload is retained so a cold Player
+    /// can rebuild `HeaderExt` and the tag stream without rerunning the fetch.
+    pub fn snapshot(&self) -> Result<SwfMovieDataSnapshot, SwfMovieDataSnapshotError> {
+        let mut header = self.header.swf_header().clone();
+        header.compression = swf::Compression::None;
+        let mut swf_data = Vec::new();
+        swf::write::write_swf_raw_tags(&header, &self.data, &mut swf_data)?;
+        Ok(SwfMovieDataSnapshot {
+            swf_data,
+            url: self.url.clone(),
+            loader_url: self.loader_url.clone(),
+            parameters: self.parameters.clone(),
+            compressed_len: self.compressed_len,
+            is_movie: self.is_movie,
+            force_avm1: self.force_avm1,
+            is_from_bytes: self.is_from_bytes,
+            sandbox_type: self.sandbox_type.into(),
+        })
+    }
+
+    /// Rebuild a parsed movie from a portable snapshot, rejecting malformed
+    /// body lengths or SWF headers before exposing it to the runtime.
+    pub fn from_snapshot(
+        snapshot: SwfMovieDataSnapshot,
+    ) -> Result<Self, SwfMovieDataSnapshotError> {
+        let swf_buf = swf::read::decompress_swf(&snapshot.swf_data[..])?;
+        let encoding = swf::SwfStr::encoding_for_version(swf_buf.header.version());
+
+        Ok(Self {
+            header: swf_buf.header,
+            data: Arc::new(swf_buf.data),
+            url: snapshot.url,
+            loader_url: snapshot.loader_url,
+            parameters: snapshot.parameters,
+            encoding,
+            compressed_len: snapshot.compressed_len,
+            is_movie: snapshot.is_movie,
+            force_avm1: snapshot.force_avm1,
+            is_from_bytes: snapshot.is_from_bytes,
+            sandbox_type: snapshot.sandbox_type.into(),
+        })
+    }
+
     /// Construct an empty movie.
     pub fn empty(swf_version: u8, loader_url: Option<String>) -> Self {
         let url = "file:///".to_string();
@@ -408,6 +452,63 @@ impl SwfMovieData {
     }
 }
 
+/// Serializable representation of a parsed movie as a canonical uncompressed
+/// FWS stream plus metadata not represented in the SWF file itself.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SwfMovieDataSnapshot {
+    swf_data: Vec<u8>,
+    url: String,
+    loader_url: Option<String>,
+    parameters: Vec<(String, String)>,
+    compressed_len: usize,
+    is_movie: bool,
+    force_avm1: bool,
+    is_from_bytes: bool,
+    sandbox_type: SnapshotSandboxType,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SnapshotSandboxType {
+    Remote,
+    LocalWithFile,
+    LocalWithNetwork,
+    LocalTrusted,
+    Application,
+}
+
+impl From<SandboxType> for SnapshotSandboxType {
+    fn from(value: SandboxType) -> Self {
+        match value {
+            SandboxType::Remote => Self::Remote,
+            SandboxType::LocalWithFile => Self::LocalWithFile,
+            SandboxType::LocalWithNetwork => Self::LocalWithNetwork,
+            SandboxType::LocalTrusted => Self::LocalTrusted,
+            SandboxType::Application => Self::Application,
+        }
+    }
+}
+
+impl From<SnapshotSandboxType> for SandboxType {
+    fn from(value: SnapshotSandboxType) -> Self {
+        match value {
+            SnapshotSandboxType::Remote => Self::Remote,
+            SnapshotSandboxType::LocalWithFile => Self::LocalWithFile,
+            SnapshotSandboxType::LocalWithNetwork => Self::LocalWithNetwork,
+            SnapshotSandboxType::LocalTrusted => Self::LocalTrusted,
+            SnapshotSandboxType::Application => Self::Application,
+        }
+    }
+}
+
+/// A malformed `SwfMovieDataSnapshot` could not be reconstructed.
+#[derive(Debug, thiserror::Error)]
+pub enum SwfMovieDataSnapshotError {
+    /// The stored file is malformed or could not be encoded.
+    #[error("invalid SWF snapshot: {0}")]
+    Swf(#[from] swf::error::Error),
+}
+
 impl Debug for SwfMovieData {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SwfMovieData")
@@ -576,4 +677,63 @@ impl SwfSlice {
 #[derive(Clone, Copy)]
 pub struct LoadBytesInfo {
     pub loader_sandbox_type: SandboxType,
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    fn minimal_swf() -> Vec<u8> {
+        // FWS v10, a zero-sized stage, 24 fps, one frame, then End.
+        let body = [0x08, 0x00, 0x00, 0x18, 0x01, 0x00, 0x00, 0x00];
+        let mut data = b"FWS".to_vec();
+        data.push(10);
+        data.extend_from_slice(&((body.len() + 8) as u32).to_le_bytes());
+        data.extend_from_slice(&body);
+        data
+    }
+
+    #[test]
+    fn swf_movie_snapshot_round_trips_loadbytes_metadata_and_body() {
+        let input = minimal_swf();
+        let mut movie = SwfMovieData::from_data(
+            &input,
+            "https://example.invalid/loaded.swf?url=1".to_owned(),
+            Some("https://example.invalid/parent.swf".to_owned()),
+            Some(LoadBytesInfo {
+                loader_sandbox_type: SandboxType::Remote,
+            }),
+        )
+        .unwrap();
+        movie.append_parameters([(String::from("extra"), String::from("value"))]);
+
+        let snapshot = movie.snapshot().unwrap();
+        let encoded = serde_json::to_vec(&snapshot).unwrap();
+        let decoded: SwfMovieDataSnapshot = serde_json::from_slice(&encoded).unwrap();
+        let restored = SwfMovieData::from_snapshot(decoded).unwrap();
+
+        assert_eq!(restored.version(), movie.version());
+        assert_eq!(restored.data(), movie.data());
+        assert_eq!(restored.url(), movie.url());
+        assert_eq!(restored.loader_url(), movie.loader_url());
+        assert_eq!(restored.parameters(), movie.parameters());
+        assert_eq!(restored.compressed_len(), movie.compressed_len());
+        assert_eq!(restored.is_movie(), movie.is_movie());
+        assert_eq!(restored.is_from_bytes(), movie.is_from_bytes());
+        assert_eq!(restored.sandbox_type(), movie.sandbox_type());
+    }
+
+    #[test]
+    fn swf_movie_snapshot_rejects_malformed_body() {
+        let mut snapshot =
+            SwfMovieData::from_data(&minimal_swf(), "file:///loaded.swf".to_owned(), None, None)
+                .unwrap()
+                .snapshot()
+                .unwrap();
+        snapshot.swf_data.clear();
+        assert!(matches!(
+            SwfMovieData::from_snapshot(snapshot),
+            Err(SwfMovieDataSnapshotError::Swf(_))
+        ));
+    }
 }
