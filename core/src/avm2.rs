@@ -87,6 +87,8 @@ use crate::avm2::domain::DomainWeak;
 pub use crate::avm2::domain::{Domain, DomainPtr};
 pub use crate::avm2::error::Error;
 pub use crate::avm2::flv::FlvValueAvm2Ext;
+#[cfg(test)]
+pub(crate) use crate::avm2::function::BoundMethod;
 pub use crate::avm2::function::FunctionArgs;
 pub use crate::avm2::globals::flash::ui::context_menu::make_context_menu_state;
 pub use crate::avm2::multiname::Multiname;
@@ -320,7 +322,6 @@ impl<'gc> Avm2<'gc> {
     /// Resolve an archive method key against a loaded target TranslationUnit.
     /// Returns `None` for missing units, out-of-range indexes, or a function-flag
     /// mismatch; bytecode verification and method loading remain lazy.
-    #[allow(dead_code)] // The FunctionObject codec will consume this resolver.
     pub(crate) fn resolve_method_by_snapshot_id(
         context: &mut UpdateContext<'gc>,
         unit_id: u32,

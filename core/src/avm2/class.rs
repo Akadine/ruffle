@@ -108,6 +108,10 @@ pub struct ClassData<'gc> {
     /// The name of the class.
     name: Lock<QName<'gc>>,
 
+    /// ABC class-definition index for classes loaded from a TranslationUnit.
+    /// Classes synthesized at runtime have no portable archive identity.
+    abc_class_index: Option<u32>,
+
     /// The type parameter for this class (only supported for Vector)
     param: Lock<Option<Option<Class<'gc>>>>,
 
@@ -219,6 +223,7 @@ impl<'gc> ClassData<'gc> {
     fn empty(name: QName<'gc>) -> Self {
         Self {
             name: Lock::new(name),
+            abc_class_index: None,
             param: Lock::new(None),
             super_class: None,
             attributes: Cell::new(ClassAttributes::empty()),
@@ -478,6 +483,7 @@ impl<'gc> Class<'gc> {
             .unwrap_or(Allocator(scriptobject_allocator));
 
         let mut class = ClassData::empty(name);
+        class.abc_class_index = Some(class_index);
         class.super_class = super_class;
         class.attributes = Cell::new(attributes);
         class.protected_namespace = protected_namespace;
@@ -1021,6 +1027,11 @@ impl<'gc> Class<'gc> {
 
     pub fn name(self) -> QName<'gc> {
         self.0.name.get()
+    }
+
+    /// Return this class's ABC definition index, if it came from an ABC file.
+    pub fn abc_class_index(self) -> Option<u32> {
+        self.0.abc_class_index
     }
 
     pub fn set_name(self, mc: &Mutation<'gc>, name: QName<'gc>) {

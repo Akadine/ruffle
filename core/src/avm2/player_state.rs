@@ -2,6 +2,7 @@
 #![allow(dead_code)] // The domain-global adapter is still being connected.
 
 use crate::avm2::Avm2;
+use crate::avm2::activation::Activation;
 use crate::avm2::array::ArrayStorage;
 use crate::avm2::domain::Domain;
 use crate::avm2::dynamic_map::DynamicKey;
@@ -165,14 +166,30 @@ fn snapshot_function_object<'gc>(
     }
 
     let executable = function.executable();
-    if executable.bound_superclass().is_some() {
-        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-    }
     let method = executable.as_method();
     let unit_id = context
         .avm2
         .translation_unit_id(context.gc_context, method.translation_unit())
         .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let bound_superclass = if let Some(class_object) = executable.bound_superclass() {
+        let class = class_object.inner_class_definition();
+        let class_index = class
+            .abc_class_index()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let unit = class
+            .translation_unit()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let unit_id = context
+            .avm2
+            .translation_unit_id(context.gc_context, unit)
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        Some(serde_json::json!({
+            "unit_id":unit_id,
+            "class_index":class_index,
+        }))
+    } else {
+        None
+    };
     let scope = snapshot_scope_chain(executable.scope_chain(), context, graph)?;
 
     let mut strong_refs = Vec::new();
@@ -242,7 +259,7 @@ fn snapshot_function_object<'gc>(
             },
             "scope":scope.to_json_value(),
             "bound_receiver":receiver.map(|receiver| receiver.to_json_value()),
-            "bound_superclass":null,
+            "bound_superclass":bound_superclass,
             "prototype":prototype.map(|prototype| prototype.get()),
             "properties":properties,
         }),
@@ -463,11 +480,18 @@ struct MethodSnapshotKey {
     is_function: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ClassSnapshotKey {
+    unit_id: u32,
+    class_index: u32,
+}
+
 /// Two-pass codec for FunctionObjects. The executable is filled only after all
 /// graph shells are allocated, so constructor/prototype and closure cycles work.
 struct Avm2FunctionObjectNodeCodec<'gc> {
     function_class: ClassObject<'gc>,
     methods: HashMap<MethodSnapshotKey, Method<'gc>>,
+    superclasses: HashMap<u32, ClassObject<'gc>>,
     domains: HashMap<u32, Domain<'gc>>,
 }
 
@@ -576,9 +600,16 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2FunctionObjectNodeCodec<'gc> {
             .get(&method_key)
             .copied()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-        if !payload["bound_superclass"].is_null() {
-            return Err(PlayerStateRestoreError::InvalidNodeData);
-        }
+        let bound_superclass = if payload["bound_superclass"].is_null() {
+            None
+        } else {
+            Some(
+                self.superclasses
+                    .get(&record.id.get())
+                    .copied()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )
+        };
         let scope_snapshot = ScopeChainSnapshot::from_json_value(&payload["scope"])?;
         let scope = restore_scope_chain(&scope_snapshot, mc, &self.domains, graph)?;
 
@@ -628,7 +659,10 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2FunctionObjectNodeCodec<'gc> {
             Some(receiver.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?)
         };
 
-        function.set_executable(BoundMethod::from_method(method, scope, receiver, None), mc);
+        function.set_executable(
+            BoundMethod::from_method(method, scope, receiver, bound_superclass),
+            mc,
+        );
         function.set_prototype(prototype, mc);
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -782,6 +816,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
     let array_class = context.avm2.classes().array;
     let function_class = context.avm2.classes().function;
     let mut methods = HashMap::new();
+    let mut superclasses = HashMap::new();
     for record in archive
         .nodes
         .iter()
@@ -809,6 +844,44 @@ pub(crate) fn player_state_node_codecs<'gc>(
         .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?
         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         methods.insert(method_key, method);
+
+        if !record.payload["bound_superclass"].is_null() {
+            let class_key = ClassSnapshotKey {
+                unit_id: record.payload["bound_superclass"]["unit_id"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                class_index: record.payload["bound_superclass"]["class_index"]
+                    .as_u64()
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            };
+            let unit = context
+                .avm2
+                .translation_unit_by_id(context.gc_context, class_key.unit_id)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let domain = unit.domain();
+            let mut activation = Activation::from_domain(context, domain);
+            activation.set_outer(ScopeChain::new(domain));
+            let class = unit
+                .load_class(class_key.class_index, &mut activation)
+                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+            let class_object = class
+                .class_object()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let class_definition = class_object.inner_class_definition();
+            if class_definition.abc_class_index() != Some(class_key.class_index)
+                || context.avm2.translation_unit_id(
+                    context.gc_context,
+                    class_definition
+                        .translation_unit()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ) != Some(class_key.unit_id)
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            superclasses.insert(record.id.get(), class_object);
+        }
     }
 
     let domain_records = context.avm2.snapshot_domain_registry(context.gc_context);
@@ -835,6 +908,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
         Box::new(Avm2FunctionObjectNodeCodec {
             function_class,
             methods,
+            superclasses,
             domains,
         }),
     ])
