@@ -13,6 +13,14 @@ pub struct TimerTimestamp(u64);
 
 impl TimerTimestamp {
     pub const ZERO: Self = Self(0);
+
+    pub(crate) const fn from_micros(micros: u64) -> Self {
+        Self(micros)
+    }
+
+    pub(crate) const fn as_micros(self) -> u64 {
+        self.0
+    }
 }
 
 impl Add<Duration> for TimerTimestamp {

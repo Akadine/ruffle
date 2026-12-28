@@ -316,6 +316,9 @@ pub struct PlayerStateArchive {
     /// AVM2 TranslationUnit identities used by method/function snapshots.
     #[cfg_attr(feature = "serde", serde(default))]
     pub avm2_translation_units: Vec<Avm2TranslationUnitRecord>,
+    /// Player timer heap, deadlines, callback values, and callback arguments.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub timers: Option<crate::timer::TimersSnapshot>,
     /// Strong roots held by `GcRootData` and `DynamicRootSet`.
     pub root_nodes: Vec<NodeId>,
     /// Typed runtime graph records, emitted in deterministic traversal order.
@@ -339,6 +342,7 @@ impl PlayerStateArchive {
             avm1_runtime: None,
             avm2_domains: Vec::new(),
             avm2_translation_units: Vec::new(),
+            timers: None,
             root_nodes: Vec::new(),
             nodes: Vec::new(),
         }

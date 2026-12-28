@@ -464,8 +464,7 @@ impl SwfSlice {
     pub fn from_bytes(data: Vec<u8>, swf_version: u8) -> Self {
         let end = data.len();
         Self {
-            entire_data: Arc::new(data),
-            swf_version,
+            entire_data: Arc::new((data, swf_version)),
             start: 0,
             end,
         }
