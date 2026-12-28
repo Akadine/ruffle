@@ -129,32 +129,40 @@ impl<'gc> GlobalEnv<'gc> {
 
     fn snapshot_external_callables(
         &self,
+        mc: &Mutation<'gc>,
         is_case_sensitive: bool,
         graph: &mut PlayerStateGraphBuilder,
     ) -> Result<Vec<ExternalCallableBindingSnapshot>, PlayerStateGraphError> {
         let mut bindings = Vec::new();
         let mut visited = std::collections::HashSet::new();
         let mut seen_callables = std::collections::HashSet::new();
+        let mut external_objects = Vec::new();
         fn visit<'gc>(
             object: Object<'gc>,
             path: &mut Vec<SnapshotString>,
+            accessor: Option<ExternalCallableAccessor>,
             is_case_sensitive: bool,
             graph: &mut PlayerStateGraphBuilder,
             visited: &mut std::collections::HashSet<usize>,
             seen_callables: &mut std::collections::HashSet<NodeId>,
             bindings: &mut Vec<ExternalCallableBindingSnapshot>,
+            external_objects: &mut Vec<(Object<'gc>, NodeId)>,
         ) -> Result<(), PlayerStateGraphError> {
             if !visited.insert(object.snapshot_identity()) {
                 return Ok(());
             }
-            if let Some(node_id) = object.snapshot_external_callable(graph)?
+            if let Some((node_id, is_new)) = object.register_external_callable(graph)?
                 && seen_callables.insert(node_id)
             {
                 bindings.push(ExternalCallableBindingSnapshot {
                     node_id,
                     is_case_sensitive,
                     path: path.clone(),
+                    accessor,
                 });
+                if is_new {
+                    external_objects.push((object, node_id));
+                }
             }
             for (name, property) in object.snapshot_properties() {
                 let value = property.data();
@@ -163,13 +171,35 @@ impl<'gc> GlobalEnv<'gc> {
                     visit(
                         child,
                         path,
+                        None,
                         is_case_sensitive,
                         graph,
                         visited,
                         seen_callables,
                         bindings,
+                        external_objects,
                     )?;
                     path.pop();
+                }
+                for (accessor, child) in [
+                    (ExternalCallableAccessor::Getter, property.getter()),
+                    (ExternalCallableAccessor::Setter, property.setter()),
+                ] {
+                    if let Some(child) = child {
+                        path.push(SnapshotString::from_wstr(name.as_wstr()));
+                        visit(
+                            child,
+                            path,
+                            Some(accessor),
+                            is_case_sensitive,
+                            graph,
+                            visited,
+                            seen_callables,
+                            bindings,
+                            external_objects,
+                        )?;
+                        path.pop();
+                    }
                 }
             }
             Ok(())
@@ -186,13 +216,21 @@ impl<'gc> GlobalEnv<'gc> {
                 visit(
                     object,
                     &mut path,
+                    None,
                     is_case_sensitive,
                     graph,
                     &mut visited,
                     &mut seen_callables,
                     &mut bindings,
+                    &mut external_objects,
                 )?;
             }
+        }
+        // All native function identities are now interned, so serializing a
+        // callable's own properties can safely encounter cycles or references
+        // to another native function node later in the same global graph.
+        for (object, node_id) in external_objects {
+            object.snapshot_external_callable(mc, graph, node_id)?;
         }
         Ok(bindings)
     }
@@ -758,10 +796,10 @@ impl Avm1RuntimeSnapshot {
     ) -> Result<Self, PlayerStateGraphError> {
         let mut external_callable_bindings = avm1
             .env_case_sensitive
-            .snapshot_external_callables(true, graph)?;
+            .snapshot_external_callables(mc, true, graph)?;
         external_callable_bindings.extend(
             avm1.env_case_insensitive
-                .snapshot_external_callables(false, graph)?,
+                .snapshot_external_callables(mc, false, graph)?,
         );
         Ok(Self {
             stack: avm1
@@ -844,7 +882,12 @@ impl Avm1RuntimeSnapshot {
             } else {
                 case_insensitive_globals
             };
-            for segment in &binding.path {
+            let data_path_len = binding
+                .path
+                .len()
+                .checked_sub(usize::from(binding.accessor.is_some()))
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            for segment in &binding.path[..data_path_len] {
                 let name = AvmString::new(
                     mc,
                     segment
@@ -861,6 +904,29 @@ impl Avm1RuntimeSnapshot {
                         _ => None,
                     })
                     .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            }
+            if let Some(accessor) = binding.accessor {
+                let segment = binding
+                    .path
+                    .last()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let name = AvmString::new(
+                    mc,
+                    segment
+                        .to_wstring()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                );
+                let property = source
+                    .snapshot_properties()
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == name)
+                    .map(|(_, property)| property)
+                    .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                source = match accessor {
+                    ExternalCallableAccessor::Getter => property.getter(),
+                    ExternalCallableAccessor::Setter => property.setter(),
+                }
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
             }
             let placeholder = Object::from_snapshot_node(graph, binding.node_id)?;
             placeholder.rebind_external_callable(mc, source);
@@ -918,12 +984,20 @@ impl Avm1RuntimeSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum ExternalCallableAccessor {
+    Getter,
+    Setter,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct ExternalCallableBindingSnapshot {
     node_id: NodeId,
     is_case_sensitive: bool,
     path: Vec<SnapshotString>,
+    accessor: Option<ExternalCallableAccessor>,
 }
 
 fn find_display_path<'gc>(
