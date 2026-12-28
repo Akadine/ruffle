@@ -5,12 +5,12 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::env;
 use std::collections::HashMap;
+use std::env;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
@@ -49,13 +49,17 @@ impl BitmapHandleImpl for SwBitmapMarker {}
 /// Looks up the stable table key stored in the shape handle marker.
 fn shapeId(shape: &ShapeHandle) -> usize {
     let marker: &dyn Any = &*shape.0;
-    marker.downcast_ref::<SwShapeMarker>().map_or(0, |marker| marker.id)
+    marker
+        .downcast_ref::<SwShapeMarker>()
+        .map_or(0, |marker| marker.id)
 }
 
 /// Looks up the stable table key stored in the bitmap handle marker.
 fn bitmapId(handle: &BitmapHandle) -> usize {
     let marker: &dyn Any = &*handle.0;
-    marker.downcast_ref::<SwBitmapMarker>().map_or(0, |marker| marker.id)
+    marker
+        .downcast_ref::<SwBitmapMarker>()
+        .map_or(0, |marker| marker.id)
 }
 
 struct MaskLayer {
@@ -180,9 +184,7 @@ fn transformChannels(
 }
 
 /// Reads the color transform channels in the format used by Ruffle shaders.
-fn colorTransformChannels(
-    ct: ColorTransform,
-) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
+fn colorTransformChannels(ct: ColorTransform) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
     let mult = ct.mult_rgba_normalized();
     let add = ct.add_rgba_normalized();
     (
@@ -203,7 +205,12 @@ fn colorTransformChannels(
 
 /// Converts normalized RGBA into the premultiplied surface representation.
 fn premultiply(color: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
-    (color.0 * color.3, color.1 * color.3, color.2 * color.3, color.3)
+    (
+        color.0 * color.3,
+        color.1 * color.3,
+        color.2 * color.3,
+        color.3,
+    )
 }
 
 /// Evaluates `find_t` from `render/wgpu/shaders/gradient.wgsl`.
@@ -267,9 +274,8 @@ fn sampleGradient(lookup: &[f64], t: f64) -> (f64, f64, f64, f64) {
     let weight = coordinate - base;
     let near = clampTexel(base, 256);
     let far = clampTexel(base + 1.0, 256);
-    let channel = |index: usize| {
-        lookup[near * 4 + index] * (1.0 - weight) + lookup[far * 4 + index] * weight
-    };
+    let channel =
+        |index: usize| lookup[near * 4 + index] * (1.0 - weight) + lookup[far * 4 + index] * weight;
     (channel(0), channel(1), channel(2), channel(3))
 }
 
@@ -392,8 +398,7 @@ fn gradientSurface(gradient: &Gradient) -> GradientSurface {
         lookup[step * 4] = lerp(convert(a.color.r), convert(b.color.r));
         lookup[step * 4 + 1] = lerp(convert(a.color.g), convert(b.color.g));
         lookup[step * 4 + 2] = lerp(convert(a.color.b), convert(b.color.b));
-        lookup[step * 4 + 3] =
-            lerp(f64::from(a.color.a) / 255.0, f64::from(b.color.a) / 255.0);
+        lookup[step * 4 + 3] = lerp(f64::from(a.color.a) / 255.0, f64::from(b.color.a) / 255.0);
     }
     GradientSurface {
         lookup,
@@ -424,7 +429,10 @@ struct PreparedDraw {
 /// share one style, so the triangle's first vertex is exact. Draws without a per-triangle
 /// list (gradients, bitmaps, emulated lines) keep their single draw color.
 fn solidOf(draw: &PreparedDraw, triangle: usize) -> (f64, f64, f64, f64) {
-    draw.solidColors.get(triangle).copied().unwrap_or(draw.solid)
+    draw.solidColors
+        .get(triangle)
+        .copied()
+        .unwrap_or(draw.solid)
 }
 
 /// Converts one sampled gradient through its shader color transform and premultiplication.
@@ -470,7 +478,12 @@ fn shadeBitmap(
         return (0.0, 0.0, 0.0, 0.0);
     }
     premultiply(transformChannels(
-        (sample.0 / sample.3, sample.1 / sample.3, sample.2 / sample.3, sample.3),
+        (
+            sample.0 / sample.3,
+            sample.1 / sample.3,
+            sample.2 / sample.3,
+            sample.3,
+        ),
         draw.mult,
         draw.add,
     ))
@@ -557,22 +570,14 @@ impl SwBackend {
                     let l1 = -e2 / area;
                     let l2 = -e0 / area;
                     let (u, v) = if draw.pixels.is_some() || draw.gradient.is_some() {
-                        let z = l0 * draw.uvz[i0].2
-                            + l1 * draw.uvz[i1].2
-                            + l2 * draw.uvz[i2].2;
+                        let z = l0 * draw.uvz[i0].2 + l1 * draw.uvz[i1].2 + l2 * draw.uvz[i2].2;
                         if z == 0.0 {
                             uvReject += 1;
                             continue;
                         }
                         (
-                            (l0 * draw.uvz[i0].0
-                                + l1 * draw.uvz[i1].0
-                                + l2 * draw.uvz[i2].0)
-                                / z,
-                            (l0 * draw.uvz[i0].1
-                                + l1 * draw.uvz[i1].1
-                                + l2 * draw.uvz[i2].1)
-                                / z,
+                            (l0 * draw.uvz[i0].0 + l1 * draw.uvz[i1].0 + l2 * draw.uvz[i2].0) / z,
+                            (l0 * draw.uvz[i0].1 + l1 * draw.uvz[i1].1 + l2 * draw.uvz[i2].1) / z,
                         )
                     } else {
                         (0.0, 0.0)
@@ -678,19 +683,26 @@ impl SwBackend {
     /// gradients and its bitmap handles alive. `scale` is the placement's world scale,
     /// which is what makes the reference's stroke floor
     /// (`render/src/tessellator.rs` `width.max(1.0 / scale)`) come out in DEVICE pixels.
-    fn registerShape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource, scale: f32) -> ShapeHandle {
+    fn registerShape(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+        scale: f32,
+    ) -> ShapeHandle {
         let mut tessellator = ShapeTessellator::new();
         let mesh = tessellator.tessellate_shape_with_scale(shape, bitmap_source, scale);
         self.nextId += 1;
         let handle = ShapeHandle(Arc::new(SwShapeMarker { id: self.nextId }));
         let id = shapeId(&handle);
         for (index, gradient) in mesh.gradients.iter().enumerate() {
-            self.gradientSurfaces.insert((id, index), gradientSurface(gradient));
+            self.gradientSurfaces
+                .insert((id, index), gradientSurface(gradient));
         }
         for draw in &mesh.draws {
             if let DrawType::Bitmap(bitmap) = &draw.draw_type {
                 if let Some(handle) = bitmap_source.bitmap_handle(bitmap.bitmap_id, self) {
-                    self.bitmapById.insert((id, bitmap.bitmap_id), bitmapId(&handle));
+                    self.bitmapById
+                        .insert((id, bitmap.bitmap_id), bitmapId(&handle));
                     self.bitmapKeepAlive.push(handle);
                 }
             }
@@ -794,15 +806,10 @@ impl RenderBackend for SwBackend {
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
         self.dimensions = dimensions;
         let (samplesX, samplesY) = sampleDimensions(self.quality);
-        self.frame
-            .resize(
-                dimensions.width as usize
-                    * samplesX
-                    * dimensions.height as usize
-                    * samplesY
-                    * 4,
-                0.0,
-            );
+        self.frame.resize(
+            dimensions.width as usize * samplesX * dimensions.height as usize * samplesY * 4,
+            0.0,
+        );
         self.maskStack.clear();
     }
 
@@ -896,7 +903,11 @@ impl RenderBackend for SwBackend {
         let id = bitmapId(&handle);
         self.bitmapPixels.insert(
             id,
-            (width.get(), height.get(), vec![0; (width.get() * height.get()) as usize * 4]),
+            (
+                width.get(),
+                height.get(),
+                vec![0; (width.get() * height.get()) as usize * 4],
+            ),
         );
         self.bitmapKeepAlive.push(handle.clone());
         Ok(handle)
@@ -1011,7 +1022,9 @@ impl RenderBackend for SwBackend {
         _shader: PixelBenderShader,
     ) -> Result<PixelBenderShaderHandle, Error> {
         self.unsupported += 1;
-        Err(Error::Unimplemented("Pixel Bender shader compilation".into()))
+        Err(Error::Unimplemented(
+            "Pixel Bender shader compilation".into(),
+        ))
     }
 
     /// Counts and reports unsupported Pixel Bender execution.
@@ -1060,12 +1073,7 @@ impl CommandHandler for SwBackend {
         let rw = region.width();
         let rh = region.height();
         let (mult, add) = colorTransformChannels(transform.color_transform);
-        let corners = [
-            (0.0, 0.0),
-            (1.0, 0.0),
-            (1.0, 1.0),
-            (0.0, 1.0),
-        ];
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
         let corners = corners.map(|(x, y)| {
             (
                 f64::from(matrix.a) * f64::from(rw) * x
@@ -1090,17 +1098,13 @@ impl CommandHandler for SwBackend {
         };
         let matrix = transform.matrix * Matrix::scale(width as f32, height as f32);
         let (mult, add) = colorTransformChannels(transform.color_transform);
-        let corners = [
-            (0.0, 0.0),
-            (1.0, 0.0),
-            (1.0, 1.0),
-            (0.0, 1.0),
-        ]
-        .map(|(u, v)| {
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| {
             (
-                f64::from(matrix.a) * f64::from(u) + f64::from(matrix.c) * f64::from(v)
+                f64::from(matrix.a) * f64::from(u)
+                    + f64::from(matrix.c) * f64::from(v)
                     + matrix.tx.to_pixels(),
-                f64::from(matrix.b) * f64::from(u) + f64::from(matrix.d) * f64::from(v)
+                f64::from(matrix.b) * f64::from(u)
+                    + f64::from(matrix.d) * f64::from(v)
                     + matrix.ty.to_pixels(),
                 u,
                 v,
@@ -1147,14 +1151,25 @@ impl CommandHandler for SwBackend {
                 if colors.len() > 0 {
                     colors.push(';');
                 }
-                let base = draw.vertices.first().map_or(Color { r: 0, g: 0, b: 0, a: 0 }, |vertex| vertex.color);
+                let base = draw.vertices.first().map_or(
+                    Color {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 0,
+                    },
+                    |vertex| vertex.color,
+                );
                 colors.push_str(&format!("{}, {}, {},{}", base.r, base.g, base.b, base.a));
             }
             eprintln!(
                 "[swbackend.shape] id={} draws={} tris={} types={} colors={} ct={:.3},{:.3},{:.3}+{:.3},{:.3},{:.3} bbox=({:.0},{:.0})..({:.0},{:.0})",
                 id,
                 mesh.draws.len(),
-                mesh.draws.iter().map(|draw| draw.indices.len() / 3).fold(0usize, | total, count| total + count),
+                mesh.draws
+                    .iter()
+                    .map(|draw| draw.indices.len() / 3)
+                    .fold(0usize, |total, count| total + count),
                 types,
                 colors,
                 mult.0,
@@ -1191,20 +1206,24 @@ impl CommandHandler for SwBackend {
             // A solid draw's triangles share one style, so that style's first vertex is
             // its exact color; gradient and bitmap draws still shade per sample.
             let solidColors: Vec<(f64, f64, f64, f64)> = match &draw.draw_type {
-                DrawType::Color =>
-                    indices
-                        .chunks_exact(3)
-                        .map(|triangle| premultiply(transformChannels(
-                            rgbaOf(draw.vertices
-                                .get(triangle[0] as usize)
-                                .map_or(
-                                    Color { r: 0, g: 0, b: 0, a: 0 },
-                                    |vertex| vertex.color,
-                                )),
+                DrawType::Color => indices
+                    .chunks_exact(3)
+                    .map(|triangle| {
+                        premultiply(transformChannels(
+                            rgbaOf(draw.vertices.get(triangle[0] as usize).map_or(
+                                Color {
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                    a: 0,
+                                },
+                                |vertex| vertex.color,
+                            )),
                             mult,
                             add,
-                        )))
-                        .collect(),
+                        ))
+                    })
+                    .collect(),
                 _ => Vec::new(),
             };
             let (uvz, solid, gradient, pixels, smoothed, repeating) = match &draw.draw_type {
@@ -1212,7 +1231,12 @@ impl CommandHandler for SwBackend {
                     Vec::new(),
                     premultiply(transformChannels(
                         rgbaOf(draw.vertices.first().map_or(
-                            Color { r: 0, g: 0, b: 0, a: 0 },
+                            Color {
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                                a: 0,
+                            },
                             |vertex| vertex.color,
                         )),
                         mult,
@@ -1307,10 +1331,21 @@ impl CommandHandler for SwBackend {
                     maxX = maxX.max(x);
                     maxY = maxY.max(y);
                 }
-                let uvText = draw.uvz.iter()
+                let uvText = draw
+                    .uvz
+                    .iter()
                     .map(|point| {
                         let (u, v, w) = *point;
-                    [ "(", &(u * 1000.0).round().to_string(), ",", &(v * 1000.0).round().to_string(), ",", &(w * 1000.0).round().to_string(), ")" ].join("")
+                        [
+                            "(",
+                            &(u * 1000.0).round().to_string(),
+                            ",",
+                            &(v * 1000.0).round().to_string(),
+                            ",",
+                            &(w * 1000.0).round().to_string(),
+                            ")",
+                        ]
+                        .join("")
                     })
                     .collect::<Vec<String>>()
                     .join(" ");
@@ -1347,8 +1382,7 @@ impl CommandHandler for SwBackend {
             let coverage = mask[offset + 3];
             let alpha = maskee[offset + 3] * coverage;
             let inverse = 1.0 - alpha;
-            self.frame[offset] =
-                maskee[offset] * coverage + self.frame[offset] * inverse;
+            self.frame[offset] = maskee[offset] * coverage + self.frame[offset] * inverse;
             self.frame[offset + 1] =
                 maskee[offset + 1] * coverage + self.frame[offset + 1] * inverse;
             self.frame[offset + 2] =
@@ -1360,13 +1394,7 @@ impl CommandHandler for SwBackend {
     /// Rasterizes the unit rectangle used by the WGPU rectangle command.
     fn draw_rect(&mut self, color: Color, matrix: Matrix) {
         let solid = premultiply(rgbaOf(color));
-        let corners = [
-            (0.0, 0.0),
-            (1.0, 0.0),
-            (1.0, 1.0),
-            (0.0, 1.0),
-        ]
-        .map(|(x, y)| {
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(x, y)| {
             (
                 f64::from(matrix.a) * x + f64::from(matrix.c) * y + matrix.tx.to_pixels(),
                 f64::from(matrix.b) * x + f64::from(matrix.d) * y + matrix.ty.to_pixels(),
@@ -1376,7 +1404,10 @@ impl CommandHandler for SwBackend {
         });
         for triangle in [[0usize, 1usize, 2usize], [0usize, 2usize, 3usize]] {
             self.paintPrepared(PreparedDraw {
-                xy: triangle.iter().map(|index| (corners[*index].0, corners[*index].1)).collect(),
+                xy: triangle
+                    .iter()
+                    .map(|index| (corners[*index].0, corners[*index].1))
+                    .collect(),
                 uvz: vec![(0.0, 0.0, 1.0); 3],
                 indices: vec![0, 1, 2],
                 solid,
@@ -1408,10 +1439,8 @@ impl CommandHandler for SwBackend {
     /// Begins collecting alpha coverage for a new mask as in `render/wgpu/src/surface/commands.rs`.
     fn push_mask(&mut self) {
         let (samplesX, samplesY) = sampleDimensions(self.quality);
-        let count = self.dimensions.width as usize
-            * samplesX
-            * self.dimensions.height as usize
-            * samplesY;
+        let count =
+            self.dimensions.width as usize * samplesX * self.dimensions.height as usize * samplesY;
         self.maskStack.push(MaskLayer {
             pixels: vec![0.0; count],
             collecting: true,
@@ -1493,10 +1522,18 @@ fn blendChannel(mode: BlendMode, src: f64, dst: f64) -> f64 {
         BlendMode::Darken => src.min(dst),
         BlendMode::Difference => (dst - src).abs(),
         BlendMode::Overlay => {
-            if dst <= 0.5 { 2.0 * src * dst } else { 1.0 - 2.0 * (1.0 - dst) * (1.0 - src) }
+            if dst <= 0.5 {
+                2.0 * src * dst
+            } else {
+                1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
+            }
         }
         BlendMode::HardLight => {
-            if src <= 0.5 { 2.0 * src * dst } else { 1.0 - 2.0 * (1.0 - dst) * (1.0 - src) }
+            if src <= 0.5 {
+                2.0 * src * dst
+            } else {
+                1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
+            }
         }
         BlendMode::Invert => 1.0 - dst,
         _ => src,
@@ -1551,15 +1588,9 @@ fn compositePixel(
             let dg = dst.1 / da;
             let db = dst.2 / da;
             (
-                src.0 * (1.0 - da)
-                    + dst.0 * (1.0 - sa)
-                    + sa * da * blendChannel(mode, sr, dr),
-                src.1 * (1.0 - da)
-                    + dst.1 * (1.0 - sa)
-                    + sa * da * blendChannel(mode, sg, dg),
-                src.2 * (1.0 - da)
-                    + dst.2 * (1.0 - sa)
-                    + sa * da * blendChannel(mode, sb, db),
+                src.0 * (1.0 - da) + dst.0 * (1.0 - sa) + sa * da * blendChannel(mode, sr, dr),
+                src.1 * (1.0 - da) + dst.1 * (1.0 - sa) + sa * da * blendChannel(mode, sg, dg),
+                src.2 * (1.0 - da) + dst.2 * (1.0 - sa) + sa * da * blendChannel(mode, sb, db),
                 sa + da * (1.0 - sa),
             )
         }
@@ -1618,6 +1649,10 @@ mod tests {
         let low = triangleFrame(StageQuality::Low);
         let high = triangleFrame(StageQuality::High);
         assert_ne!(low, high);
-        assert!(high[54..].iter().any(|channel| *channel > 0 && *channel < 255));
+        assert!(
+            high[54..]
+                .iter()
+                .any(|channel| *channel > 0 && *channel < 255)
+        );
     }
 }
