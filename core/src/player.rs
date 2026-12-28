@@ -3372,10 +3372,22 @@ mod player_state_tests {
             let movie_data = archive.restore_swf_movie_data(movie_id).unwrap();
             let movie = crate::tag_utils::SwfMovie::new(context.gc(), movie_data);
             let mut activation = Avm2Activation::from_nothing(context);
+            let loader_display =
+                crate::display_object::LoaderDisplay::empty(&mut activation, movie);
+            let loader_stage_object = crate::avm2::object::StageObject::for_display_object(
+                activation.gc(),
+                loader_display.into(),
+                activation.avm2().classes().loader,
+            );
+            crate::display_object::TDisplayObject::set_object2(
+                loader_display,
+                activation.context,
+                loader_stage_object,
+            );
             let cold_loader_info = crate::avm2::object::LoaderInfoObject::not_yet_loaded(
                 &mut activation,
                 movie,
-                None,
+                Some(loader_stage_object),
                 None,
                 false,
             )
@@ -3383,6 +3395,20 @@ mod player_state_tests {
             drop(activation);
             let cold_target =
                 crate::loader::reconstruct_load_bytes_target(context, movie, cold_loader_info);
+            assert!(crate::loader::attach_load_bytes_target(
+                context,
+                cold_loader_info,
+                cold_target.into(),
+            ));
+            assert!(DisplayObject::ptr_eq(
+                loader_stage_object
+                    .display_object()
+                    .as_container()
+                    .unwrap()
+                    .child_by_index(0)
+                    .expect("restored LoaderDisplay should own the dynamic root"),
+                cold_target.into(),
+            ));
             let source_target = context
                 .post_frame_callbacks
                 .first()
