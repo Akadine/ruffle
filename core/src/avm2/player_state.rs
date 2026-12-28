@@ -26,6 +26,7 @@ use std::collections::HashMap;
 const SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.script_object.v1";
 const ARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.array_object.v1";
 const FUNCTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.function_object.v1";
+const CUSTOM_SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.custom_script_object.v1";
 
 /// Serializable AVM2 closure environment, including its target domain ID.
 #[derive(Clone, Debug, PartialEq)]
@@ -279,6 +280,99 @@ fn snapshot_function_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_custom_script_object<'gc>(
+    object: ScriptObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let base = object.base();
+    let class = base.instance_class();
+    let class_index = class
+        .abc_class_index()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let unit = class
+        .translation_unit()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let unit_id = context
+        .avm2
+        .translation_unit_id(context.gc_context, unit)
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let class_object = class
+        .class_object()
+        .filter(|class_object| class_object.inner_class_definition() == class)
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let (id, is_new) = graph.begin_node(object.0, CUSTOM_SCRIPT_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in ScriptObjectWrapper(object.0).values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+
+    let base_prototype = object.base().proto();
+    let base_prototype_is_default =
+        base_prototype.is_some_and(|proto| Object::ptr_eq(proto, class_object.prototype()));
+    let base_prototype = if base_prototype_is_default {
+        None
+    } else if let Some(proto) = base_prototype {
+        let child = snapshot_object_root(proto, context, graph)?;
+        strong_refs.push(child);
+        Some(child)
+    } else {
+        None
+    };
+
+    let mut slots = Vec::new();
+    for slot_id in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(slot_id), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":slot_id,
+            "value":value.to_json_value(),
+        }));
+    }
+
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"custom_script_object",
+            "class":{"unit_id":unit_id,"class_index":class_index},
+            "properties":properties,
+            "base_prototype_is_default":base_prototype_is_default,
+            "base_prototype":base_prototype.map(|prototype| prototype.get()),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 #[derive(Clone)]
 pub(crate) struct Avm2ObjectHandle {
     root: DynamicRoot<Rootable![ScriptObjectData<'_>]>,
@@ -480,6 +574,13 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                     unsafe { graph.resolve_typed::<ScriptObjectData>(id, SCRIPT_OBJECT_TYPE_TAG)? };
                 Ok(Object::ScriptObject(ScriptObject(object)))
             }
+            Some(CUSTOM_SCRIPT_OBJECT_TYPE_TAG) => {
+                // SAFETY: the custom-object tag also allocates ScriptObjectData.
+                let object = unsafe {
+                    graph.resolve_typed::<ScriptObjectData>(id, CUSTOM_SCRIPT_OBJECT_TYPE_TAG)?
+                };
+                Ok(Object::ScriptObject(ScriptObject(object)))
+            }
             Some(ARRAY_OBJECT_TYPE_TAG) => Ok(Object::ArrayObject(
                 ArrayObject::from_snapshot_shell(graph.get_erased(id)?),
             )),
@@ -580,6 +681,163 @@ fn restore_script_properties<'gc>(
         values.set_enumerable(&key, enumerable);
     }
     Ok(())
+}
+
+fn class_key_from_json(
+    value: &serde_json::Value,
+) -> Result<ClassSnapshotKey, PlayerStateRestoreError> {
+    Ok(ClassSnapshotKey {
+        unit_id: value["unit_id"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        class_index: value["class_index"]
+            .as_u64()
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+    })
+}
+
+fn resolve_class_snapshot_key<'gc>(
+    context: &mut UpdateContext<'gc>,
+    key: ClassSnapshotKey,
+) -> Result<ClassObject<'gc>, PlayerStateRestoreError> {
+    let unit = context
+        .avm2
+        .translation_unit_by_id(context.gc_context, key.unit_id)
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let domain = unit.domain();
+    let mut activation = Activation::from_domain(context, domain);
+    activation.set_outer(ScopeChain::new(domain));
+    let class = unit
+        .load_class(key.class_index, &mut activation)
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+    let class_object = class
+        .class_object()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let class_definition = class_object.inner_class_definition();
+    if class_definition.abc_class_index() != Some(key.class_index)
+        || context.avm2.translation_unit_id(
+            context.gc_context,
+            class_definition
+                .translation_unit()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        ) != Some(key.unit_id)
+    {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    Ok(class_object)
+}
+
+/// Two-phase codec for instances whose ScriptObjectData layout comes from an
+/// ABC class. Target classes are loaded before shells, so slot tables and
+/// inherited vtables are available during allocation and edge filling.
+struct Avm2CustomScriptObjectNodeCodec<'gc> {
+    classes: HashMap<ClassSnapshotKey, ClassObject<'gc>>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm2CustomScriptObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        CUSTOM_SCRIPT_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("custom_script_object") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let class_key = class_key_from_json(&payload["class"])?;
+        let class_object = self
+            .classes
+            .get(&class_key)
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(Gc::erase(Gc::new(mc, ScriptObjectData::new(class_object))))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty()
+            || record.payload["kind"].as_str() != Some("custom_script_object")
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let class_key = class_key_from_json(&record.payload["class"])?;
+        let class_object = self
+            .classes
+            .get(&class_key)
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        // SAFETY: this codec's tag allocates ScriptObjectData shells.
+        let base = ScriptObjectWrapper(unsafe { Gc::cast(shell) });
+        if base.instance_class() != class_object.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            base.0,
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+
+        let base_prototype_is_default = record.payload["base_prototype_is_default"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base_prototype = if record.payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = record.payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+        if base_prototype_is_default {
+            if base_prototype.is_some() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            base.set_proto_option(mc, base_prototype);
+        }
+
+        let encoded_slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if encoded_slots.len() != base.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (slot_id, encoded_slot) in encoded_slots.iter().enumerate() {
+            if encoded_slot["index"].as_u64() != Some(slot_id as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&encoded_slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            base.set_slot(
+                slot_id,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
 }
 
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm2FunctionObjectNodeCodec<'gc> {
@@ -896,6 +1154,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
     let function_class = context.avm2.classes().function;
     let mut methods = HashMap::new();
     let mut superclasses = HashMap::new();
+    let mut custom_classes = HashMap::new();
     for record in archive
         .nodes
         .iter()
@@ -925,41 +1184,22 @@ pub(crate) fn player_state_node_codecs<'gc>(
         methods.insert(method_key, method);
 
         if !record.payload["bound_superclass"].is_null() {
-            let class_key = ClassSnapshotKey {
-                unit_id: record.payload["bound_superclass"]["unit_id"]
-                    .as_u64()
-                    .and_then(|id| u32::try_from(id).ok())
-                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
-                class_index: record.payload["bound_superclass"]["class_index"]
-                    .as_u64()
-                    .and_then(|index| u32::try_from(index).ok())
-                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
-            };
-            let unit = context
-                .avm2
-                .translation_unit_by_id(context.gc_context, class_key.unit_id)
-                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-            let domain = unit.domain();
-            let mut activation = Activation::from_domain(context, domain);
-            activation.set_outer(ScopeChain::new(domain));
-            let class = unit
-                .load_class(class_key.class_index, &mut activation)
-                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
-            let class_object = class
-                .class_object()
-                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-            let class_definition = class_object.inner_class_definition();
-            if class_definition.abc_class_index() != Some(class_key.class_index)
-                || context.avm2.translation_unit_id(
-                    context.gc_context,
-                    class_definition
-                        .translation_unit()
-                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
-                ) != Some(class_key.unit_id)
-            {
-                return Err(PlayerStateRestoreError::InvalidNodeData);
-            }
-            superclasses.insert(record.id.get(), class_object);
+            let class_key = class_key_from_json(&record.payload["bound_superclass"])?;
+            superclasses.insert(
+                record.id.get(),
+                resolve_class_snapshot_key(context, class_key)?,
+            );
+        }
+    }
+
+    for record in archive
+        .nodes
+        .iter()
+        .filter(|node| node.type_tag == CUSTOM_SCRIPT_OBJECT_TYPE_TAG)
+    {
+        let class_key = class_key_from_json(&record.payload["class"])?;
+        if !custom_classes.contains_key(&class_key) {
+            custom_classes.insert(class_key, resolve_class_snapshot_key(context, class_key)?);
         }
     }
 
@@ -983,6 +1223,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
             object_class,
             array_class,
             array: true,
+        }),
+        Box::new(Avm2CustomScriptObjectNodeCodec {
+            classes: custom_classes,
         }),
         Box::new(Avm2FunctionObjectNodeCodec {
             function_class,
@@ -1010,6 +1253,17 @@ pub(crate) fn snapshot_object_root<'gc>(
             array: true,
         }
         .object_node(object, context, graph)
+    } else if let Object::ScriptObject(script_object) = object {
+        if script_object.base().instance_class() == classes.object.inner_class_definition() {
+            Avm2ObjectNodeCodec {
+                object_class: classes.object,
+                array_class: classes.array,
+                array: false,
+            }
+            .object_node(object, context, graph)
+        } else {
+            snapshot_custom_script_object(script_object, context, graph)
+        }
     } else {
         Avm2ObjectNodeCodec {
             object_class: classes.object,
