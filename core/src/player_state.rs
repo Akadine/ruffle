@@ -423,7 +423,7 @@ pub enum LoaderInfoContentType {
 }
 
 /// Intrinsic LoaderInfo state, not including its AVM object or display roots.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LoaderInfoArchiveRecord {
     /// Owning LoadManager entry.
@@ -436,6 +436,9 @@ pub struct LoaderInfoArchiveRecord {
     pub is_stage: bool,
     /// Whether a root display object is currently associated.
     pub has_display_root: bool,
+    /// Stable structural identity for an associated display root, if present.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub target_display_path: Option<DisplayObjectPathSnapshot>,
     /// Whether LoaderInfo is attached to a Loader object.
     pub has_loader: bool,
     /// Whether the init event was fired.
@@ -465,7 +468,7 @@ pub enum LoaderCallbackArchiveKind {
 
 /// Serializable post-frame callback metadata. A missing display root means the
 /// callback can be inspected but is not yet safe to cold-restore.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LoaderCallbackArchiveRecord {
     /// Callback action to resume.
@@ -478,6 +481,59 @@ pub struct LoaderCallbackArchiveRecord {
     pub redirected: bool,
     /// Restored AVM2 display-object node for callback data, when available.
     pub display_root: Option<NodeId>,
+    /// Stable structural identity for callback data until display nodes have IDs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub display_path: Option<DisplayObjectPathSnapshot>,
+}
+
+/// Anchor used by a structural display-object path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum DisplayObjectPathAnchor {
+    /// Resolve segments from the Player's Stage display root.
+    Stage,
+    /// Path starts at the highest detached ancestor in the serialized subtree.
+    DetachedRoot,
+}
+
+/// Display-object class discriminator used to validate path traversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum DisplayObjectPathKind {
+    MovieClip,
+    LoaderDisplay,
+    Bitmap,
+    Button,
+    Text,
+    TextLine,
+    Graphic,
+    MorphShape,
+    Video,
+    Other,
+}
+
+/// One depth/name component in a stable display-tree path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DisplayObjectPathSegment {
+    /// Placement depth within the containing display object.
+    pub depth: i32,
+    /// Optional instance name, preserving exact Flash string code units.
+    pub name: Option<SnapshotString>,
+    /// Kind discriminator used to reject an incorrectly rebound path.
+    pub kind: DisplayObjectPathKind,
+}
+
+/// Structural display identity for a pending Loader target/callback root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DisplayObjectPathSnapshot {
+    /// Root from which child depth traversal begins.
+    pub anchor: DisplayObjectPathAnchor,
+    /// Ordered from the anchor's immediate child to the target object.
+    pub segments: Vec<DisplayObjectPathSegment>,
 }
 
 impl PlayerStateArchive {
@@ -595,6 +651,7 @@ impl PlayerStateArchive {
         if self.loader_infos.iter().any(|info| {
             !loader_handles.contains(&info.handle)
                 || !loader_info_handles.insert(info.handle)
+                || info.has_display_root != info.target_display_path.is_some()
                 || info
                     .movie_data
                     .is_some_and(|id| id.0 as usize >= self.swf_movies.len())

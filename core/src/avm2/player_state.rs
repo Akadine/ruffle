@@ -1545,7 +1545,8 @@ fn snapshot_loader_info<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
-    if info.loader().is_some() {
+    let owner_loader_handle = context.load_manager.handle_for_loader_info(info);
+    if info.loader().is_some() && owner_loader_handle.is_none() {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
     let (movie, is_stage) = match info.loader_stream() {
@@ -1608,6 +1609,7 @@ fn snapshot_loader_info<'gc>(
             "kind":"loader_info",
             "movie_data":movie_data.get(),
             "is_stage":is_stage,
+            "owner_loader_handle":owner_loader_handle,
             "stream_kind":"not_yet_loaded",
             "has_display_root":false,
             "has_loader":false,
@@ -1653,8 +1655,10 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
             .movies
             .get(movie_id)
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let owner_loader_handle = serde_json::from_value(payload["owner_loader_handle"].clone())
+            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
         Ok(Gc::erase(
-            LoaderInfoObject::snapshot_shell(mc, self.class, movie).0,
+            LoaderInfoObject::snapshot_shell(mc, self.class, movie, owner_loader_handle).0,
         ))
     }
 
@@ -1681,6 +1685,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
             .movies
             .get(movie_id)
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let owner_loader_handle =
+            serde_json::from_value(record.payload["owner_loader_handle"].clone())
+                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
         let is_stage = record.payload["is_stage"]
             .as_bool()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
@@ -1758,6 +1765,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
             content_type,
             expose_content,
             errored,
+            owner_loader_handle,
         );
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);

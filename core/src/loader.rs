@@ -34,8 +34,10 @@ use crate::events::ClipEvent;
 use crate::limits::ExecutionLimit;
 use crate::player::{Player, PostFrameCallback, PostFrameCallbackKind};
 use crate::player_state::{
-    LoaderInfoArchiveRecord, LoaderInfoContentType, LoaderInfoStreamKind, MovieLoaderArchiveRecord,
-    MovieLoaderArchiveStatus, MovieLoaderVmKind, PlayerStateArchive, PlayerStateArchiveError,
+    DisplayObjectPathAnchor, DisplayObjectPathKind, DisplayObjectPathSegment,
+    DisplayObjectPathSnapshot, LoaderInfoArchiveRecord, LoaderInfoContentType,
+    LoaderInfoStreamKind, MovieLoaderArchiveRecord, MovieLoaderArchiveStatus, MovieLoaderVmKind,
+    PlayerStateArchive, PlayerStateArchiveError, SnapshotString,
 };
 use crate::streams::{NetStream, NetStreamHandle};
 use crate::string::{AvmString, StringContext};
@@ -43,7 +45,7 @@ use crate::tag_utils::{SwfMovie, SwfMovieData};
 use crate::vminterface::Instantiator;
 use chardetng::EncodingDetector;
 use encoding_rs::{UTF_8, WINDOWS_1252};
-use gc_arena::Collect;
+use gc_arena::{Collect, Gc};
 use indexmap::IndexMap;
 use ruffle_common::tag_utils::LoadBytesInfo;
 use ruffle_macros::istr;
@@ -259,6 +261,47 @@ impl From<crate::avm1::Error<'_>> for Error {
 #[collect(no_drop)]
 pub struct LoadManager<'gc>(SlotMap<LoaderHandle, MovieLoader<'gc>>);
 
+/// Capture a display object by its ancestor/depth/name route, without retaining
+/// a process-local GC pointer or renderer identity.
+pub(crate) fn snapshot_display_object_path(
+    display_object: DisplayObject<'_>,
+) -> DisplayObjectPathSnapshot {
+    let mut segments = Vec::new();
+    let mut current = Some(display_object);
+    let anchor = loop {
+        let Some(object) = current else {
+            break DisplayObjectPathAnchor::DetachedRoot;
+        };
+        if matches!(object, DisplayObject::Stage(_)) {
+            break DisplayObjectPathAnchor::Stage;
+        }
+        let kind = match object {
+            DisplayObject::MovieClip(_) => DisplayObjectPathKind::MovieClip,
+            DisplayObject::LoaderDisplay(_) => DisplayObjectPathKind::LoaderDisplay,
+            DisplayObject::Bitmap(_) => DisplayObjectPathKind::Bitmap,
+            DisplayObject::Avm1Button(_) | DisplayObject::Avm2Button(_) => {
+                DisplayObjectPathKind::Button
+            }
+            DisplayObject::EditText(_) | DisplayObject::Text(_) => DisplayObjectPathKind::Text,
+            DisplayObject::TextLine(_) => DisplayObjectPathKind::TextLine,
+            DisplayObject::Graphic(_) => DisplayObjectPathKind::Graphic,
+            DisplayObject::MorphShape(_) => DisplayObjectPathKind::MorphShape,
+            DisplayObject::Video(_) => DisplayObjectPathKind::Video,
+            DisplayObject::Stage(_) => unreachable!(),
+        };
+        segments.push(DisplayObjectPathSegment {
+            depth: object.depth(),
+            name: object
+                .name()
+                .map(|name| SnapshotString::from_wstr(name.as_wstr())),
+            kind,
+        });
+        current = object.parent();
+    };
+    segments.reverse();
+    DisplayObjectPathSnapshot { anchor, segments }
+}
+
 impl<'gc> LoadManager<'gc> {
     /// Construct a new `LoadManager`.
     pub fn new() -> Self {
@@ -268,6 +311,20 @@ impl<'gc> LoadManager<'gc> {
     /// Whether any asynchronous or deferred load state is retained by this Player.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Find the stable manager key which owns an AVM2 LoaderInfo object.
+    pub fn handle_for_loader_info(&self, info: LoaderInfoObject<'gc>) -> Option<LoaderHandle> {
+        self.0
+            .iter()
+            .find_map(|(handle, loader)| match loader.vm_data {
+                MovieLoaderVMData::Avm2 { loader_info, .. }
+                    if Gc::ptr_eq(loader_info.0, info.0) =>
+                {
+                    Some(handle)
+                }
+                _ => None,
+            })
     }
 
     /// Append stable loader identities and any parsed movie payloads to a
@@ -335,6 +392,12 @@ impl<'gc> LoadManager<'gc> {
                     stream_kind,
                     is_stage,
                     has_display_root,
+                    target_display_path: match stream {
+                        LoaderStream::NotYetLoaded(_, root, _) => {
+                            root.map(snapshot_display_object_path)
+                        }
+                        LoaderStream::Swf(_, root) => Some(snapshot_display_object_path(root)),
+                    },
                     has_loader: loader_info.loader().is_some(),
                     init_event_fired: loader_info.init_event_fired(),
                     complete_event_fired: loader_info.complete_event_fired(),
@@ -514,6 +577,14 @@ impl<'gc> LoadManager<'gc> {
                 ))),
             }
         })
+    }
+
+    /// Return the AVM2 LoaderInfo object associated with a stable manager key.
+    pub fn avm2_loader_info(&self, handle: LoaderHandle) -> Option<LoaderInfoObject<'gc>> {
+        match self.0.get(handle)?.vm_data {
+            MovieLoaderVMData::Avm2 { loader_info, .. } => Some(loader_info),
+            MovieLoaderVMData::Avm1 { .. } => None,
+        }
     }
 
     /// Kick off a movie clip load.

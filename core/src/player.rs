@@ -297,6 +297,7 @@ impl PostFrameCallbackKind {
     pub(crate) fn archive_record(
         self,
         display_root: Option<NodeId>,
+        display_path: Option<crate::player_state::DisplayObjectPathSnapshot>,
     ) -> crate::player_state::LoaderCallbackArchiveRecord {
         let (kind, handle, status, redirected) = match self {
             Self::LoaderMovieComplete {
@@ -336,6 +337,7 @@ impl PostFrameCallbackKind {
             status,
             redirected,
             display_root,
+            display_path,
         }
     }
 }
@@ -3297,6 +3299,19 @@ mod player_state_tests {
         });
         archive.root_nodes.push(root);
         let callback_kind = player.mutate_with_update_context(|context| {
+            let callback_kind = context.post_frame_callbacks.first().unwrap().kind;
+            let handle = match callback_kind {
+                PostFrameCallbackKind::LoaderMovieComplete { handle, .. } => handle,
+                other => panic!("unexpected loadBytes callback: {other:?}"),
+            };
+            let loader_info = context
+                .load_manager
+                .avm2_loader_info(handle)
+                .expect("loadBytes should use the AVM2 LoaderInfo path");
+            assert_eq!(
+                context.load_manager.handle_for_loader_info(loader_info),
+                Some(handle)
+            );
             context
                 .load_manager
                 .append_snapshot_records(&mut archive)
@@ -3304,10 +3319,13 @@ mod player_state_tests {
             assert!(!context.load_manager.is_empty());
             for callback in context.post_frame_callbacks.iter() {
                 archive
-                    .add_loader_callback(callback.kind.archive_record(None))
+                    .add_loader_callback(callback.kind.archive_record(
+                        None,
+                        Some(crate::loader::snapshot_display_object_path(callback.data)),
+                    ))
                     .unwrap();
             }
-            context.post_frame_callbacks.first().unwrap().kind
+            callback_kind
         });
         assert_eq!(archive.loader_callbacks.len(), 1);
         assert!(!archive.loader_infos.is_empty());
@@ -3333,7 +3351,7 @@ mod player_state_tests {
         let movie_id = loader
             .movie_data
             .expect("loadBytes SWF has parsed movie data");
-        let loader_info = *archive
+        let loader_info = archive
             .loader_infos
             .iter()
             .find(|info| info.handle == loader.handle)
@@ -3346,6 +3364,12 @@ mod player_state_tests {
         );
         assert!(loader_info.has_loader);
         assert!(loader_info.has_display_root);
+        assert!(
+            loader_info
+                .target_display_path
+                .as_ref()
+                .is_some_and(|path| !path.segments.is_empty())
+        );
         assert_eq!(
             loader_info.content_type,
             crate::player_state::LoaderInfoContentType::Swf
@@ -3362,12 +3386,17 @@ mod player_state_tests {
         );
         assert_eq!(archive.loader_callbacks[0].handle, loader.handle);
         assert_eq!(archive.loader_callbacks[0].display_root, None);
+        assert!(archive.loader_callbacks[0].display_path.is_some());
         let restored_loader_info = archive
             .loader_infos
             .iter()
             .find(|info| info.handle == loader.handle)
             .expect("serialized LoaderInfo record retains its LoaderHandle");
         assert_eq!(restored_loader_info.movie_data, Some(movie_id));
+        assert_eq!(
+            restored_loader_info.target_display_path,
+            loader_info.target_display_path
+        );
         let restored_movie = archive.restore_swf_movie_data(movie_id).unwrap();
         assert!(restored_movie.is_movie());
         assert!(restored_movie.is_from_bytes());
