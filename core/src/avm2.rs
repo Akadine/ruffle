@@ -14,7 +14,7 @@ use crate::avm2::globals::{
 };
 use crate::avm2::method::{Method, NativeMethodImpl};
 use crate::avm2::object::{FunctionObject, WorkerObject};
-use crate::avm2::scope::ScopeChain;
+pub(crate) use crate::avm2::scope::ScopeChain;
 use crate::avm2::script::{Script, TranslationUnit};
 use crate::avm2::stack::Stack;
 use crate::character::Character;
@@ -65,6 +65,7 @@ mod property_map;
 mod qname;
 mod regexp;
 mod scope;
+pub(crate) use scope::Scope;
 pub mod script;
 #[cfg(feature = "known_stubs")]
 pub mod specification;
@@ -98,7 +99,6 @@ pub use crate::avm2::value::Value;
 
 use self::api_version::ApiVersion;
 use self::object::WeakObject;
-use self::scope::Scope;
 
 const BROADCAST_WHITELIST: [&[u8]; 4] =
     [b"enterFrame", b"exitFrame", b"frameConstructed", b"render"];
