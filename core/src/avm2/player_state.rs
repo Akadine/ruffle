@@ -9,10 +9,11 @@ use crate::avm2::domain::Domain;
 use crate::avm2::dynamic_map::DynamicKey;
 use crate::avm2::function::BoundMethod;
 use crate::avm2::method::Method;
+use crate::avm2::namespace::Namespace;
 use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, DateObject, DictionaryObject,
-    FunctionObject, FunctionObjectData, Object, RegExpObject, ScriptObject, ScriptObjectData,
-    ScriptObjectWrapper, TObject,
+    FunctionObject, FunctionObjectData, NamespaceObject, Object, RegExpObject, ScriptObject,
+    ScriptObjectData, ScriptObjectWrapper, TObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -37,6 +38,17 @@ const DATE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.date_object.v1";
 const REGEXP_OBJECT_TYPE_TAG: &str = "ruffle.avm2.regexp_object.v1";
 const DICTIONARY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.dictionary_object.v1";
 const BYTEARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.bytearray_object.v1";
+const NAMESPACE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.namespace_object.v1";
+
+fn snapshot_string_from_json(value: &serde_json::Value) -> Option<SnapshotString> {
+    let wide = value["wide"].as_bool()?;
+    let units = value["units"]
+        .as_array()?
+        .iter()
+        .map(|unit| unit.as_u64().and_then(|unit| u16::try_from(unit).ok()))
+        .collect::<Option<Vec<_>>>()?;
+    Some(SnapshotString { wide, units })
+}
 
 /// Serializable AVM2 closure environment, including its target domain ID.
 #[derive(Clone, Debug, PartialEq)]
@@ -880,6 +892,104 @@ fn snapshot_bytearray_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_namespace_object<'gc>(
+    namespace_object: NamespaceObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let namespace_class = context.avm2.classes().namespace;
+    if namespace_object.base().instance_class() != namespace_class.inner_class_definition() {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(namespace_object.0, NAMESPACE_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let Some((namespace_kind, namespace_version, namespace_uri)) = namespace_object
+        .namespace()
+        .snapshot_parts(&mut context.strings)
+    else {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    };
+    let namespace_uri = SnapshotString::from_wstr(namespace_uri.as_wstr());
+    let prefix = namespace_object
+        .prefix()
+        .map(|prefix| SnapshotString::from_wstr(prefix.as_wstr()));
+
+    let base = namespace_object.base();
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in base.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let source_prototype = base.proto();
+    let base_prototype_is_default = source_prototype
+        .is_some_and(|prototype| Object::ptr_eq(prototype, namespace_class.prototype()));
+    let base_prototype = if base_prototype_is_default {
+        None
+    } else if let Some(prototype) = source_prototype {
+        let child = snapshot_object_root(prototype, context, graph)?;
+        strong_refs.push(child);
+        Some(child)
+    } else {
+        None
+    };
+    let mut slots = Vec::new();
+    for slot_id in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(slot_id), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":slot_id,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"namespace_object",
+            "namespace_kind":namespace_kind,
+            "namespace_version":namespace_version,
+            "namespace_uri":{
+                "wide":namespace_uri.wide,
+                "units":namespace_uri.units,
+            },
+            "prefix":prefix.map(|prefix| serde_json::json!({
+                "wide":prefix.wide,
+                "units":prefix.units,
+            })),
+            "properties":properties,
+            "base_prototype_is_default":base_prototype_is_default,
+            "base_prototype":base_prototype.map(|prototype| prototype.get()),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 pub(crate) fn snapshot_loaded_script_globals<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
@@ -1199,6 +1309,9 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             )),
             Some(BYTEARRAY_OBJECT_TYPE_TAG) => Ok(Object::ByteArrayObject(
                 ByteArrayObject::from_snapshot_shell(graph.get_erased(id)?),
+            )),
+            Some(NAMESPACE_OBJECT_TYPE_TAG) => Ok(Object::NamespaceObject(
+                NamespaceObject::from_snapshot_shell(graph.get_erased(id)?),
             )),
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
@@ -1771,6 +1884,110 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2ByteArrayObjectNodeCodec<'gc> {
             let value =
                 value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
             bytearray.base().set_slot(index, value, mc);
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct Avm2NamespaceObjectNodeCodec<'gc> {
+    namespace_class: ClassObject<'gc>,
+    namespaces_by_payload: HashMap<String, (Namespace<'gc>, Option<AvmString<'gc>>)>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm2NamespaceObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        NAMESPACE_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("namespace_object") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let payload_key = payload.to_string();
+        let (namespace, prefix) = self
+            .namespaces_by_payload
+            .get(&payload_key)
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(Gc::erase(
+            NamespaceObject::new_for_snapshot(mc, self.namespace_class, namespace, prefix).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty()
+            || record.payload["kind"].as_str() != Some("namespace_object")
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let namespace_object = NamespaceObject::from_snapshot_shell(shell);
+        if namespace_object.base().instance_class() != self.namespace_class.inner_class_definition()
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            namespace_object.gc_base(),
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let base_prototype_is_default = record.payload["base_prototype_is_default"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base_prototype = if record.payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = record.payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+        if base_prototype_is_default {
+            if base_prototype.is_some()
+                || !namespace_object.base().proto().is_some_and(|prototype| {
+                    Object::ptr_eq(prototype, self.namespace_class.prototype())
+                })
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            namespace_object.base().set_proto_option(mc, base_prototype);
+        }
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != namespace_object.base().vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            let value =
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
+            namespace_object.base().set_slot(index, value, mc);
         }
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -2565,7 +2782,49 @@ pub(crate) fn player_state_node_codecs<'gc>(
         domains.insert(domain.id, domain_object);
     }
 
+    let mut namespaces_by_payload = HashMap::new();
+    for record in archive
+        .nodes
+        .iter()
+        .filter(|node| node.type_tag == NAMESPACE_OBJECT_TYPE_TAG)
+    {
+        let namespace_kind = record.payload["namespace_kind"]
+            .as_u64()
+            .and_then(|kind| u8::try_from(kind).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let namespace_version = record.payload["namespace_version"]
+            .as_u64()
+            .and_then(|version| u8::try_from(version).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let uri = snapshot_string_from_json(&record.payload["namespace_uri"])
+            .and_then(|uri| uri.to_wstring())
+            .map(|uri| AvmString::new(context.gc_context, uri))
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let namespace = Namespace::from_snapshot_parts(
+            namespace_kind,
+            namespace_version,
+            uri,
+            &mut context.strings,
+        )
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let prefix = if record.payload["prefix"].is_null() {
+            None
+        } else {
+            Some(
+                snapshot_string_from_json(&record.payload["prefix"])
+                    .and_then(|prefix| prefix.to_wstring())
+                    .map(|prefix| AvmString::new(context.gc_context, prefix))
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )
+        };
+        namespaces_by_payload.insert(record.payload.to_string(), (namespace, prefix));
+    }
+
     Ok(vec![
+        Box::new(Avm2NamespaceObjectNodeCodec {
+            namespace_class: context.avm2.classes().namespace,
+            namespaces_by_payload,
+        }),
         Box::new(Avm2ByteArrayObjectNodeCodec {
             bytearray_class: context.avm2.classes().bytearray,
             default_encoding: context.avm2.default_bytearray_encoding,
@@ -2636,6 +2895,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::ByteArrayObject(bytearray) = object {
         return snapshot_bytearray_object(bytearray, context, graph);
+    }
+    if let Object::NamespaceObject(namespace_object) = object {
+        return snapshot_namespace_object(namespace_object, context, graph);
     }
     if let Some((script, unit_id, script_index)) = loaded_script_global_identity(context, object) {
         return snapshot_script_global(script, unit_id, script_index, context, graph);

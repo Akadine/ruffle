@@ -326,7 +326,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 6;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 7;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -351,7 +351,7 @@ impl PlayerStateArchive {
     /// Validate format metadata and ensure every serialized edge is resolvable.
     pub fn validate(&self) -> Result<(), PlayerStateArchiveError> {
         if self.format != PLAYER_STATE_ARCHIVE_FORMAT
-            || !matches!(self.version, 5 | PLAYER_STATE_ARCHIVE_VERSION)
+            || !matches!(self.version, 5 | 6 | PLAYER_STATE_ARCHIVE_VERSION)
             || self.header.version != PLAYER_STATE_HEADER_VERSION
         {
             return Err(PlayerStateArchiveError::UnsupportedFormat);
@@ -947,7 +947,11 @@ mod tests {
             });
 
             let bytes = archive.to_json().unwrap();
+            assert_eq!(archive.version, 7);
             assert_eq!(PlayerStateArchive::from_json(&bytes).unwrap(), archive);
+            let mut schema6 = archive.clone();
+            schema6.version = 6;
+            assert!(schema6.validate().is_ok());
         });
     }
 
