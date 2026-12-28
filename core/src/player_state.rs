@@ -292,7 +292,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 2;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 3;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -397,6 +397,7 @@ pub struct PlayerStateGraphBuilder {
     ids: GcNodeIds,
     node_positions: HashMap<NodeId, usize>,
     pending_nodes: std::collections::HashSet<NodeId>,
+    native_callable_nodes: HashMap<Vec<usize>, NodeId>,
 }
 
 impl PlayerStateGraphBuilder {
@@ -407,6 +408,7 @@ impl PlayerStateGraphBuilder {
             ids: GcNodeIds::default(),
             node_positions: HashMap::new(),
             pending_nodes: std::collections::HashSet::new(),
+            native_callable_nodes: HashMap::new(),
         }
     }
 
@@ -486,6 +488,25 @@ impl PlayerStateGraphBuilder {
     /// Resolve the already-interned ID for a pointer.
     pub fn existing_node_id<'gc, T: ?Sized + 'gc>(&self, pointer: Gc<'gc, T>) -> Option<NodeId> {
         self.ids.lookup(pointer)
+    }
+
+    /// Register a canonical target-player alias for a native AVM1 executable.
+    /// The identity is process-local and never enters the serialized archive.
+    pub fn register_native_callable(&mut self, identity: Vec<usize>, node_id: NodeId) {
+        self.native_callable_nodes
+            .entry(identity)
+            .or_insert(node_id);
+    }
+
+    /// Find the canonical archived callable node for a source-player executable.
+    pub fn native_callable_node(&self, identity: &[usize]) -> Option<NodeId> {
+        self.native_callable_nodes.get(identity).copied()
+    }
+
+    /// Return a completed node's strong edges in serialized order.
+    pub fn strong_refs_for_node(&self, id: NodeId) -> Option<&[NodeId]> {
+        let position = self.node_positions.get(&id)?;
+        Some(&self.archive.nodes[*position].strong_refs)
     }
 
     /// Add a pre-resolvable runtime object as an external alias node.

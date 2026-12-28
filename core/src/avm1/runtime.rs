@@ -780,6 +780,9 @@ pub struct Avm1RuntimeSnapshot {
     /// Native callables referenced through global aliases; restored from the new Player's globals.
     #[cfg_attr(feature = "serde", serde(default))]
     external_callable_bindings: Vec<ExternalCallableBindingSnapshot>,
+    /// Distinct runtime-created function objects and their canonical native code nodes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    native_callable_aliases: Vec<NativeCallableAliasSnapshot>,
     halted: bool,
     max_recursion_depth: u16,
     has_mouse_listener: bool,
@@ -787,6 +790,27 @@ pub struct Avm1RuntimeSnapshot {
 }
 
 impl Avm1RuntimeSnapshot {
+    /// Include native aliases discovered by an additional caller-owned root
+    /// after the ordinary Player roots have been captured.
+    pub(crate) fn refresh_native_callable_aliases(
+        &mut self,
+        graph: &PlayerStateGraphBuilder,
+    ) -> Result<(), PlayerStateGraphError> {
+        self.native_callable_aliases = graph
+            .node_ids_with_type_tag(crate::avm1::object::NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG)
+            .into_iter()
+            .map(|node_id| {
+                let code_node = graph
+                    .strong_refs_for_node(node_id)
+                    .and_then(|refs| refs.first())
+                    .copied()
+                    .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
+                Ok(NativeCallableAliasSnapshot { node_id, code_node })
+            })
+            .collect::<Result<Vec<_>, PlayerStateGraphError>>()?;
+        Ok(())
+    }
+
     /// Capture AVM1 values and register any referenced nodes in the graph.
     pub fn capture<'gc>(
         avm1: &Avm1<'gc>,
@@ -801,31 +825,50 @@ impl Avm1RuntimeSnapshot {
             avm1.env_case_insensitive
                 .snapshot_external_callables(mc, false, graph)?,
         );
+        let stack = avm1
+            .stack
+            .iter()
+            .copied()
+            .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
+            .collect::<Result<_, _>>()?;
+        let registers = avm1
+            .registers
+            .iter()
+            .copied()
+            .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
+            .collect::<Result<_, _>>()?;
+        let constant_pool = avm1
+            .constant_pool
+            .iter()
+            .copied()
+            .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
+            .collect::<Result<_, _>>()?;
+        let global_case_sensitive = avm1.env_case_sensitive.snapshot_user_globals(mc, graph)?;
+        let global_case_insensitive = avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?;
+        let display_tree = snapshot_display_tree_with_avm1(stage, mc, graph)?;
+        let native_callable_aliases = graph
+            .node_ids_with_type_tag(crate::avm1::object::NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG)
+            .into_iter()
+            .map(|node_id| {
+                let code_node = graph
+                    .strong_refs_for_node(node_id)
+                    .and_then(|refs| refs.first())
+                    .copied()
+                    .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
+                Ok(NativeCallableAliasSnapshot { node_id, code_node })
+            })
+            .collect::<Result<Vec<_>, PlayerStateGraphError>>()?;
         Ok(Self {
-            stack: avm1
-                .stack
-                .iter()
-                .copied()
-                .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
-                .collect::<Result<_, _>>()?,
-            registers: avm1
-                .registers
-                .iter()
-                .copied()
-                .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
-                .collect::<Result<_, _>>()?,
-            constant_pool: avm1
-                .constant_pool
-                .iter()
-                .copied()
-                .map(|value| Avm1ValueSnapshot::capture(value, mc, graph))
-                .collect::<Result<_, _>>()?,
-            global_case_sensitive: avm1.env_case_sensitive.snapshot_user_globals(mc, graph)?,
-            global_case_insensitive: avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?,
-            display_tree: snapshot_display_tree_with_avm1(stage, mc, graph)?,
+            stack,
+            registers,
+            constant_pool,
+            global_case_sensitive,
+            global_case_insensitive,
+            display_tree,
             function_object_ids: graph
                 .node_ids_with_type_tag(crate::avm1::object::FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG),
             external_callable_bindings,
+            native_callable_aliases,
             clip_exec_paths: snapshot_clip_exec_paths(avm1, stage)?,
             halted: avm1.halted,
             max_recursion_depth: avm1.max_recursion_depth,
@@ -847,6 +890,11 @@ impl Avm1RuntimeSnapshot {
                 self.external_callable_bindings
                     .iter()
                     .map(|binding| binding.node_id),
+            )
+            .chain(
+                self.native_callable_aliases
+                    .iter()
+                    .map(|alias| alias.node_id),
             )
             .chain(
                 self.global_case_sensitive
@@ -877,6 +925,9 @@ impl Avm1RuntimeSnapshot {
         let case_sensitive_globals = avm1.env_case_sensitive.global_scope.locals_cell();
         let case_insensitive_globals = avm1.env_case_insensitive.global_scope.locals_cell();
         for binding in &self.external_callable_bindings {
+            if binding.path.is_empty() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
             let mut source = if binding.is_case_sensitive {
                 case_sensitive_globals
             } else {
@@ -929,6 +980,16 @@ impl Avm1RuntimeSnapshot {
                 .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
             }
             let placeholder = Object::from_snapshot_node(graph, binding.node_id)?;
+            placeholder.rebind_external_callable(mc, source);
+        }
+        for alias in &self.native_callable_aliases {
+            if graph.type_tag(alias.code_node)
+                != Some(crate::avm1::object::EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG)
+            {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            }
+            let placeholder = Object::from_snapshot_node(graph, alias.node_id)?;
+            let source = Object::from_snapshot_node(graph, alias.code_node)?;
             placeholder.rebind_external_callable(mc, source);
         }
         for id in &self.function_object_ids {
@@ -998,6 +1059,13 @@ struct ExternalCallableBindingSnapshot {
     is_case_sensitive: bool,
     path: Vec<SnapshotString>,
     accessor: Option<ExternalCallableAccessor>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct NativeCallableAliasSnapshot {
+    node_id: NodeId,
+    code_node: NodeId,
 }
 
 fn find_display_path<'gc>(
