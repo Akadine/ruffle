@@ -32,6 +32,7 @@ use std::collections::HashMap;
 
 const SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.script_object.v1";
 const ARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.array_object.v1";
+const EVENT_DISPATCHER_TYPE_TAG: &str = "ruffle.avm2.event_dispatcher.v1";
 const FUNCTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.function_object.v1";
 const CUSTOM_SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.custom_script_object.v1";
 const CLASS_OBJECT_TYPE_TAG: &str = "ruffle.avm2.class_object.v1";
@@ -1285,11 +1286,14 @@ pub(crate) struct Avm2ObjectNodeCodec<'gc> {
     object_class: ClassObject<'gc>,
     array_class: ClassObject<'gc>,
     array: bool,
+    event_dispatcher: bool,
 }
 
 impl<'gc> Avm2ObjectNodeCodec<'gc> {
     fn tag(&self) -> &'static str {
-        if self.array {
+        if self.event_dispatcher {
+            EVENT_DISPATCHER_TYPE_TAG
+        } else if self.array {
             ARRAY_OBJECT_TYPE_TAG
         } else {
             SCRIPT_OBJECT_TYPE_TAG
@@ -1395,7 +1399,13 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
         graph.complete_node(
             id,
             serde_json::json!({
-                "kind": if self.array { "array" } else { "object" },
+                "kind": if self.event_dispatcher {
+                    "event_dispatcher"
+                } else if self.array {
+                    "array"
+                } else {
+                    "object"
+                },
                 "properties":properties,
                 "base_prototype_is_default":base_prototype_is_default,
                 "base_prototype":base_prototype.map(|prototype| prototype.get()),
@@ -1417,6 +1427,13 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                 // SAFETY: the graph tag identifies a ScriptObjectData allocation.
                 let object =
                     unsafe { graph.resolve_typed::<ScriptObjectData>(id, SCRIPT_OBJECT_TYPE_TAG)? };
+                Ok(Object::ScriptObject(ScriptObject(object)))
+            }
+            Some(EVENT_DISPATCHER_TYPE_TAG) => {
+                // SAFETY: the EventDispatcher tag aliases a ScriptObjectData shell.
+                let object = unsafe {
+                    graph.resolve_typed::<ScriptObjectData>(id, EVENT_DISPATCHER_TYPE_TAG)?
+                };
                 Ok(Object::ScriptObject(ScriptObject(object)))
             }
             Some(CUSTOM_SCRIPT_OBJECT_TYPE_TAG) => {
@@ -2852,7 +2869,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2ObjectNodeCodec<'gc> {
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
-        let expected_kind = if self.array { "array" } else { "object" };
+        let expected_kind = if self.event_dispatcher {
+            "event_dispatcher"
+        } else if self.array {
+            "array"
+        } else {
+            "object"
+        };
         if payload["kind"].as_str() != Some(expected_kind) {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -2876,7 +2899,14 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2ObjectNodeCodec<'gc> {
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Result<(), PlayerStateRestoreError> {
         if !record.weak_refs.is_empty()
-            || record.payload["kind"].as_str() != Some(if self.array { "array" } else { "object" })
+            || record.payload["kind"].as_str()
+                != Some(if self.event_dispatcher {
+                    "event_dispatcher"
+                } else if self.array {
+                    "array"
+                } else {
+                    "object"
+                })
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -3180,11 +3210,19 @@ pub(crate) fn player_state_node_codecs<'gc>(
             object_class,
             array_class,
             array: false,
+            event_dispatcher: false,
         }),
         Box::new(Avm2ObjectNodeCodec {
             object_class,
             array_class,
             array: true,
+            event_dispatcher: false,
+        }),
+        Box::new(Avm2ObjectNodeCodec {
+            object_class: context.avm2.classes().eventdispatcher,
+            array_class,
+            array: false,
+            event_dispatcher: true,
         }),
         Box::new(Avm2ClassObjectNodeCodec {
             classes: custom_classes.clone(),
@@ -3249,14 +3287,25 @@ pub(crate) fn snapshot_object_root<'gc>(
             object_class: classes.object,
             array_class: classes.array,
             array: true,
+            event_dispatcher: false,
         }
         .object_node(object, context, graph)
     } else if let Object::ScriptObject(script_object) = object {
-        if script_object.base().instance_class() == classes.object.inner_class_definition() {
+        if script_object.base().instance_class() == classes.eventdispatcher.inner_class_definition()
+        {
+            Avm2ObjectNodeCodec {
+                object_class: classes.eventdispatcher,
+                array_class: classes.array,
+                array: false,
+                event_dispatcher: true,
+            }
+            .object_node(object, context, graph)
+        } else if script_object.base().instance_class() == classes.object.inner_class_definition() {
             Avm2ObjectNodeCodec {
                 object_class: classes.object,
                 array_class: classes.array,
                 array: false,
+                event_dispatcher: false,
             }
             .object_node(object, context, graph)
         } else {
@@ -3267,6 +3316,7 @@ pub(crate) fn snapshot_object_root<'gc>(
             object_class: classes.object,
             array_class: classes.array,
             array: false,
+            event_dispatcher: false,
         }
         .object_node(object, context, graph)
     }

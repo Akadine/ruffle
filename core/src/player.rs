@@ -3602,6 +3602,18 @@ mod player_state_tests {
                 crate::avm2::Value::Number(43.25),
                 context.gc_context,
             );
+            let event_dispatcher_class = context.avm2.classes().eventdispatcher;
+            let shared_events = crate::avm2::object::ScriptObject::custom_object(
+                context.gc_context,
+                event_dispatcher_class.inner_class_definition(),
+                Some(event_dispatcher_class.prototype()),
+                event_dispatcher_class.instance_vtable(),
+            );
+            root.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "sharedEvents"),
+                shared_events.into(),
+                context.gc_context,
+            );
             let custom_proto = crate::avm2::object::ScriptObject::new_object(context);
             custom_proto.set_dynamic_property(
                 AvmString::new_utf8(context.gc_context, "prototypeMarker"),
@@ -3634,6 +3646,12 @@ mod player_state_tests {
                 .nodes
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.array_object.v1")
+        );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.event_dispatcher.v1")
         );
         assert_eq!(
             archive.avm2_domains,
@@ -3745,6 +3763,15 @@ mod player_state_tests {
                 context.gc_context,
                 "marker",
             )), Some(crate::avm2::Value::Number(value)) if value == 43.25);
+            let shared_events_matches = matches!(
+                root.get_dynamic_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "sharedEvents",
+                )),
+                Some(crate::avm2::Value::Object(crate::avm2::Object::ScriptObject(dispatcher)))
+                    if dispatcher.base().instance_class()
+                        == context.avm2.classes().eventdispatcher.inner_class_definition()
+            );
             let prototype_matches = root.proto().is_some_and(|proto| {
                 matches!(
                     proto.get_dynamic_property(AvmString::new_utf8(
@@ -3758,6 +3785,7 @@ mod player_state_tests {
                 && hole_matches
                 && tail_matches
                 && marker_matches
+                && shared_events_matches
                 && prototype_matches
                 && items.base().proto().is_none()
         });
