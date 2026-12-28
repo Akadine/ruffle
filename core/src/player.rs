@@ -2464,7 +2464,7 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
-        if archive.avm1_runtime.is_none() || archive.timers.is_none() {
+        if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
 
@@ -2507,14 +2507,12 @@ impl Player {
                     .as_ref()
                     .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
                     .restore_into(context, &graph)?;
-                crate::timer::restore_timers(
-                    context,
-                    archive
-                        .timers
-                        .as_ref()
-                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?,
-                    &graph,
-                )?;
+                if let Some(timers) = &archive.timers {
+                    crate::timer::restore_timers(context, timers, &graph)?;
+                } else {
+                    // Schema-5 archives predate timer snapshots.
+                    *context.timers = crate::timer::Timers::new();
+                }
                 Ok::<_, PlayerStateOperationError>(())
             })();
             restore_shells.clear();
@@ -3064,7 +3062,71 @@ mod player_state_tests {
         ArrayObject, Object as Avm2Object, ScriptObject, ScriptObjectData, TObject,
     };
     use crate::avm2::{Scope, ScopeChain};
-    use crate::display_object::DisplayObjectBase;
+    use crate::display_object::{DisplayObjectBase, TDisplayObjectContainer};
+
+    #[test]
+    fn combined_archive_restores_detached_clip_without_execution_ordinal() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        let detached = source.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip()?;
+            let mut container = root.as_container()?;
+            let child = container
+                .iter_render_list()
+                .find(|child| child.as_movie_clip().is_some())?;
+            container.remove_child(context, child);
+            Some(())
+        });
+        assert!(
+            detached.is_some(),
+            "fixture should expose an AVM1 child clip"
+        );
+
+        let swf_hash = "e".repeat(64);
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let bytes = archive.to_json().unwrap();
+        let json = String::from_utf8(bytes).unwrap();
+        assert!(
+            json.contains("DetachedClip"),
+            "archive should store a detached subtree"
+        );
+        assert!(
+            !json.contains("ExistingOrdinal"),
+            "new saves must not use target ordinals"
+        );
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        let decoded = PlayerStateArchive::from_json(json.as_bytes()).unwrap();
+        target.restore_runtime_archive(&decoded, &swf_hash).unwrap();
+
+        let mut legacy_json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy_json["version"] = serde_json::json!(5);
+        legacy_json.as_object_mut().unwrap().remove("timers");
+        legacy_json["avm1_runtime"]["clip_exec_entries"][0] =
+            serde_json::json!({"ExistingOrdinal": 0});
+        let legacy = PlayerStateArchive::from_json(&serde_json::to_vec(&legacy_json).unwrap())
+            .expect("schema-5 ordinal archives remain readable");
+        let legacy_target_player = make_player();
+        let mut legacy_target = legacy_target_player.lock().unwrap();
+        while !legacy_target.preload(&mut ExecutionLimit::none()) {}
+        legacy_target
+            .restore_runtime_archive(&legacy, &swf_hash)
+            .unwrap();
+    }
 
     #[test]
     fn player_round_trips_runtime_archive_with_display_object_nodes() {
