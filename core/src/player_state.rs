@@ -280,6 +280,18 @@ pub struct Avm2DomainRecord {
     pub live: bool,
 }
 
+/// Stable per-Player identity for a loaded AVM2 TranslationUnit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Avm2TranslationUnitRecord {
+    /// Stable registry index within this Player.
+    pub id: u32,
+    /// Domain that owns the ABC unit, or `None` for a dead weak-registry slot.
+    pub domain_id: Option<u32>,
+    /// Whether this registry slot still resolves to a live TranslationUnit.
+    pub live: bool,
+}
+
 /// Versioned engine-native snapshot envelope. A complete archive contains all
 /// strongly reachable runtime nodes and their type-specific state.
 #[derive(Clone, Debug, PartialEq)]
@@ -301,6 +313,9 @@ pub struct PlayerStateArchive {
     /// AVM2 ApplicationDomain registry identities for scoped runtime nodes.
     #[cfg_attr(feature = "serde", serde(default))]
     pub avm2_domains: Vec<Avm2DomainRecord>,
+    /// AVM2 TranslationUnit identities used by method/function snapshots.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avm2_translation_units: Vec<Avm2TranslationUnitRecord>,
     /// Strong roots held by `GcRootData` and `DynamicRootSet`.
     pub root_nodes: Vec<NodeId>,
     /// Typed runtime graph records, emitted in deterministic traversal order.
@@ -308,7 +323,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 4;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 5;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -323,6 +338,7 @@ impl PlayerStateArchive {
             header,
             avm1_runtime: None,
             avm2_domains: Vec::new(),
+            avm2_translation_units: Vec::new(),
             root_nodes: Vec::new(),
             nodes: Vec::new(),
         }
@@ -371,6 +387,26 @@ impl PlayerStateArchive {
             {
                 return Err(PlayerStateArchiveError::InvalidDomainRegistry);
             }
+        }
+
+        if !self.avm2_translation_units.is_empty()
+            && (self.avm2_domains.is_empty()
+                || self
+                    .avm2_translation_units
+                    .iter()
+                    .enumerate()
+                    .any(|(index, unit)| {
+                        unit.id != index as u32
+                            || (unit.live
+                                && !unit.domain_id.is_some_and(|domain_id| {
+                                    self.avm2_domains
+                                        .get(domain_id as usize)
+                                        .is_some_and(|domain| domain.live)
+                                }))
+                            || (!unit.live && unit.domain_id.is_some())
+                    }))
+        {
+            return Err(PlayerStateArchiveError::InvalidTranslationUnitRegistry);
         }
 
         let mut node_ids = std::collections::HashSet::with_capacity(self.nodes.len());
@@ -788,6 +824,9 @@ pub enum PlayerStateArchiveError {
     /// AVM2 domain IDs, liveness, or parent links are inconsistent.
     #[error("invalid AVM2 ApplicationDomain registry in player-state archive")]
     InvalidDomainRegistry,
+    /// AVM2 TranslationUnit IDs or owning domains are inconsistent.
+    #[error("invalid AVM2 TranslationUnit registry in player-state archive")]
+    InvalidTranslationUnitRegistry,
     /// Node IDs are zero or repeated.
     #[error("duplicate or invalid node ID in player-state archive")]
     DuplicateOrInvalidNodeId,

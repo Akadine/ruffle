@@ -2325,6 +2325,9 @@ impl Player {
             graph.add_root(root_id);
             let mut archive = graph.finish()?;
             archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
+            archive.avm2_translation_units = context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context);
             Ok(archive)
         })
     }
@@ -2348,6 +2351,7 @@ impl Player {
         if archive.avm1_runtime.is_some()
             || archive.root_nodes.len() != 1
             || archive.avm2_domains.is_empty()
+            || archive.avm2_translation_units.is_empty()
         {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
@@ -2356,6 +2360,17 @@ impl Player {
             restore_shells.clear();
             let result = (|| {
                 if context.avm2.snapshot_domain_registry(context.gc_context) != archive.avm2_domains
+                    || context
+                        .avm2
+                        .snapshot_translation_unit_registry(context.gc_context)
+                        != archive.avm2_translation_units
+                    || archive.avm2_translation_units.iter().any(|unit| {
+                        unit.live
+                            && context
+                                .avm2
+                                .translation_unit_by_id(context.gc_context, unit.id)
+                                .is_none()
+                    })
                 {
                     return Err(
                         crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
@@ -3100,6 +3115,12 @@ mod player_state_tests {
         source.run_frame();
         source.set_is_playing(false);
 
+        let first_translation_unit_id = source.mutate_with_update_context(|context| {
+            let unit = context.avm2.translation_unit_by_id(context.gc_context, 0)?;
+            context.avm2.translation_unit_id(context.gc_context, unit)
+        });
+        assert_eq!(first_translation_unit_id, Some(0));
+
         let root_handle = source.mutate_with_update_context(|context| {
             let root = crate::avm2::object::ScriptObject::new_object(context);
             let array = ArrayObject::empty(context);
@@ -3153,11 +3174,25 @@ mod player_state_tests {
                 },
             ]
         );
+        assert!(!archive.avm2_translation_units.is_empty());
+        assert!(
+            archive
+                .avm2_translation_units
+                .iter()
+                .enumerate()
+                .all(|(id, unit)| unit.id == id as u32 && unit.live)
+        );
         let mut invalid_domains = archive.clone();
         invalid_domains.avm2_domains[1].parent_id = Some(1);
         assert_eq!(
             invalid_domains.validate(),
             Err(crate::player_state::PlayerStateArchiveError::InvalidDomainRegistry)
+        );
+        let mut invalid_units = archive.clone();
+        invalid_units.avm2_translation_units[0].domain_id = Some(u32::MAX);
+        assert_eq!(
+            invalid_units.validate(),
+            Err(crate::player_state::PlayerStateArchiveError::InvalidTranslationUnitRegistry)
         );
         let encoded = archive.to_json().unwrap();
         let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
@@ -3181,6 +3216,21 @@ mod player_state_tests {
             });
         assert!(matches!(
             restored.restore_avm2_object_archive(&mismatched_domains, &swf_hash),
+            Err(PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
+        let mut mismatched_units = decoded.clone();
+        let next_unit_id = mismatched_units.avm2_translation_units.len() as u32;
+        mismatched_units.avm2_translation_units.push(
+            crate::player_state::Avm2TranslationUnitRecord {
+                id: next_unit_id,
+                domain_id: Some(0),
+                live: true,
+            },
+        );
+        assert!(matches!(
+            restored.restore_avm2_object_archive(&mismatched_units, &swf_hash),
             Err(PlayerStateOperationError::Restore(
                 crate::player_state::PlayerStateRestoreError::InvalidNodeData
             ))
