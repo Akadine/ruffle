@@ -16,14 +16,17 @@ use crate::display_object::{
 };
 use crate::frame_lifecycle::FramePhase;
 use crate::logger;
+use crate::prelude::CharacterId;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
     RestoredPlayerGraph, SnapshotString,
 };
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfSlice;
+use crate::vminterface::Instantiator;
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use swf::avm1::read::Reader;
 use tracing::instrument;
 
@@ -279,6 +282,8 @@ struct MovieClipTimelineSnapshot {
     current_frame: u16,
     frames_loaded: i32,
     playing: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    tag_stream_pos: u64,
 }
 
 fn snapshot_display_tree(
@@ -304,6 +309,7 @@ fn snapshot_display_tree(
                 current_frame: clip.current_frame(),
                 frames_loaded: clip.frames_loaded(),
                 playing: clip.playing(),
+                tag_stream_pos: clip.tag_stream_position(),
             });
         result.push(DisplayTreeNodeSnapshot {
             path: path.clone(),
@@ -333,6 +339,181 @@ fn snapshot_display_tree(
     let mut result = Vec::new();
     walk(stage, &mut Vec::new(), &mut Vec::new(), &mut result)?;
     Ok(result)
+}
+
+fn restore_display_tree<'gc>(
+    saved_nodes: &[DisplayTreeNodeSnapshot],
+    context: &mut UpdateContext<'gc>,
+) -> Result<(), PlayerStateRestoreError> {
+    let stage = DisplayObject::Stage(context.stage);
+    let root = saved_nodes
+        .iter()
+        .find(|node| node.path.is_empty())
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    if root.character_id != format!("{:?}", stage.id())
+        || root.depth != format!("{:?}", stage.depth())
+    {
+        tracing::warn!("state display-tree stage identity mismatch");
+        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+    }
+
+    fn map_existing<'gc>(
+        current: DisplayObject<'gc>,
+        saved_parent_path: &[u32],
+        saved_nodes: &[DisplayTreeNodeSnapshot],
+        resolved: &mut HashMap<Vec<u32>, DisplayObject<'gc>>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        let Some(container) = current.as_container() else {
+            if saved_nodes.iter().any(|saved| {
+                saved.path.len() == saved_parent_path.len() + 1
+                    && saved.path[..saved_parent_path.len()] == *saved_parent_path
+            }) {
+                tracing::warn!(path = ?saved_parent_path, "state display-tree saved children for a leaf");
+                return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+            }
+            return Ok(());
+        };
+
+        for child in container.iter_render_list() {
+            let child_id = format!("{:?}", child.id());
+            let child_depth = format!("{:?}", child.depth());
+            let saved = saved_nodes
+                .iter()
+                .find(|saved| {
+                    saved.path.len() == saved_parent_path.len() + 1
+                        && saved.path[..saved_parent_path.len()] == *saved_parent_path
+                        && saved.character_id == child_id
+                        && saved.depth == child_depth
+                })
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        parent_path = ?saved_parent_path,
+                        child_id = %child_id,
+                        child_depth = %child_depth,
+                        "state display-tree contains an unarchived live child"
+                    );
+                    PlayerStateRestoreError::UnsupportedRuntimeNode
+                })?;
+            if resolved.insert(saved.path.clone(), child).is_some() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            map_existing(child, &saved.path, saved_nodes, resolved)?;
+        }
+        Ok(())
+    }
+
+    let mut resolved = HashMap::new();
+    resolved.insert(Vec::new(), stage);
+    map_existing(stage, &[], saved_nodes, &mut resolved)?;
+
+    for saved in saved_nodes.iter().filter(|saved| !saved.path.is_empty()) {
+        if resolved.contains_key(&saved.path) {
+            continue;
+        }
+        let parent_path = &saved.path[..saved.path.len() - 1];
+        let parent = resolved
+            .get(parent_path)
+            .copied()
+            .ok_or_else(|| {
+                tracing::warn!(path = ?saved.path, "state display-tree parent was not resolved");
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            })?;
+        let parent_container = parent
+            .as_container()
+            .ok_or_else(|| {
+                tracing::warn!(path = ?saved.path, "state display-tree parent is not a container");
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            })?;
+        let character_id = saved
+            .character_id
+            .parse::<CharacterId>()
+            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        let depth = saved
+            .depth
+            .parse::<i32>()
+            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        if parent_container.child_by_depth(depth).is_some() {
+            tracing::warn!(path = ?saved.path, depth, "state display-tree target depth is occupied");
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+        }
+        let movie = parent.movie();
+        let library = context.library.library_for_movie_mut(movie);
+        let child = library
+            .instantiate_by_id(character_id, context.gc_context)
+            .ok_or_else(|| {
+                tracing::warn!(
+                    path = ?saved.path,
+                    character_id,
+                    "state display-tree character is unavailable in the movie library"
+                );
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            })?;
+        parent_container.replace_at_depth(context, child, depth);
+        child.post_instantiation(context, None, Instantiator::Movie, false);
+        resolved.insert(saved.path.clone(), child);
+    }
+
+    for saved in saved_nodes {
+        let display_object = resolved
+            .get(&saved.path)
+            .copied()
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        let name = saved
+            .name
+            .as_ref()
+            .map(|name| {
+                name.to_wstring()
+                    .map(|name| AvmString::new(context.gc_context, name))
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)
+            })
+            .transpose()?;
+        let base = display_object.base();
+        let base_write = Gc::write(context.gc_context, base);
+        DisplayObjectBase::set_name_state(&base_write, name);
+        base.set_visible_state(saved.visible);
+        base.set_matrix(saved.matrix.to_matrix());
+        if let Some(timeline) = saved.movie_clip {
+            let clip = display_object
+                .as_movie_clip()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            clip.set_current_frame(timeline.current_frame);
+            clip.set_tag_stream_position(timeline.tag_stream_pos);
+            if timeline.frames_loaded >= 0 {
+                clip.set_cur_preload_frame(
+                    timeline
+                        .frames_loaded
+                        .saturating_add(1)
+                        .clamp(0, i32::from(u16::MAX)) as u16,
+                );
+            }
+            if timeline.playing {
+                clip.play();
+            } else {
+                clip.stop(context);
+            }
+        } else if display_object.as_movie_clip().is_some() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        display_object.invalidate_cached_bitmap();
+    }
+
+    let restored = snapshot_display_tree(stage)
+        .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+    if restored.len() != saved_nodes.len()
+        || restored.iter().zip(saved_nodes).any(|(actual, saved)| {
+            actual.path != saved.path
+                || actual.character_id != saved.character_id
+                || actual.depth != saved.depth
+        })
+    {
+        tracing::warn!(
+            saved_nodes = saved_nodes.len(),
+            restored_nodes = restored.len(),
+            "state display-tree reconstruction did not match the archive"
+        );
+        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+    }
+    Ok(())
 }
 
 #[derive(Collect)]
@@ -480,52 +661,13 @@ impl Avm1RuntimeSnapshot {
     /// Restore these values after all referenced graph shells have been allocated.
     pub(crate) fn restore_into<'gc>(
         &self,
-        avm1: &mut Avm1<'gc>,
-        stage: DisplayObject<'gc>,
-        mc: &Mutation<'gc>,
+        context: &mut UpdateContext<'gc>,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Result<(), PlayerStateRestoreError> {
-        let current_tree = snapshot_display_tree(stage)
-            .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-        if self.display_tree.len() != current_tree.len()
-            || self
-                .display_tree
-                .iter()
-                .zip(&current_tree)
-                .any(|(saved, current)| {
-                    saved.path != current.path
-                        || saved.character_id != current.character_id
-                        || saved.depth != current.depth
-                        || saved.movie_clip != current.movie_clip
-                })
-        {
-            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
-        }
-        let display_objects = self
-            .display_tree
-            .iter()
-            .map(|saved| {
-                resolve_display_path(stage, &saved.path)
-                    .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for (saved, display_object) in self.display_tree.iter().zip(display_objects) {
-            let name = saved
-                .name
-                .as_ref()
-                .map(|name| {
-                    name.to_wstring()
-                        .map(|name| AvmString::new(mc, name))
-                        .ok_or(PlayerStateRestoreError::InvalidNodeData)
-                })
-                .transpose()?;
-            let base = display_object.base();
-            let base_write = Gc::write(mc, base);
-            DisplayObjectBase::set_name_state(&base_write, name);
-            base.set_visible_state(saved.visible);
-            display_object.base().set_matrix(saved.matrix.to_matrix());
-            display_object.invalidate_cached_bitmap();
-        }
+        restore_display_tree(&self.display_tree, context)?;
+        let mc = context.gc_context;
+        let stage = DisplayObject::Stage(context.stage);
+        let avm1 = &mut *context.avm1;
         let stack = self
             .stack
             .iter()
@@ -563,7 +705,10 @@ impl Avm1RuntimeSnapshot {
             false,
             graph,
         )?;
-        avm1.restore_clip_exec_list(mc, stage, &self.clip_exec_paths)?;
+        if let Err(error) = avm1.restore_clip_exec_list(mc, stage, &self.clip_exec_paths) {
+            tracing::warn!(?error, "failed to restore AVM1 clip execution list");
+            return Err(error);
+        }
         Ok(())
     }
 }
