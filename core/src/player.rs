@@ -3363,6 +3363,39 @@ mod player_state_tests {
                 .append_snapshot_records(&mut archive)
                 .unwrap();
             assert!(!context.load_manager.is_empty());
+            let movie_id = archive
+                .movie_loaders
+                .iter()
+                .find(|loader| loader.handle == handle)
+                .and_then(|loader| loader.movie_data)
+                .expect("pending LoadBytes manager record retains its SWF movie");
+            let movie_data = archive.restore_swf_movie_data(movie_id).unwrap();
+            let movie = crate::tag_utils::SwfMovie::new(context.gc(), movie_data);
+            let mut activation = Avm2Activation::from_nothing(context);
+            let cold_loader_info = crate::avm2::object::LoaderInfoObject::not_yet_loaded(
+                &mut activation,
+                movie,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            drop(activation);
+            let cold_target =
+                crate::loader::reconstruct_load_bytes_target(context, movie, cold_loader_info);
+            let source_target = context
+                .post_frame_callbacks
+                .first()
+                .unwrap()
+                .data
+                .as_movie_clip()
+                .expect("LoadBytes callback holds the detached MovieClip root");
+            assert_eq!(cold_target.frames_loaded(), source_target.frames_loaded());
+            assert_eq!(cold_target.current_frame(), source_target.current_frame());
+            assert_eq!(
+                cold_target.tag_stream_position(),
+                source_target.tag_stream_position()
+            );
             for callback in context.post_frame_callbacks.iter() {
                 let display_path = crate::loader::snapshot_display_object_path(callback.data);
                 assert_eq!(
