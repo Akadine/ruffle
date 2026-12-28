@@ -3797,6 +3797,29 @@ mod player_state_tests {
                         crate::avm2::Value::Object(date),
                         context.gc_context,
                     );
+                    let regexp = crate::avm2::object::RegExpObject::new_for_snapshot(
+                        context.gc_context,
+                        context.avm2.classes().regexp,
+                    );
+                    {
+                        let mut state = regexp.regexp_mut(context.gc_context);
+                        state.set_source(AvmString::new_utf8(context.gc_context, "[a-z]+"));
+                        state.set_flags(
+                            crate::avm2::object::RegExpFlags::GLOBAL
+                                | crate::avm2::object::RegExpFlags::IGNORE_CASE,
+                        );
+                        state.set_last_index(3);
+                    }
+                    regexp.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "checkpointNote"),
+                        crate::avm2::Value::Integer(943),
+                        context.gc_context,
+                    );
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "regexpMarker"),
+                        crate::avm2::Value::Object(regexp.into()),
+                        context.gc_context,
+                    );
                     context.timers.add_timer(
                         crate::timer::TimerCallback::Avm2Callback {
                             closure: None,
@@ -3825,6 +3848,12 @@ mod player_state_tests {
                 .nodes
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.date_object.v1")
+        );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.regexp_object.v1")
         );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
 
@@ -3868,7 +3897,27 @@ mod player_state_tests {
                                 Some(crate::avm2::Value::Integer(842))
                             )
                     );
-                    marker_matches && date_matches
+                    let regexp_matches = matches!(
+                        script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "regexpMarker"),
+                        ),
+                        Some(crate::avm2::Value::Object(
+                            crate::avm2::Object::RegExpObject(regexp)
+                        )) if regexp.regexp().source().to_utf8_lossy() == "[a-z]+"
+                            && regexp.regexp().last_index() == 3
+                            && regexp.regexp().flags().contains(
+                                crate::avm2::object::RegExpFlags::GLOBAL
+                                    | crate::avm2::object::RegExpFlags::IGNORE_CASE
+                            )
+                            && matches!(
+                                regexp.get_dynamic_property(AvmString::new_utf8(
+                                    context.gc_context,
+                                    "checkpointNote",
+                                )),
+                                Some(crate::avm2::Value::Integer(943))
+                            )
+                    );
+                    marker_matches && date_matches && regexp_matches
                 })
         });
         assert!(global_matches);

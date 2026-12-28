@@ -196,6 +196,7 @@ pub use crate::avm2::object::xml_list_object::{
 pub use crate::avm2::object::xml_object::{
     NotificationCommand, XmlObject, XmlObjectWeak, xml_allocator,
 };
+pub(crate) use crate::avm2::regexp::RegExpFlags;
 use crate::font::Font;
 
 /// Represents an object that can be directly interacted with by the AVM2
