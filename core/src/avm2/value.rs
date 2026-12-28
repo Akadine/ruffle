@@ -117,6 +117,7 @@ impl Avm2ValueSnapshot {
     }
 
     /// Stable JSON payload used inside future AVM2 runtime-node codecs.
+    #[allow(dead_code)] // Used when AVM2 runtime-node codecs are connected.
     pub(crate) fn to_json_value(&self) -> serde_json::Value {
         match self {
             Self::Undefined => serde_json::json!({"kind":"undefined"}),
@@ -132,6 +133,7 @@ impl Avm2ValueSnapshot {
     }
 
     /// Parse a stable AVM2 value payload.
+    #[allow(dead_code)] // Used when AVM2 runtime-node codecs are connected.
     pub(crate) fn from_json_value(
         value: &serde_json::Value,
     ) -> Result<Self, PlayerStateRestoreError> {

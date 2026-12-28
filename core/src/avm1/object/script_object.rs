@@ -1534,12 +1534,12 @@ fn snapshot_node_id_from_json(
         .ok_or(PlayerStateRestoreError::InvalidNodeData)
 }
 
-impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
     }
 
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
@@ -1561,7 +1561,7 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
         )))
     }
 
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,
@@ -1716,12 +1716,12 @@ impl PlayerStateNodeCodec for Avm1ObjectSnapshotCodec {
     }
 }
 
-impl PlayerStateNodeCodec for Avm1FunctionObjectSnapshotCodec {
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1FunctionObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG
     }
 
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
@@ -1740,7 +1740,7 @@ impl PlayerStateNodeCodec for Avm1FunctionObjectSnapshotCodec {
         )))
     }
 
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,
@@ -1751,12 +1751,12 @@ impl PlayerStateNodeCodec for Avm1FunctionObjectSnapshotCodec {
     }
 }
 
-impl PlayerStateNodeCodec for Avm1ExternalFunctionSnapshotCodec {
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ExternalFunctionSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG
     }
 
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
@@ -1775,7 +1775,7 @@ impl PlayerStateNodeCodec for Avm1ExternalFunctionSnapshotCodec {
         )))
     }
 
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,
@@ -1790,12 +1790,12 @@ impl PlayerStateNodeCodec for Avm1ExternalFunctionSnapshotCodec {
 /// native callable node after graph shells and own properties are restored.
 pub struct Avm1NativeFunctionAliasSnapshotCodec;
 
-impl PlayerStateNodeCodec for Avm1NativeFunctionAliasSnapshotCodec {
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1NativeFunctionAliasSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG
     }
 
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
@@ -1814,7 +1814,7 @@ impl PlayerStateNodeCodec for Avm1NativeFunctionAliasSnapshotCodec {
         )))
     }
 
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,
@@ -1825,12 +1825,12 @@ impl PlayerStateNodeCodec for Avm1NativeFunctionAliasSnapshotCodec {
     }
 }
 
-impl PlayerStateNodeCodec for Avm1DisplayObjectSnapshotCodec {
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1DisplayObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG
     }
 
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
@@ -1849,7 +1849,7 @@ impl PlayerStateNodeCodec for Avm1DisplayObjectSnapshotCodec {
         )))
     }
 
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,
@@ -1860,12 +1860,12 @@ impl PlayerStateNodeCodec for Avm1DisplayObjectSnapshotCodec {
     }
 }
 
-impl PlayerStateNodeCodec for Avm1ButtonSnapshotCodec {
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ButtonSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         BUTTON_SNAPSHOT_TYPE_TAG
     }
 
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
@@ -1884,7 +1884,7 @@ impl PlayerStateNodeCodec for Avm1ButtonSnapshotCodec {
         )))
     }
 
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,
@@ -1895,12 +1895,12 @@ impl PlayerStateNodeCodec for Avm1ButtonSnapshotCodec {
     }
 }
 
-impl PlayerStateNodeCodec for Avm1EditTextSnapshotCodec {
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1EditTextSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         EDIT_TEXT_SNAPSHOT_TYPE_TAG
     }
 
-    fn allocate_shell<'gc>(
+    fn allocate_shell(
         &self,
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
@@ -1919,7 +1919,7 @@ impl PlayerStateNodeCodec for Avm1EditTextSnapshotCodec {
         )))
     }
 
-    fn restore_edges<'gc>(
+    fn restore_edges(
         &self,
         mc: &Mutation<'gc>,
         shell: Gc<'gc, ()>,

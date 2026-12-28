@@ -46,7 +46,8 @@ pub use value::{Avm1ValueSnapshot, Value};
 ///
 /// This registry is intentionally explicit: adding a runtime node kind requires
 /// both a stable archive tag and a two-phase codec before it can be restored.
-pub fn player_state_node_codecs() -> Vec<Box<dyn crate::player_state::PlayerStateNodeCodec>> {
+pub fn player_state_node_codecs<'gc>()
+-> Vec<Box<dyn crate::player_state::PlayerStateNodeCodec<'gc> + 'gc>> {
     vec![
         Box::new(object::Avm1ObjectSnapshotCodec),
         Box::new(object::Avm1DisplayObjectSnapshotCodec),
