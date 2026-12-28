@@ -69,6 +69,11 @@ struct DomainDataMut<'gc> {
 const MIN_DOMAIN_MEMORY_LENGTH: usize = 1024;
 
 impl<'gc> Domain<'gc> {
+    /// Create a weak handle for the AVM2 domain registry.
+    pub(crate) fn downgrade(self) -> DomainWeak<'gc> {
+        DomainWeak(Gc::downgrade(self.0))
+    }
+
     fn cell(self) -> Ref<'gc, DomainDataMut<'gc>> {
         Gc::as_ref(self.0).cell.borrow()
     }
@@ -154,6 +159,8 @@ impl<'gc> Domain<'gc> {
                 default_domain_memory: OnceLock::from(domain_memory),
             },
         ));
+
+        context.avm2.register_domain(this);
 
         #[cfg(feature = "egui")]
         {
@@ -457,3 +464,10 @@ impl PartialEq for Domain<'_> {
 }
 
 impl Eq for Domain<'_> {}
+
+impl<'gc> DomainWeak<'gc> {
+    /// Upgrade a registered domain without extending its lifetime permanently.
+    pub(crate) fn upgrade(self, mc: &Mutation<'gc>) -> Option<Domain<'gc>> {
+        GcWeak::upgrade(self.0, mc).map(Domain)
+    }
+}
