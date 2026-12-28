@@ -1626,10 +1626,25 @@ fn snapshot_loader_info<'gc>(
     if info.loader().is_some() && owner_loader_handle.is_none() {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
-    let (movie, is_stage) = match info.loader_stream() {
-        LoaderStream::NotYetLoaded(movie, None, is_stage) => (movie, is_stage),
+    let (movie, root, is_stage) = match info.loader_stream() {
+        LoaderStream::NotYetLoaded(movie, root, is_stage) => (movie, root, is_stage),
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
+    #[cfg(feature = "serde")]
+    let target_display_path: Option<crate::player_state::DisplayObjectPathSnapshot> =
+        root.map(crate::loader::snapshot_display_object_path);
+    #[cfg(not(feature = "serde"))]
+    let target_display_path: Option<crate::player_state::DisplayObjectPathSnapshot> = {
+        if root.is_some() {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        None
+    };
+    #[cfg(feature = "serde")]
+    let target_display_path_json = serde_json::to_value(&target_display_path)
+        .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    #[cfg(not(feature = "serde"))]
+    let target_display_path_json = serde_json::Value::Null;
     let (id, is_new) = graph.begin_node(info.0, LOADER_INFO_OBJECT_TYPE_TAG)?;
     if !is_new {
         return Ok(id);
@@ -1693,7 +1708,8 @@ fn snapshot_loader_info<'gc>(
             "is_stage":is_stage,
             "owner_loader_handle":owner_loader_handle,
             "stream_kind":"not_yet_loaded",
-            "has_display_root":false,
+            "has_display_root":target_display_path.is_some(),
+            "target_display_path":target_display_path_json,
             "has_loader":loader_node.is_some(),
             "loader_node":loader_node.map(NodeId::get),
             "init_event_fired":info.init_event_fired(),
@@ -1791,6 +1807,27 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderStageObjectNodeCodec<'gc> {
     }
 }
 
+fn validate_loader_info_display_path(
+    payload: &serde_json::Value,
+    has_display_root: bool,
+) -> Result<(), PlayerStateRestoreError> {
+    #[cfg(feature = "serde")]
+    {
+        let display_path = serde_json::from_value::<
+            Option<crate::player_state::DisplayObjectPathSnapshot>,
+        >(payload["target_display_path"].clone())
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        if has_display_root != display_path.is_some() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+    }
+    #[cfg(not(feature = "serde"))]
+    if has_display_root || !payload["target_display_path"].is_null() {
+        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+    }
+    Ok(())
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
     fn type_tag(&self) -> &'static str {
         LOADER_INFO_OBJECT_TYPE_TAG
@@ -1804,9 +1841,12 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
         let has_loader = payload["has_loader"]
             .as_bool()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let has_display_root = payload["has_display_root"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        validate_loader_info_display_path(payload, has_display_root)?;
         if payload["kind"].as_str() != Some("loader_info")
             || payload["stream_kind"].as_str() != Some("not_yet_loaded")
-            || payload["has_display_root"].as_bool() != Some(false)
             || (has_loader && payload["loader_node"].as_u64().is_none())
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
@@ -1836,10 +1876,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
         let has_loader = record.payload["has_loader"]
             .as_bool()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let has_display_root = record.payload["has_display_root"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        validate_loader_info_display_path(&record.payload, has_display_root)?;
         if !record.weak_refs.is_empty()
             || record.payload["kind"].as_str() != Some("loader_info")
             || record.payload["stream_kind"].as_str() != Some("not_yet_loaded")
-            || record.payload["has_display_root"].as_bool() != Some(false)
             || (has_loader && record.payload["loader_node"].as_u64().is_none())
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
