@@ -14,19 +14,22 @@ use crate::avm2::namespace::Namespace;
 use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, DateObject, DictionaryObject,
     FunctionObject, FunctionObjectData, LoaderInfoObject, LoaderStream, NamespaceObject, Object,
-    RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper, TObject, VectorObject,
+    RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper, StageObject, TObject,
+    VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
 use crate::avm2::value::Avm2ValueSnapshot;
 use crate::avm2::vector::VectorStorage;
 use crate::context::UpdateContext;
+use crate::display_object::{DisplayObject, LoaderDisplay, TDisplayObject as _};
 use crate::loader::ContentType;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateHeader,
     PlayerStateNodeCodec, PlayerStateRestoreError, RestoredPlayerGraph, RuntimeNodeRecord,
     SnapshotString,
 };
+use crate::prelude::TDisplayObjectContainer as _;
 use crate::string::AvmString;
 use crate::tag_utils::{SwfMovie, SwfMovieData};
 use gc_arena::{DynamicRoot, DynamicRootSet, Gc, Mutation, Rootable};
@@ -37,6 +40,7 @@ const ARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.array_object.v1";
 const EVENT_DISPATCHER_TYPE_TAG: &str = "ruffle.avm2.event_dispatcher.v1";
 const UNCAUGHT_ERROR_EVENTS_TYPE_TAG: &str = "ruffle.avm2.uncaught_error_events.v1";
 const LOADER_INFO_OBJECT_TYPE_TAG: &str = "ruffle.avm2.loader_info_object.v1";
+const LOADER_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.loader_stage_object.v1";
 const FUNCTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.function_object.v1";
 const CUSTOM_SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.custom_script_object.v1";
 const CLASS_OBJECT_TYPE_TAG: &str = "ruffle.avm2.class_object.v1";
@@ -1458,6 +1462,12 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                     unsafe { LoaderInfoObject::from_snapshot_shell(graph.get_erased(id)?) };
                 Ok(Object::LoaderInfoObject(loader_info))
             }
+            Some(LOADER_STAGE_OBJECT_TYPE_TAG) => {
+                // SAFETY: the Loader StageObject tag is allocated by its node codec.
+                Ok(Object::StageObject(unsafe {
+                    StageObject(Gc::cast(graph.get_erased(id)?))
+                }))
+            }
             Some(CUSTOM_SCRIPT_OBJECT_TYPE_TAG) => {
                 // SAFETY: the custom-object tag also allocates ScriptObjectData.
                 let object = unsafe {
@@ -1515,6 +1525,11 @@ struct LoaderInfoNodeCodec<'gc> {
     movies: Vec<SwfMovie<'gc>>,
 }
 
+struct LoaderStageObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+    movies: Vec<SwfMovie<'gc>>,
+}
+
 fn loader_info_content_type(value: ContentType) -> &'static str {
     match value {
         ContentType::Swf => "swf",
@@ -1540,12 +1555,74 @@ fn restore_loader_info_content_type(
     }
 }
 
+fn snapshot_loader_stage_object<'gc>(
+    loader: StageObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let loader_class = context.avm2.classes().loader;
+    if loader.base().instance_class() != loader_class.inner_class_definition()
+        || !loader.base().values().is_empty()
+        || !loader
+            .base()
+            .proto()
+            .is_some_and(|proto| Object::ptr_eq(proto, loader_class.prototype()))
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let loader_display = match loader.display_object() {
+        DisplayObject::LoaderDisplay(loader_display) => loader_display,
+        _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+    };
+    if loader_display.iter_render_list().next().is_some() {
+        // Child display objects need their own portable display-tree codec.
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let loader_info = loader
+        .get_slot(crate::avm2::globals::slots::flash_display_loader::_CONTENT_LOADER_INFO)
+        .as_object()
+        .and_then(Object::as_loader_info_object)
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    if !loader_info
+        .loader()
+        .is_some_and(|owner| Gc::ptr_eq(owner.0, loader.0))
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+
+    let (id, is_new) = graph.begin_node(loader.0, LOADER_STAGE_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let loader_info_id = snapshot_object_root(loader_info.into(), context, graph)?;
+    let movie_data = graph.add_swf_movie_data(
+        loader_display
+            .movie()
+            .snapshot()
+            .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?,
+    )?;
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"loader_stage_object",
+            "movie_data":movie_data.get(),
+            "loader_info":loader_info_id.get(),
+        }),
+        vec![loader_info_id],
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 fn snapshot_loader_info<'gc>(
     info: LoaderInfoObject<'gc>,
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
-    let owner_loader_handle = context.load_manager.handle_for_loader_info(info);
+    let owner_loader_handle = context
+        .load_manager
+        .handle_for_loader_info(info)
+        .or_else(|| info.owner_loader_handle());
     if info.loader().is_some() && owner_loader_handle.is_none() {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
@@ -1563,7 +1640,12 @@ fn snapshot_loader_info<'gc>(
             .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?,
     )?;
     let base = info.gc_base();
-    let mut strong_refs = Vec::new();
+    let loader_node = if let Some(loader) = info.loader() {
+        Some(snapshot_object_root(loader.into(), context, graph)?)
+    } else {
+        None
+    };
+    let mut strong_refs = loader_node.into_iter().collect::<Vec<_>>();
     let mut properties = Vec::new();
     for (key, property) in ScriptObjectWrapper(base).values().iter() {
         let key = match key {
@@ -1612,7 +1694,8 @@ fn snapshot_loader_info<'gc>(
             "owner_loader_handle":owner_loader_handle,
             "stream_kind":"not_yet_loaded",
             "has_display_root":false,
-            "has_loader":false,
+            "has_loader":loader_node.is_some(),
+            "loader_node":loader_node.map(NodeId::get),
             "init_event_fired":info.init_event_fired(),
             "complete_event_fired":info.complete_event_fired(),
             "content_type":loader_info_content_type(info.content_type_for_snapshot()),
@@ -1630,6 +1713,84 @@ fn snapshot_loader_info<'gc>(
     Ok(id)
 }
 
+impl<'gc> PlayerStateNodeCodec<'gc> for LoaderStageObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        LOADER_STAGE_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("loader_stage_object")
+            || payload["loader_info"].as_u64().is_none()
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let movie_id = payload["movie_data"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let movie = *self
+            .movies
+            .get(movie_id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let display = LoaderDisplay::snapshot_shell(mc, movie);
+        let loader = StageObject::for_display_object(mc, display.into(), self.class);
+        display.restore_avm2_object(mc, loader);
+        Ok(Gc::erase(loader.0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty()
+            || record.payload["kind"].as_str() != Some("loader_stage_object")
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let loader_info_id = record.payload["loader_info"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if record.strong_refs != [loader_info_id] {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let movie_id = record.payload["movie_data"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if self.movies.get(movie_id).is_none() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: the Loader StageObject tag is allocated by this codec's shell allocator.
+        let loader = unsafe { StageObject(Gc::cast(shell)) };
+        if loader.base().instance_class() != self.class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let display = match loader.display_object() {
+            DisplayObject::LoaderDisplay(display) => display,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        let loader_info = Avm2ObjectNodeCodec::object_from_graph(graph, loader_info_id)?
+            .as_loader_info_object()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        loader.set_slot_no_coerce(
+            crate::avm2::globals::slots::flash_display_loader::_CONTENT_LOADER_INFO,
+            loader_info.into(),
+            mc,
+        );
+        display.restore_avm2_object(mc, loader);
+        Ok(())
+    }
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
     fn type_tag(&self) -> &'static str {
         LOADER_INFO_OBJECT_TYPE_TAG
@@ -1640,10 +1801,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        let has_loader = payload["has_loader"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         if payload["kind"].as_str() != Some("loader_info")
             || payload["stream_kind"].as_str() != Some("not_yet_loaded")
             || payload["has_display_root"].as_bool() != Some(false)
-            || payload["has_loader"].as_bool() != Some(false)
+            || (has_loader && payload["loader_node"].as_u64().is_none())
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
         }
@@ -1669,11 +1833,14 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
         record: &RuntimeNodeRecord,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Result<(), PlayerStateRestoreError> {
+        let has_loader = record.payload["has_loader"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         if !record.weak_refs.is_empty()
             || record.payload["kind"].as_str() != Some("loader_info")
             || record.payload["stream_kind"].as_str() != Some("not_yet_loaded")
             || record.payload["has_display_root"].as_bool() != Some(false)
-            || record.payload["has_loader"].as_bool() != Some(false)
+            || (has_loader && record.payload["loader_node"].as_u64().is_none())
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -1694,6 +1861,24 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
         // SAFETY: the LoaderInfo tag is allocated by this codec's shell allocator.
         let info = unsafe { LoaderInfoObject::from_snapshot_shell(shell) };
         let mut expected_refs = Vec::new();
+        let owner_loader = if has_loader {
+            let id = record.payload["loader_node"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(
+                Avm2ObjectNodeCodec::object_from_graph(graph, id)?
+                    .as_stage_object()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )
+        } else {
+            if !record.payload["loader_node"].is_null() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            None
+        };
         restore_script_properties(
             mc,
             info.gc_base(),
@@ -1758,6 +1943,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
         info.restore_snapshot_state(
             mc,
             LoaderStream::NotYetLoaded(movie, None, is_stage),
+            owner_loader,
             shared_events,
             uncaught_error_events,
             init_event_fired,
@@ -3534,6 +3720,10 @@ pub(crate) fn player_state_node_codecs<'gc>(
             event_dispatcher: false,
             uncaught_error_events: true,
         }),
+        Box::new(LoaderStageObjectNodeCodec {
+            class: context.avm2.classes().loader,
+            movies: movies.clone(),
+        }),
         Box::new(LoaderInfoNodeCodec {
             class: context.avm2.classes().loaderinfo,
             movies,
@@ -3573,6 +3763,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::ClassObject(class_object) = object {
         return snapshot_class_object(class_object, context, graph);
+    }
+    if let Object::StageObject(loader) = object {
+        return snapshot_loader_stage_object(loader, context, graph);
     }
     if let Object::LoaderInfoObject(loader_info) = object {
         return snapshot_loader_info(loader_info, context, graph);
