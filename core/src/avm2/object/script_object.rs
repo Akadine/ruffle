@@ -320,7 +320,11 @@ impl<'gc> ScriptObjectWrapper<'gc> {
     }
 
     pub fn set_proto(&self, mc: &Mutation<'gc>, proto: Object<'gc>) {
-        unlock!(Gc::write(mc, self.0), ScriptObjectData, proto).set(Some(proto));
+        self.set_proto_option(mc, Some(proto));
+    }
+
+    pub fn set_proto_option(&self, mc: &Mutation<'gc>, proto: Option<Object<'gc>>) {
+        unlock!(Gc::write(mc, self.0), ScriptObjectData, proto).set(proto);
     }
 
     pub fn get_next_enumerant(self, last_index: u32) -> u32 {

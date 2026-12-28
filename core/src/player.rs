@@ -3100,6 +3100,14 @@ mod player_state_tests {
                 crate::avm2::Value::Number(43.25),
                 context.gc_context,
             );
+            let custom_proto = crate::avm2::object::ScriptObject::new_object(context);
+            custom_proto.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "prototypeMarker"),
+                crate::avm2::Value::Integer(73),
+                context.gc_context,
+            );
+            root.set_proto(context.gc_context, custom_proto);
+            array.base().set_proto_option(context.gc_context, None);
             array
                 .storage_mut(context.gc_context)
                 .set(0, crate::avm2::Value::Object(root));
@@ -3235,7 +3243,21 @@ mod player_state_tests {
                 context.gc_context,
                 "marker",
             )), Some(crate::avm2::Value::Number(value)) if value == 43.25);
-            cycle_matches && hole_matches && tail_matches && marker_matches
+            let prototype_matches = root.proto().is_some_and(|proto| {
+                matches!(
+                    proto.get_dynamic_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "prototypeMarker",
+                    )),
+                    Some(crate::avm2::Value::Integer(73))
+                )
+            });
+            cycle_matches
+                && hole_matches
+                && tail_matches
+                && marker_matches
+                && prototype_matches
+                && items.base().proto().is_none()
         });
         assert!(graph_matches);
     }
@@ -3380,6 +3402,13 @@ mod player_state_tests {
                 crate::avm2::Value::Integer(29),
                 context.gc_context,
             );
+            let custom_proto = crate::avm2::object::ScriptObject::new_object(context);
+            custom_proto.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "prototypeMarker"),
+                crate::avm2::Value::Integer(73),
+                context.gc_context,
+            );
+            captured.set_proto(context.gc_context, custom_proto);
             let scope = ScopeChain::new(context.avm2.playerglobals_domain()).chain(
                 context.gc_context,
                 &[Scope::new(crate::avm2::Value::Object(captured.into()))],
@@ -3391,6 +3420,15 @@ mod player_state_tests {
                 Some(crate::avm2::Value::Object(captured.into())),
                 None,
             );
+            let function_base_proto = crate::avm2::object::ScriptObject::new_object(context);
+            function_base_proto.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "functionBasePrototypeMarker"),
+                crate::avm2::Value::Integer(101),
+                context.gc_context,
+            );
+            function
+                .base()
+                .set_proto(context.gc_context, function_base_proto);
             function.set_executable(
                 crate::avm2::BoundMethod::from_method(
                     method,
@@ -3470,6 +3508,25 @@ mod player_state_tests {
                     ),
                 Some(crate::avm2::Value::Integer(29))
             );
+            let custom_prototype_matches = scope_object.proto().is_some_and(|prototype| {
+                matches!(
+                    prototype.get_dynamic_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "prototypeMarker",
+                    )),
+                    Some(crate::avm2::Value::Integer(73))
+                )
+            });
+            let function_base_prototype_matches =
+                function.base().proto().is_some_and(|prototype| {
+                    matches!(
+                        prototype.get_dynamic_property(AvmString::new_utf8(
+                            context.gc_context,
+                            "functionBasePrototypeMarker",
+                        )),
+                        Some(crate::avm2::Value::Integer(101))
+                    )
+                });
             let prototype_matches = function.prototype().is_some_and(|prototype| {
                 matches!(
                     prototype.get_dynamic_property(AvmString::new_utf8(
@@ -3484,6 +3541,8 @@ mod player_state_tests {
                 && superclass_matches
                 && receiver_matches
                 && value_matches
+                && custom_prototype_matches
+                && function_base_prototype_matches
                 && prototype_matches
         });
         assert!(function_matches);
