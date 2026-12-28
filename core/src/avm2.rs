@@ -31,6 +31,7 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_wstr::WStr;
 use swf::DoAbc2Flag;
 use swf::avm2::read::Reader;
+use swf::avm2::types::{Index, Method as AbcMethod};
 use swf::error::AbcParseError;
 
 pub mod activation;
@@ -300,6 +301,41 @@ impl<'gc> Avm2<'gc> {
             .get(id as usize)
             .copied()?
             .upgrade(mc)
+    }
+
+    /// Resolve an archive method key against a loaded target TranslationUnit.
+    /// Returns `None` for missing units, out-of-range indexes, or a function-flag
+    /// mismatch; bytecode verification and method loading remain lazy.
+    #[allow(dead_code)] // The FunctionObject codec will consume this resolver.
+    pub(crate) fn resolve_method_by_snapshot_id(
+        context: &mut UpdateContext<'gc>,
+        unit_id: u32,
+        method_index: u32,
+        is_function: bool,
+    ) -> Result<Option<Method<'gc>>, Error<'gc>> {
+        let Some(unit) = context
+            .avm2
+            .translation_unit_by_id(context.gc_context, unit_id)
+        else {
+            return Ok(None);
+        };
+        if method_index as usize >= unit.abc().methods.len() {
+            return Ok(None);
+        }
+
+        let domain = unit.domain();
+        let mut activation = Activation::from_domain(context, domain);
+        activation.set_outer(ScopeChain::new(domain));
+        let method = unit.load_method(
+            Index::<AbcMethod>::new(method_index),
+            is_function,
+            &mut activation,
+        )?;
+        if method.is_function() == is_function {
+            Ok(Some(method))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Snapshot domain IDs and parent links without retaining weak domains.
