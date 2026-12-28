@@ -7,8 +7,15 @@ use crate::avm1::object::stage_object::resolve_path_property;
 use crate::avm1::property::Attribute;
 use crate::avm1::{Object, Value};
 use crate::display_object::TDisplayObject;
+use crate::player_state::{
+    NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
+    RestoredPlayerGraph,
+};
 use crate::string::AvmString;
+use gc_arena::barrier::unlock;
+use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
+use std::cell::Cell;
 
 /// Indicates what kind of scope a scope is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,7 +43,9 @@ pub struct Scope<'gc> {
     parent: Option<Gc<'gc, Scope<'gc>>>,
     #[collect(require_static)]
     class: ScopeClass,
-    values: Object<'gc>,
+    values: Lock<Object<'gc>>,
+    /// Marks a placeholder global scope reconstructed from a portable function closure.
+    snapshot_global_case_sensitive: Cell<Option<bool>>,
 }
 
 impl<'gc> Scope<'gc> {
@@ -45,7 +54,8 @@ impl<'gc> Scope<'gc> {
         Scope {
             parent: None,
             class: ScopeClass::Global,
-            values: globals,
+            values: Lock::new(globals),
+            snapshot_global_case_sensitive: Cell::new(None),
         }
     }
 
@@ -54,7 +64,8 @@ impl<'gc> Scope<'gc> {
         Scope {
             parent: Some(parent),
             class: ScopeClass::Local,
-            values: Object::new_without_proto(mc),
+            values: Lock::new(Object::new_without_proto(mc)),
+            snapshot_global_case_sensitive: Cell::new(None),
         }
     }
 
@@ -68,7 +79,7 @@ impl<'gc> Scope<'gc> {
         let mut scope = (*parent).clone();
 
         if scope.class == ScopeClass::Target {
-            scope.values = clip;
+            scope.values = Lock::new(clip);
         } else {
             scope.parent = scope.parent.map(|p| Self::new_target_scope(p, clip, mc));
         }
@@ -84,7 +95,8 @@ impl<'gc> Scope<'gc> {
         Scope {
             parent: Some(parent_scope),
             class: ScopeClass::With,
-            values: with_object,
+            values: Lock::new(with_object),
+            snapshot_global_case_sensitive: Cell::new(None),
         }
     }
 
@@ -93,18 +105,19 @@ impl<'gc> Scope<'gc> {
         Scope {
             parent: Some(parent),
             class,
-            values: with_object,
+            values: Lock::new(with_object),
+            snapshot_global_case_sensitive: Cell::new(None),
         }
     }
 
     /// Returns a reference to the current local scope object.
-    pub fn locals(&self) -> &Object<'gc> {
-        &self.values
+    pub fn locals(&self) -> Object<'gc> {
+        self.values.get()
     }
 
     /// Returns a reference to the current local scope object.
     pub fn locals_cell(&self) -> Object<'gc> {
-        self.values
+        self.values.get()
     }
 
     /// Returns a reference to the parent scope object.
@@ -122,6 +135,133 @@ impl<'gc> Scope<'gc> {
         self.class
     }
 
+    /// Capture a closure scope chain, interning its local object bindings in the same graph.
+    pub(crate) fn snapshot_chain(
+        scope: Gc<'gc, Self>,
+        global_case_sensitive: bool,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<(serde_json::Value, Vec<NodeId>), PlayerStateGraphError> {
+        fn walk<'gc>(
+            scope: Gc<'gc, Scope<'gc>>,
+            global_case_sensitive: bool,
+            mc: &Mutation<'gc>,
+            graph: &mut PlayerStateGraphBuilder,
+            refs: &mut Vec<NodeId>,
+        ) -> Result<serde_json::Value, PlayerStateGraphError> {
+            let (class, values) = match scope.class {
+                ScopeClass::Global => ("global", None),
+                ScopeClass::Target => {
+                    let id = scope.values.get().snapshot_node(mc, graph)?;
+                    refs.push(id);
+                    ("target", Some(id.get()))
+                }
+                ScopeClass::Local => {
+                    let id = scope.values.get().snapshot_node(mc, graph)?;
+                    refs.push(id);
+                    ("local", Some(id.get()))
+                }
+                ScopeClass::With => {
+                    let id = scope.values.get().snapshot_node(mc, graph)?;
+                    refs.push(id);
+                    ("with", Some(id.get()))
+                }
+            };
+            let parent = scope
+                .parent
+                .map(|parent| walk(parent, global_case_sensitive, mc, graph, refs))
+                .transpose()?;
+            Ok(serde_json::json!({
+                "class": class,
+                "values": values,
+                "global_case_sensitive": (scope.class == ScopeClass::Global)
+                    .then_some(global_case_sensitive),
+                "parent": parent,
+            }))
+        }
+
+        let mut refs = Vec::new();
+        let snapshot = walk(scope, global_case_sensitive, mc, graph, &mut refs)?;
+        Ok((snapshot, refs))
+    }
+
+    /// Reconstruct a captured scope chain after all referenced objects have shells.
+    pub(crate) fn restore_chain(
+        mc: &Mutation<'gc>,
+        snapshot: &serde_json::Value,
+        graph: &RestoredPlayerGraph<'gc>,
+        expected_refs: &mut Vec<NodeId>,
+    ) -> Result<Gc<'gc, Self>, PlayerStateRestoreError> {
+        let class = match snapshot["class"].as_str() {
+            Some("global") => ScopeClass::Global,
+            Some("target") => ScopeClass::Target,
+            Some("local") => ScopeClass::Local,
+            Some("with") => ScopeClass::With,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        let global_case_sensitive = if class == ScopeClass::Global {
+            Some(
+                snapshot["global_case_sensitive"]
+                    .as_bool()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )
+        } else {
+            None
+        };
+        let values = if class == ScopeClass::Global {
+            Object::new_without_proto(mc)
+        } else {
+            let raw_id = snapshot["values"]
+                .as_u64()
+                .and_then(|raw| u32::try_from(raw).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let id = NodeId::from_u32(raw_id).ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Object::from_snapshot_node(graph, id)?
+        };
+        let parent = if snapshot["parent"].is_null() {
+            None
+        } else {
+            Some(Self::restore_chain(
+                mc,
+                &snapshot["parent"],
+                graph,
+                expected_refs,
+            )?)
+        };
+        if (class == ScopeClass::Global) != parent.is_none() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::new(
+            mc,
+            Self {
+                parent,
+                class,
+                values: Lock::new(values),
+                snapshot_global_case_sensitive: Cell::new(global_case_sensitive),
+            },
+        ))
+    }
+
+    /// Replace placeholder globals in a restored closure with this Player's global objects.
+    pub(crate) fn rebind_snapshot_globals(
+        scope: Gc<'gc, Self>,
+        mc: &Mutation<'gc>,
+        case_sensitive: Object<'gc>,
+        case_insensitive: Object<'gc>,
+    ) {
+        for scope in Self::ancestors(scope) {
+            if let Some(is_case_sensitive) = scope.snapshot_global_case_sensitive.get() {
+                unlock!(Gc::write(mc, scope), Scope, values).set(if is_case_sensitive {
+                    case_sensitive
+                } else {
+                    case_insensitive
+                });
+                scope.snapshot_global_case_sensitive.set(None);
+            }
+        }
+    }
+
     /// Resolve a particular value in the scope chain and the object which this value would expect as its `this` parameter if called.
     ///
     /// Because scopes are object chains, the same rules for `Object::get`
@@ -136,9 +276,10 @@ impl<'gc> Scope<'gc> {
         loop {
             // The current target (`this` if it's a clip, otherwise the caller's target) stands in
             // for a removed clip that no longer takes part in variable resolution.
-            let values = match scope.values.as_display_object() {
+            let scope_values = scope.values.get();
+            let values = match scope_values.as_display_object() {
                 Some(clip) if clip.avm1_removed() => activation.target_clip_or_root().object1(),
-                _ => Some(scope.values),
+                _ => Some(scope_values),
             };
 
             if let Some(values) = values
@@ -174,6 +315,7 @@ impl<'gc> Scope<'gc> {
     ) -> Result<(), Error<'gc>> {
         let removed = self
             .values
+            .get()
             .as_display_object()
             .is_some_and(|o| o.avm1_removed());
 
