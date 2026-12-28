@@ -280,6 +280,7 @@ impl<'gc> GcRootData<'gc> {
         &mut OrphanManager<'gc>,
         &mut Vec<PostFrameCallback<'gc>>,
         &mut MouseData<'gc>,
+        &mut Vec<Gc<'gc, ()>>,
         DynamicRootSet<'gc>,
     ) {
         (
@@ -306,6 +307,7 @@ impl<'gc> GcRootData<'gc> {
             &mut self.orphan_manager,
             &mut self.post_frame_callbacks,
             &mut self.mouse_data,
+            &mut self.restore_shells,
             self.dynamic_root,
         )
     }
@@ -2278,24 +2280,28 @@ impl Player {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
 
-        self.enter_arena_mut(|mc, root, _| {
-            root.restore_shells.clear();
+        self.mutate_with_update_context_and_shells(|context, restore_shells| {
+            restore_shells.clear();
             let result = (|| {
                 let codecs = crate::avm1::player_state_node_codecs();
                 let codec_refs = codecs
                     .iter()
                     .map(|codec| codec.as_ref())
                     .collect::<Vec<_>>();
-                let graph =
-                    restore_player_state_graph(archive, mc, &mut root.restore_shells, &codec_refs)?;
+                let graph = restore_player_state_graph(
+                    archive,
+                    context.gc_context,
+                    restore_shells,
+                    &codec_refs,
+                )?;
                 archive
                     .avm1_runtime
                     .as_ref()
                     .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
-                    .restore_into(&mut root.avm1, DisplayObject::Stage(root.stage), mc, &graph)?;
+                    .restore_into(context, &graph)?;
                 Ok::<_, PlayerStateOperationError>(())
             })();
-            root.restore_shells.clear();
+            restore_shells.clear();
             result
         })?;
         self.restore_state_header(&archive.header)?;
@@ -2318,23 +2324,22 @@ impl Player {
         }
         archive.validate_swf(swf_sha256)?;
 
-        let restored_handles = self.enter_arena_mut(|mc, root, _| {
-            root.restore_shells.clear();
+        let restored_handles = self.mutate_with_update_context_and_shells(|context, restore_shells| {
+            restore_shells.clear();
             let result: Result<Vec<ObjectHandle>, PlayerStateOperationError> = (|| {
                 let codecs = crate::avm1::player_state_node_codecs();
                 let codec_refs = codecs
                     .iter()
                     .map(|codec| codec.as_ref())
                     .collect::<Vec<_>>();
-                let graph =
-                    restore_player_state_graph(archive, mc, &mut root.restore_shells, &codec_refs)?;
+                let graph = restore_player_state_graph(
+                    archive,
+                    context.gc_context,
+                    restore_shells,
+                    &codec_refs,
+                )?;
                 if let Some(avm1_runtime) = &archive.avm1_runtime {
-                    avm1_runtime.restore_into(
-                        &mut root.avm1,
-                        DisplayObject::Stage(root.stage),
-                        mc,
-                        &graph,
-                    )?;
+                    avm1_runtime.restore_into(context, &graph)?;
                 }
                 let root_id = graph
                     .roots()
@@ -2343,12 +2348,12 @@ impl Player {
                     .ok_or(crate::player_state::PlayerStateRestoreError::MissingNode)?;
                 let object = Object::from_snapshot_node(&graph, root_id)?;
                 Ok(vec![ObjectHandle::stash_in_root_set(
-                    mc,
-                    &root.dynamic_root,
+                    context.gc_context,
+                    &context.dynamic_root,
                     object,
                 )])
             })();
-            root.restore_shells.clear();
+            restore_shells.clear();
             result
         })?;
         self.restore_state_header(&archive.header)?;
@@ -2493,6 +2498,13 @@ impl Player {
     where
         F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
     {
+        self.mutate_with_update_context_and_shells(|context, _| f(context))
+    }
+
+    fn mutate_with_update_context_and_shells<F, R>(&mut self, f: F) -> R
+    where
+        F: for<'gc> FnOnce(&mut UpdateContext<'gc>, &mut Vec<Gc<'gc, ()>>) -> R,
+    {
         self.enter_arena_mut(|gc_context, gc_root, this| {
             #[allow(unused_variables)]
             let (
@@ -2519,6 +2531,7 @@ impl Player {
                 orphan_manager,
                 post_frame_callbacks,
                 mouse_data,
+                restore_shells,
                 dynamic_root,
             ) = gc_root.update_context_params();
 
@@ -2584,7 +2597,7 @@ impl Player {
 
             let prev_frame_rate = *update_context.frame_rate;
 
-            let ret = f(&mut update_context);
+            let ret = f(&mut update_context, restore_shells);
 
             // If we changed the framerate, let the audio handler now.
             if *update_context.frame_rate != prev_frame_rate {

@@ -997,6 +997,16 @@ impl<'gc> MovieClip<'gc> {
         self.0.current_frame()
     }
 
+    /// Position of the next timeline tag to process.
+    pub fn tag_stream_position(self) -> u64 {
+        self.0.tag_stream_pos.get()
+    }
+
+    /// Restore the timeline tag cursor after rebuilding a checkpoint display list.
+    pub fn set_tag_stream_position(self, position: u64) {
+        self.0.tag_stream_pos.set(position);
+    }
+
     /// Number of this clip's AVM1 frame-action blocks that have entered.
     pub fn avm1_frame_entries(self) -> u64 {
         self.0.avm1_frame_entries.get()

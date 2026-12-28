@@ -31,8 +31,8 @@
 //!   selected slot. `--routeFile` reloads that route by replaying its command prefix;
 //!   this is separate from runtime state serialization and does not modify Ruffle Desktop.
 //! * `stateSlot`, `saveState`, `restore`, and startup `--stateFile` -> partial AVM1 Player
-//!   archives. Replies say `partial: true`; the display tree must match, startup warms frame
-//!   1, and dynamic display-child allocation is not implemented yet.
+//!   archives. Replies say `partial: true`; startup preloads definitions and restores before
+//!   executing a frame, while unsupported per-instance/runtime state remains out of scope.
 //!
 //! Trace lines still honour the checkout's env gates (`RUFFLE_TRACE_AVM1`, `RUFFLE_TRACE_DISPLAY`),
 //! so a run sets the env for the lines it wants and the `trace` steps for when to open the gate.
@@ -45,6 +45,7 @@ use ruffle_core::events::{MouseButton, PlayerEvent};
 use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
 use ruffle_core::focus_tracker::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
 use ruffle_core::BoundsMode;
+use ruffle_core::limits::ExecutionLimit;
 use ruffle_core::logger;
 use ruffle_core::player_state::PlayerStateArchive;
 use ruffle_core::tag_utils::movie_from_path;
@@ -535,7 +536,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let movieBytes = std::fs::read(&moviePath)?;
     let swfSha256 = format!("{:x}", Sha256::digest(&movieBytes));
     let checkpoint = if let Some(path) = &routeFilePath {
-        let path = if path.is_absolute() { path.clone() } else { root.join(path) };
+        let path = if path.is_absolute() {
+            path.clone()
+        } else {
+            root.join(path)
+        };
         if std::fs::metadata(&path)?.len() > 20 * 1024 * 1024 {
             return Err("probe route is too large".into());
         }
@@ -605,7 +610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // one frame against the native worker's warmed first frame. Run frame 1 once here —
     // exactly one frame duration, so the frame accumulator stays aligned afterwards.
     let frame_rate = player.frame_rate();
-    if frame_rate > 0.0 {
+    if stateFilePath.is_none() && frame_rate > 0.0 {
         player.tick(FloatDuration::from_secs(1.0 / frame_rate));
         drop(player);
         // Loader futures take the Player lock; the worker must not hold it while
@@ -614,6 +619,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         player = playerArc.lock().map_err(|_| "player lock poisoned")?;
     }
     if let Some(path) = &stateFilePath {
+        let mut preload_passes = 0;
+        loop {
+            if player.preload(&mut ExecutionLimit::none()) {
+                break;
+            }
+            preload_passes += 1;
+            if preload_passes > 4096 {
+                return Err("player state restore could not finish SWF preloading".into());
+            }
+            drop(player);
+            executor.run();
+            player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+        }
         let path = if path.is_absolute() { path.clone() } else { root.join(path) };
         if std::fs::metadata(&path)?.len() > 20 * 1024 * 1024 {
             return Err("player state archive is too large".into());
@@ -623,6 +641,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         player.set_is_playing(false);
         player.restore_avm1_runtime_archive(&archive, &swfSha256)?;
         player.render();
+        // State files are taken at a paused frame boundary. The worker's CLI checkpoint
+        // protocol resumes playback at that cursor after the graph and derived view are ready.
+        player.set_is_playing(true);
     }
     let mut routeHistory: Vec<Value> = checkpoint
         .as_ref()
