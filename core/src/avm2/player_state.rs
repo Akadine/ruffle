@@ -5,6 +5,7 @@ use crate::avm2::Avm2;
 use crate::avm2::activation::Activation;
 use crate::avm2::array::ArrayStorage;
 use crate::avm2::bytearray::{Endian, ObjectEncoding};
+use crate::avm2::class::Class;
 use crate::avm2::domain::Domain;
 use crate::avm2::dynamic_map::DynamicKey;
 use crate::avm2::function::BoundMethod;
@@ -13,11 +14,12 @@ use crate::avm2::namespace::Namespace;
 use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, DateObject, DictionaryObject,
     FunctionObject, FunctionObjectData, NamespaceObject, Object, RegExpObject, ScriptObject,
-    ScriptObjectData, ScriptObjectWrapper, TObject,
+    ScriptObjectData, ScriptObjectWrapper, TObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
 use crate::avm2::value::Avm2ValueSnapshot;
+use crate::avm2::vector::VectorStorage;
 use crate::context::UpdateContext;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateHeader,
@@ -39,6 +41,7 @@ const REGEXP_OBJECT_TYPE_TAG: &str = "ruffle.avm2.regexp_object.v1";
 const DICTIONARY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.dictionary_object.v1";
 const BYTEARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.bytearray_object.v1";
 const NAMESPACE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.namespace_object.v1";
+const VECTOR_OBJECT_TYPE_TAG: &str = "ruffle.avm2.vector_object.v1";
 
 fn snapshot_string_from_json(value: &serde_json::Value) -> Option<SnapshotString> {
     let wide = value["wide"].as_bool()?;
@@ -990,6 +993,153 @@ fn snapshot_namespace_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_vector_type<'gc>(
+    class: Class<'gc>,
+    context: &UpdateContext<'gc>,
+    depth: u8,
+) -> Result<serde_json::Value, PlayerStateGraphError> {
+    if depth >= 32 {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    if let Some(parameter) = class.param() {
+        let parameter = parameter
+            .map(|class| snapshot_vector_type(class, context, depth + 1))
+            .transpose()?;
+        return Ok(serde_json::json!({
+            "kind":"vector",
+            "parameter":parameter,
+        }));
+    }
+    let definitions = context.avm2.class_defs();
+    for (name, builtin) in [
+        ("object", definitions.object),
+        ("boolean", definitions.boolean),
+        ("int", definitions.int),
+        ("uint", definitions.uint),
+        ("number", definitions.number),
+        ("string", definitions.string),
+    ] {
+        if class == builtin {
+            return Ok(serde_json::json!({"kind":"builtin", "name":name}));
+        }
+    }
+    if let (Some(class_index), Some(unit)) = (class.abc_class_index(), class.translation_unit()) {
+        let unit_id = context
+            .avm2
+            .translation_unit_id(context.gc_context, unit)
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        return Ok(serde_json::json!({
+            "kind":"abc",
+            "unit_id":unit_id,
+            "class_index":class_index,
+        }));
+    }
+    Err(PlayerStateGraphError::UnsupportedRuntimeNode)
+}
+
+fn snapshot_vector_object<'gc>(
+    vector: VectorObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let (fixed, value_type, values) = {
+        let storage = vector.storage();
+        let values = (0..storage.length())
+            .map(|index| storage.get_optional(index))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        (storage.is_fixed(), storage.value_type(), values)
+    };
+    let vector_class = vector.base().instance_class();
+    if vector_class.param() != Some(value_type) {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let value_type = value_type
+        .map(|class| snapshot_vector_type(class, context, 0))
+        .transpose()?;
+    let (id, is_new) = graph.begin_node(vector.0, VECTOR_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+
+    let mut strong_refs = Vec::new();
+    let mut saved_values = Vec::with_capacity(values.len());
+    for value in values {
+        let value =
+            Avm2ValueSnapshot::capture(value, |child| snapshot_object_root(child, context, graph))?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        saved_values.push(value.to_json_value());
+    }
+    let base = vector.base();
+    let mut properties = Vec::new();
+    for (key, property) in base.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let source_prototype = base.proto();
+    let default_prototype = vector_class.class_object().map(|class| class.prototype());
+    let base_prototype_is_default = source_prototype
+        .zip(default_prototype)
+        .is_some_and(|(source, default)| Object::ptr_eq(source, default));
+    let base_prototype = if base_prototype_is_default {
+        None
+    } else if let Some(prototype) = source_prototype {
+        let child = snapshot_object_root(prototype, context, graph)?;
+        strong_refs.push(child);
+        Some(child)
+    } else {
+        None
+    };
+    let mut slots = Vec::new();
+    for slot_id in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(slot_id), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":slot_id,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"vector_object",
+            "value_type":value_type,
+            "fixed":fixed,
+            "values":saved_values,
+            "properties":properties,
+            "base_prototype_is_default":base_prototype_is_default,
+            "base_prototype":base_prototype.map(|prototype| prototype.get()),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 pub(crate) fn snapshot_loaded_script_globals<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
@@ -1312,6 +1462,9 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             )),
             Some(NAMESPACE_OBJECT_TYPE_TAG) => Ok(Object::NamespaceObject(
                 NamespaceObject::from_snapshot_shell(graph.get_erased(id)?),
+            )),
+            Some(VECTOR_OBJECT_TYPE_TAG) => Ok(Object::VectorObject(
+                VectorObject::from_snapshot_shell(graph.get_erased(id)?),
             )),
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
@@ -1996,6 +2149,131 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2NamespaceObjectNodeCodec<'gc> {
     }
 }
 
+struct Avm2VectorObjectNodeCodec<'gc> {
+    vectors_by_payload: HashMap<String, (ClassObject<'gc>, Option<Class<'gc>>)>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm2VectorObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        VECTOR_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("vector_object") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let payload_key = payload.to_string();
+        let (class, value_type) = self
+            .vectors_by_payload
+            .get(&payload_key)
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(Gc::erase(
+            VectorObject::new_for_snapshot(mc, class, value_type).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty() || record.payload["kind"].as_str() != Some("vector_object")
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let vector = VectorObject::from_snapshot_shell(shell);
+        let (class, value_type) = self
+            .vectors_by_payload
+            .get(&record.payload.to_string())
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if vector.base().instance_class() != class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let fixed = record.payload["fixed"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let mut expected_refs = Vec::new();
+        let mut values = Vec::new();
+        for value in record.payload["values"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+        {
+            let value = Avm2ValueSnapshot::from_json_value(value)?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            values.push(value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?);
+        }
+
+        restore_script_properties(
+            mc,
+            vector.gc_base(),
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let base_prototype_is_default = record.payload["base_prototype_is_default"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base_prototype = if record.payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = record.payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+        let default_prototype = Some(class.prototype());
+        if base_prototype_is_default {
+            if base_prototype.is_some()
+                || !vector
+                    .base()
+                    .proto()
+                    .zip(default_prototype)
+                    .is_some_and(|(source, default)| Object::ptr_eq(source, default))
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            vector.base().set_proto_option(mc, base_prototype);
+        }
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != vector.base().vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            let value =
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
+            vector.base().set_slot(index, value, mc);
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        *vector.storage_mut(mc) = VectorStorage::from_values(values, fixed, value_type);
+        Ok(())
+    }
+}
+
 fn class_key_from_json(
     value: &serde_json::Value,
 ) -> Result<ClassSnapshotKey, PlayerStateRestoreError> {
@@ -2040,6 +2318,50 @@ fn resolve_class_snapshot_key<'gc>(
         return Err(PlayerStateRestoreError::InvalidNodeData);
     }
     Ok(class_object)
+}
+
+fn resolve_vector_type<'gc>(
+    context: &mut UpdateContext<'gc>,
+    descriptor: &serde_json::Value,
+    depth: u8,
+) -> Result<Option<Class<'gc>>, PlayerStateRestoreError> {
+    if depth >= 32 {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    if descriptor.is_null() {
+        return Ok(None);
+    }
+    match descriptor["kind"].as_str() {
+        Some("builtin") => {
+            let definitions = context.avm2.class_defs();
+            let class = match descriptor["name"].as_str() {
+                Some("object") => definitions.object,
+                Some("boolean") => definitions.boolean,
+                Some("int") => definitions.int,
+                Some("uint") => definitions.uint,
+                Some("number") => definitions.number,
+                Some("string") => definitions.string,
+                _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+            };
+            Ok(Some(class))
+        }
+        Some("abc") => {
+            let key = class_key_from_json(descriptor)?;
+            Ok(Some(
+                resolve_class_snapshot_key(context, key)?.inner_class_definition(),
+            ))
+        }
+        Some("vector") => {
+            let parameter = resolve_vector_type(context, &descriptor["parameter"], depth + 1)?;
+            let generic_vector = context.avm2.class_defs().generic_vector;
+            Ok(Some(Class::with_type_param(
+                context,
+                generic_vector,
+                parameter,
+            )))
+        }
+        _ => Err(PlayerStateRestoreError::InvalidNodeData),
+    }
 }
 
 /// Two-phase codec for instances whose ScriptObjectData layout comes from an
@@ -2820,7 +3142,23 @@ pub(crate) fn player_state_node_codecs<'gc>(
         namespaces_by_payload.insert(record.payload.to_string(), (namespace, prefix));
     }
 
+    let mut vectors_by_payload = HashMap::new();
+    for record in archive
+        .nodes
+        .iter()
+        .filter(|node| node.type_tag == VECTOR_OBJECT_TYPE_TAG)
+    {
+        let value_type = resolve_vector_type(context, &record.payload["value_type"], 0)?;
+        let generic_vector = context.avm2.class_defs().generic_vector;
+        let class = Class::with_type_param(context, generic_vector, value_type);
+        let class_object = class
+            .class_object()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        vectors_by_payload.insert(record.payload.to_string(), (class_object, value_type));
+    }
+
     Ok(vec![
+        Box::new(Avm2VectorObjectNodeCodec { vectors_by_payload }),
         Box::new(Avm2NamespaceObjectNodeCodec {
             namespace_class: context.avm2.classes().namespace,
             namespaces_by_payload,
@@ -2898,6 +3236,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::NamespaceObject(namespace_object) = object {
         return snapshot_namespace_object(namespace_object, context, graph);
+    }
+    if let Object::VectorObject(vector) = object {
+        return snapshot_vector_object(vector, context, graph);
     }
     if let Some((script, unit_id, script_index)) = loaded_script_global_identity(context, object) {
         return snapshot_script_global(script, unit_id, script_index, context, graph);
