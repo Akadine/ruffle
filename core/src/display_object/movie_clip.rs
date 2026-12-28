@@ -4450,7 +4450,12 @@ impl<'gc, 'a> MovieClip<'gc> {
             return Ok(());
         };
 
-        let mut eager_scripts = Vec::new();
+        let shared = Gc::write(context.gc(), self.0.shared.get());
+        let loaded_scripts = unlock!(shared, MovieClipShared, loaded_eager_scripts);
+        let mut eager_scripts = loaded_scripts
+            .borrow_mut()
+            .remove(&current_frame)
+            .unwrap_or_default();
 
         for (tag_code, abc) in eager_tags.abc_tags {
             let mut reader = abc.read_from(0);
@@ -4566,6 +4571,55 @@ impl<'gc, 'a> MovieClip<'gc> {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Register the current frame's ABC TranslationUnits without running
+    /// SymbolClass handlers or eager script initializers. Keep eager scripts
+    /// queued for the normal first-frame execution path after restore.
+    pub(crate) fn register_eager_abc_for_restore(
+        self,
+        context: &mut UpdateContext<'gc>,
+        frame: FrameNumber,
+    ) -> Result<(), Error> {
+        if self
+            .0
+            .shared
+            .get()
+            .loaded_eager_scripts
+            .borrow()
+            .contains_key(&frame)
+        {
+            return Ok(());
+        }
+        let Some(mut eager_tags) = self.0.shared.get().take_eager_tags(frame) else {
+            return Ok(());
+        };
+
+        let mut eager_scripts = Vec::new();
+        for (tag_code, abc) in std::mem::take(&mut eager_tags.abc_tags) {
+            let mut reader = abc.read_from(0);
+            let script = match tag_code {
+                TagCode::DoAbc => self.do_abc(context, &mut reader)?,
+                TagCode::DoAbc2 => self.do_abc_2(context, &mut reader)?,
+                _ => unreachable!(),
+            };
+            if let Some(script) = script {
+                eager_scripts.push(script);
+            }
+        }
+
+        self.0
+            .shared
+            .get()
+            .cell
+            .borrow_mut()
+            .eager_tags
+            .insert(frame, eager_tags);
+        let shared = Gc::write(context.gc(), self.0.shared.get());
+        unlock!(shared, MovieClipShared, loaded_eager_scripts)
+            .borrow_mut()
+            .insert(frame, eager_scripts);
         Ok(())
     }
 
@@ -4878,6 +4932,10 @@ struct MovieClipShared<'gc> {
     /// via `Loader`
     loader_info: Option<LoaderInfoObject<'gc>>,
 
+    /// Eager scripts whose TranslationUnits were registered by cold restore;
+    /// initializers still run in their normal first-frame order.
+    loaded_eager_scripts: RefLock<HashMap<FrameNumber, Vec<Script<'gc>>>>,
+
     // If this movie was loaded from ImportAssets(2), this will be the root MovieClip of the parent movie.
     importer_movie: Option<MovieClip<'gc>>,
 }
@@ -4950,6 +5008,7 @@ impl<'gc> MovieClipShared<'gc> {
             exported_name: Lock::new(None),
             avm2_class: Lock::new(None),
             loader_info,
+            loaded_eager_scripts: RefLock::new(HashMap::new()),
             importer_movie,
         }
     }

@@ -2604,6 +2604,21 @@ impl Player {
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
             let result = (|| {
+                if context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context)
+                    != archive.avm2_translation_units
+                {
+                    let root = context
+                        .stage
+                        .root_clip()
+                        .and_then(DisplayObject::as_movie_clip)
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    root.register_eager_abc_for_restore(context, root.current_frame())
+                        .map_err(|_| {
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData
+                        })?;
+                }
                 if context.avm2.snapshot_domain_registry(context.gc_context) != archive.avm2_domains
                     || context
                         .avm2
@@ -3546,6 +3561,69 @@ mod player_state_tests {
                 crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode
             ))
         ));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn avm2_translation_units_register_without_running_eager_initializers() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/loader_loadbytes_events/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+
+        let (before, after, frame, manager_empty, callback_count) = player
+            .mutate_with_update_context(|context| {
+                let root = context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .expect("preloaded AVM2 root is a MovieClip");
+                let frame = root.current_frame();
+                let before = context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context);
+                let manager_empty = context.load_manager.is_empty();
+                let callback_count = context.post_frame_callbacks.len();
+
+                root.register_eager_abc_for_restore(context, frame)
+                    .expect("eager ABC tags register without executing their scripts");
+
+                let after = context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context);
+                (
+                    before,
+                    after,
+                    root.current_frame(),
+                    manager_empty == context.load_manager.is_empty(),
+                    callback_count == context.post_frame_callbacks.len(),
+                )
+            });
+        assert!(
+            after.len() > before.len(),
+            "ABC tags should add stable units"
+        );
+        assert_eq!(frame, 0, "registry bootstrap must not advance the root");
+        assert!(
+            manager_empty,
+            "registry bootstrap must not run LoadBytes code"
+        );
+        assert!(
+            callback_count,
+            "registry bootstrap must not queue callbacks"
+        );
+        player.run_frame();
+        let eager_initializer_ran =
+            player.mutate_with_update_context(|context| !context.load_manager.is_empty());
+        assert!(
+            eager_initializer_ran,
+            "the first normal frame must run the deferred LoadBytes initializer"
+        );
     }
 
     #[test]
