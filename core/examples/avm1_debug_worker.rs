@@ -40,26 +40,26 @@
 // fields; keep them verbatim rather than renaming the keys the probes poll.
 #![allow(non_snake_case)]
 
-use ruffle_core::config::NetworkingAccessMode;
-use ruffle_core::events::{MouseButton, PlayerEvent};
-use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
-use ruffle_core::focus_tracker::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
 use ruffle_core::BoundsMode;
+use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
+use ruffle_core::config::NetworkingAccessMode;
+use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
+use ruffle_core::events::{MouseButton, PlayerEvent};
+use ruffle_core::focus_tracker::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
 use ruffle_core::limits::ExecutionLimit;
 use ruffle_core::logger;
 use ruffle_core::player_state::PlayerStateArchive;
 use ruffle_core::tag_utils::movie_from_path;
-use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
 use ruffle_core::{FloatDuration, PlayerBuilder};
+use ruffle_render::backend::ViewportDimensions;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{create_dir_all, read_to_string, write};
-use std::io::{stdin, BufRead, Write};
+use std::io::{BufRead, Write, stdin};
 use std::path::PathBuf;
-use ruffle_render::backend::ViewportDimensions;
-use swf::{FillStyle, Gradient as SwGradient, GradientSpread, GradientInterpolation, Shape, Tag};
 use swf::read::Reader;
+use swf::{FillStyle, Gradient as SwGradient, GradientInterpolation, GradientSpread, Shape, Tag};
 
 // The faithful software surface is a separate module (`core/examples/swBackendRenderer.rs`),
 // not a region of this file: the renderer is large and carries the rendering contract, while
@@ -181,8 +181,7 @@ fn qt_host_key_descriptor(code: u32) -> (KeyDescriptor, Option<char>) {
         0x0d => named(NamedKey::Enter),
         0x09 => named(NamedKey::Tab),
         0x08 => named(NamedKey::Backspace),
-        _ if code >= 32 && code <= 0x7e =>
-            character_key_descriptor(char::from_u32(code).unwrap()),
+        _ if code >= 32 && code <= 0x7e => character_key_descriptor(char::from_u32(code).unwrap()),
         _ => (
             KeyDescriptor {
                 physical_key: PhysicalKey::Unknown,
@@ -231,7 +230,10 @@ fn shape_scalars(data: &[u8], version: u8) -> Vec<(String, f64)> {
 /// vertices, so the table is the only place the authored matrix, spread and ratios survive.
 fn emit_shape(shape: Shape, found: &mut Vec<(String, f64)>) {
     let prefix = format!("avm1.shape.{}", shape.id);
-    found.push((format!("{}.fillCount", prefix), shape.styles.fill_styles.len() as f64));
+    found.push((
+        format!("{}.fillCount", prefix),
+        shape.styles.fill_styles.len() as f64,
+    ));
     for (index, style) in shape.styles.fill_styles.iter().enumerate() {
         let fill = format!("{}.fill{}", prefix, index);
         let gradient: Option<&SwGradient>;
@@ -253,7 +255,10 @@ fn emit_shape(shape: Shape, found: &mut Vec<(String, f64)>) {
                 kind = 2;
                 gradient = Some(inner);
             }
-            FillStyle::FocalGradient { gradient: inner, focal_point: _ } => {
+            FillStyle::FocalGradient {
+                gradient: inner,
+                focal_point: _,
+            } => {
                 kind = 3;
                 gradient = Some(inner);
             }
@@ -264,8 +269,14 @@ fn emit_shape(shape: Shape, found: &mut Vec<(String, f64)>) {
                 is_repeating,
             } => {
                 found.push((format!("{}.bitmap", fill), *bitmap as f64));
-                found.push((format!("{}.smoothed", fill), if *is_smoothed { 1.0 } else { 0.0 }));
-                found.push((format!("{}.repeating", fill), if *is_repeating { 1.0 } else { 0.0 }));
+                found.push((
+                    format!("{}.smoothed", fill),
+                    if *is_smoothed { 1.0 } else { 0.0 },
+                ));
+                found.push((
+                    format!("{}.repeating", fill),
+                    if *is_repeating { 1.0 } else { 0.0 },
+                ));
                 kind = 4;
                 gradient = None;
             }
@@ -279,21 +290,21 @@ fn emit_shape(shape: Shape, found: &mut Vec<(String, f64)>) {
             found.push((format!("{}.matrix.d", fill), m.d.to_f32() as f64));
             found.push((format!("{}.matrix.tx", fill), m.tx.to_pixels()));
             found.push((format!("{}.matrix.ty", fill), m.ty.to_pixels()));
-            found.push(
-                (format!("{}.spread", fill),
-                    match inner.spread {
-                        GradientSpread::Pad => 0,
-                        GradientSpread::Reflect => 1,
-                        GradientSpread::Repeat => 2,
-                    } as f64)
-            );
-            found.push(
-                (format!("{}.interpolation", fill),
-                    match inner.interpolation {
-                        GradientInterpolation::Rgb => 0,
-                        GradientInterpolation::LinearRgb => 1,
-                    } as f64)
-            );
+            found.push((
+                format!("{}.spread", fill),
+                match inner.spread {
+                    GradientSpread::Pad => 0,
+                    GradientSpread::Reflect => 1,
+                    GradientSpread::Repeat => 2,
+                } as f64,
+            ));
+            found.push((
+                format!("{}.interpolation", fill),
+                match inner.interpolation {
+                    GradientInterpolation::Rgb => 0,
+                    GradientInterpolation::LinearRgb => 1,
+                } as f64,
+            ));
             found.push((format!("{}.stopCount", fill), inner.records.len() as f64));
             for (stop, record) in inner.records.iter().enumerate() {
                 let key = format!("{}.stop{}", fill, stop);
@@ -376,7 +387,17 @@ fn emit_clips<'gc>(
             // key, so a duel probe compares the entry gate directly instead of inferring it from
             // the final `playing` value (rabbitkiller's mask level answers `frameEntries` 8 against
             // NSR's 90 with a final `playing` 0 on both).
-            fields.insert(5, ("clipPlayingAtExecPass", if clip.avm1_playing_at_exec_pass() { 1.0 } else { 0.0 }));
+            fields.insert(
+                5,
+                (
+                    "clipPlayingAtExecPass",
+                    if clip.avm1_playing_at_exec_pass() {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+            );
             // Diagnostic only: the LAST `Action::WaitForFrame` (0x8a) this clip answered, with its inputs,
             // so a duel probe compares the reference's decision instead of guessing whether the guarded
             // block ran. The reference compares `frames_loaded() >= min(exprIndex, header_frames())` and
@@ -411,15 +432,24 @@ fn emit_clips<'gc>(
                 }
                 childCount += 1;
             }
-            scalars.push((format!("avm1.clip.{}.{}", uniquePath, "childCount"), f64::from(childCount)));
+            scalars.push((
+                format!("avm1.clip.{}.{}", uniquePath, "childCount"),
+                f64::from(childCount),
+            ));
             for (index, value) in childIds.iter().enumerate() {
                 scalars.push((format!("avm1.clip.{}.childAt{}", uniquePath, index), *value));
             }
             for (index, value) in childDepths.iter().enumerate() {
-                scalars.push((format!("avm1.clip.{}.childDepthAt{}", uniquePath, index), *value));
+                scalars.push((
+                    format!("avm1.clip.{}.childDepthAt{}", uniquePath, index),
+                    *value,
+                ));
             }
             if collapsed {
-                scalars.push((format!("avm1.clip.{}.{}", path, "childCount"), f64::from(childCount)));
+                scalars.push((
+                    format!("avm1.clip.{}.{}", path, "childCount"),
+                    f64::from(childCount),
+                ));
                 for (index, value) in childIds.iter().enumerate() {
                     scalars.push((format!("avm1.clip.{}.childAt{}", path, index), *value));
                 }
@@ -451,12 +481,19 @@ fn emit_clips<'gc>(
         // allowed to write the collapsed key.
         let mut seenNames: Vec<String> = vec![];
         for child in container.iter_render_list() {
-            let name = child.name().map(|unit| unit.to_string()).unwrap_or(String::from(""));
+            let name = child
+                .name()
+                .map(|unit| unit.to_string())
+                .unwrap_or(String::from(""));
             let childCollapsed = !name.is_empty() && !seenNames.contains(&name);
             if !name.is_empty() {
                 seenNames.push(name.clone());
             }
-            let child_path = if name.is_empty() { path.to_string() } else { format!("{}.{}", path, name) };
+            let child_path = if name.is_empty() {
+                path.to_string()
+            } else {
+                format!("{}.{}", path, name)
+            };
             // The widened segment: a named placement carries its name plus the placement
             // depth (unique among siblings), a nameless one carries only `@depth`, so it
             // never shares a key with the parent its path collapses onto.
@@ -466,7 +503,14 @@ fn emit_clips<'gc>(
                 format!("{}#{}", name, child.depth())
             };
             let childUnique = format!("{}.{}", uniquePath, childSegment);
-            emit_clips(child, &child_path, &childUnique, depth + 1, scalars, childCollapsed);
+            emit_clips(
+                child,
+                &child_path,
+                &childUnique,
+                depth + 1,
+                scalars,
+                childCollapsed,
+            );
         }
     }
 }
@@ -509,7 +553,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .map(PathBuf::from)
         .ok_or("usage: avm1_debug_worker [run-root] [absolute-worker.json]")?;
-    let workerPath = args.next().map(PathBuf::from)
+    let workerPath = args
+        .next()
+        .map(PathBuf::from)
         .unwrap_or(root.join("debug-tmp/json/worker.json"));
     let mut routeFilePath: Option<PathBuf> = None;
     let mut routeDirectory = root.join("debug-tmp/route-checkpoints/ruffle");
@@ -517,21 +563,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stateDirectory = root.join("debug-tmp/state-checkpoints/ruffle");
     while let Some(option) = args.next() {
         if option == "--routeFile" {
-            routeFilePath = Some(PathBuf::from(args.next().ok_or("--routeFile requires a path")?));
+            routeFilePath = Some(PathBuf::from(
+                args.next().ok_or("--routeFile requires a path")?,
+            ));
         } else if option == "--routeDir" {
             routeDirectory = PathBuf::from(args.next().ok_or("--routeDir requires a path")?);
         } else if option == "--stateFile" {
-            stateFilePath = Some(PathBuf::from(args.next().ok_or("--stateFile requires a path")?));
+            stateFilePath = Some(PathBuf::from(
+                args.next().ok_or("--stateFile requires a path")?,
+            ));
         } else if option == "--stateDir" {
             stateDirectory = PathBuf::from(args.next().ok_or("--stateDir requires a path")?);
         } else {
             return Err(format!("unknown worker option: {}", option.to_string_lossy()).into());
         }
     }
-    let scratch = std::path::Path::parent(workerPath.as_path()).unwrap_or(workerPath.as_path()).to_path_buf(); // dir of the config
+    let scratch = std::path::Path::parent(workerPath.as_path())
+        .unwrap_or(workerPath.as_path())
+        .to_path_buf(); // dir of the config
 
     let worker = read_json(workerPath);
-    let swf_rel = worker.get("swf").unwrap_or(&Value::Null).as_str().unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
+    let swf_rel = worker
+        .get("swf")
+        .unwrap_or(&Value::Null)
+        .as_str()
+        .unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
     let moviePath = root.join(swf_rel);
     let movieBytes = std::fs::read(&moviePath)?;
     let swfSha256 = format!("{:x}", Sha256::digest(&movieBytes));
@@ -546,10 +602,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let text = read_to_string(&path)?;
         let value: Value = serde_json::from_str(&text)?;
-        if value["format"] != "NativeSwfRunner.probe-route" ||
-           value["version"].as_i64() != Some(1) || value["swf"].as_str() != Some(swf_rel) ||
-           value["swfSha256"].as_str() != Some(swfSha256.as_str()) ||
-           !value["commands"].is_array() || value["commands"].as_array().unwrap().len() > 1_000_000 {
+        if value["format"] != "NativeSwfRunner.probe-route"
+            || value["version"].as_i64() != Some(1)
+            || value["swf"].as_str() != Some(swf_rel)
+            || value["swfSha256"].as_str() != Some(swfSha256.as_str())
+            || !value["commands"].is_array()
+            || value["commands"].as_array().unwrap().len() > 1_000_000
+        {
             return Err("invalid or mismatched probe route".into());
         }
         Some(value)
@@ -564,7 +623,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // must outlive the player because tick()/update_timers never poll the spawned-future
     // pool (core/src/player.rs), so the command loop drives executor.run() after each step.
     let mut executor = NullExecutor::new();
-    let movieDir = std::path::Path::parent(moviePath.as_path()).unwrap_or(moviePath.as_path()).to_path_buf();
+    let movieDir = std::path::Path::parent(moviePath.as_path())
+        .unwrap_or(moviePath.as_path())
+        .to_path_buf();
     let movie = movie_from_path(moviePath, None)?;
     // The parsed shape-style surface is static: the tag stream never changes after load, so
     // scan it once and append the same scalars to every `debug-state` reply.
@@ -632,7 +693,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             executor.run();
             player = playerArc.lock().map_err(|_| "player lock poisoned")?;
         }
-        let path = if path.is_absolute() { path.clone() } else { root.join(path) };
+        let path = if path.is_absolute() {
+            path.clone()
+        } else {
+            root.join(path)
+        };
         if std::fs::metadata(&path)?.len() > 20 * 1024 * 1024 {
             return Err("player state archive is too large".into());
         }
@@ -665,7 +730,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if name == "frame" {
                 let rate = player.frame_rate();
                 if rate > 0.0 && player.is_playing() {
-                    let (accumulator_ms, _time_offset, _max_frames) = player.frame_scheduler_state();
+                    let (accumulator_ms, _time_offset, _max_frames) =
+                        player.frame_scheduler_state();
                     let step_ms = (1000.0 / rate - accumulator_ms).max(0.0);
                     player.tick(FloatDuration::from_millis(step_ms));
                     drop(player);
@@ -689,11 +755,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else if event == "mouse" {
                     if pressed {
                         player.handle_event(PlayerEvent::MouseDown {
-                            x, y, button: MouseButton::Left, index: None,
+                            x,
+                            y,
+                            button: MouseButton::Left,
+                            index: None,
                         });
                     } else {
                         player.handle_event(PlayerEvent::MouseUp {
-                            x, y, button: MouseButton::Left,
+                            x,
+                            y,
+                            button: MouseButton::Left,
                         });
                     }
                     true
@@ -730,10 +801,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_str()
             .or_else(|| state["simulationFrameSequence"].as_str());
         if playheadFrame.and_then(|value| value.parse::<u16>().ok())
-            != player.current_frame().or(Some(0)) ||
-           simulationFrameSequence
-               .and_then(|value| value.parse::<u64>().ok())
-               != Some(player.frames_advanced_total().saturating_sub(1)) {
+            != player.current_frame().or(Some(0))
+            || simulationFrameSequence.and_then(|value| value.parse::<u64>().ok())
+                != Some(player.frames_advanced_total().saturating_sub(1))
+        {
             return Err("probe checkpoint replay did not reach its recorded frame".into());
         }
     }
@@ -762,7 +833,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if name == "routeSlot" {
             let slot = command["slot"].as_i64().unwrap_or(0);
             if !(1..=6).contains(&slot) {
-                println!("{}", json!({"type":"error", "message":"route slot must be between 1 and 6"}));
+                println!(
+                    "{}",
+                    json!({"type":"error", "message":"route slot must be between 1 and 6"})
+                );
             } else {
                 selectedRouteSlot = slot;
                 println!("{}", json!({"type":"route-slot", "slot":selectedRouteSlot}));
@@ -776,9 +850,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|name| name.to_str())
                 .unwrap_or("movie.swf")
                 .to_owned();
-            let mut path = command["path"].as_str().map(PathBuf::from).unwrap_or_else(|| {
-                routeDirectory.join(format!("{movie_name}.{selectedRouteSlot}.route.json"))
-            });
+            let mut path = command["path"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    routeDirectory.join(format!("{movie_name}.{selectedRouteSlot}.route.json"))
+                });
             if !path.is_absolute() {
                 path = root.join(path);
             }
@@ -787,11 +864,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let payload = if let Some(text) = command["checkpointJson"].as_str() {
                 let route: Value = serde_json::from_str(text)?;
-                if route["format"] != "NativeSwfRunner.probe-route" ||
-                   route["version"].as_i64() != Some(1) ||
-                   route["swf"].as_str() != Some(swf_rel) ||
-                   route["swfSha256"].as_str() != Some(swfSha256.as_str()) {
-                    println!("{}", json!({"type":"error", "message":"invalid portable probe route"}));
+                if route["format"] != "NativeSwfRunner.probe-route"
+                    || route["version"].as_i64() != Some(1)
+                    || route["swf"].as_str() != Some(swf_rel)
+                    || route["swfSha256"].as_str() != Some(swfSha256.as_str())
+                {
+                    println!(
+                        "{}",
+                        json!({"type":"error", "message":"invalid portable probe route"})
+                    );
                     continue;
                 }
                 text.to_string()
@@ -810,25 +891,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }))? + "\n"
             };
             if payload.len() > 20 * 1024 * 1024 {
-                println!("{}", json!({"type":"error", "message":"probe route is too large"}));
+                println!(
+                    "{}",
+                    json!({"type":"error", "message":"probe route is too large"})
+                );
                 continue;
             }
             write(&path, payload.as_bytes())?;
-            println!("{}", json!({
-                "type":"route-saved",
-                "path":path.to_string_lossy(),
-                "slot":selectedRouteSlot,
-                "tick":player.current_frame(),
-                "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1),
-                "wallClockMs":routeElapsedMs,
-            }));
+            println!(
+                "{}",
+                json!({
+                    "type":"route-saved",
+                    "path":path.to_string_lossy(),
+                    "slot":selectedRouteSlot,
+                    "tick":player.current_frame(),
+                    "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1),
+                    "wallClockMs":routeElapsedMs,
+                })
+            );
             continue;
         }
 
         if name == "stateSlot" {
             let slot = command["slot"].as_i64().unwrap_or(0);
             if !(1..=6).contains(&slot) {
-                println!("{}", json!({"type":"error", "message":"state slot must be between 1 and 6"}));
+                println!(
+                    "{}",
+                    json!({"type":"error", "message":"state slot must be between 1 and 6"})
+                );
             } else {
                 selectedStateSlot = slot;
                 println!("{}", json!({"type":"state-slot", "slot":selectedStateSlot}));
@@ -847,8 +937,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                stateDirectory.join(format!("{movie_name}.{selectedStateSlot}.sav"))
-            });
+                    stateDirectory.join(format!("{movie_name}.{selectedStateSlot}.sav"))
+                });
             if !path.is_absolute() {
                 path = root.join(path);
             }
@@ -872,7 +962,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let payload = match archive.to_json() {
                 Ok(payload) if payload.len() <= 20 * 1024 * 1024 => payload,
                 Ok(_) => {
-                    println!("{}", json!({"type":"error", "message":"player state archive is too large"}));
+                    println!(
+                        "{}",
+                        json!({"type":"error", "message":"player state archive is too large"})
+                    );
                     continue;
                 }
                 Err(error) => {
@@ -884,22 +977,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", json!({"type":"error", "message":error.to_string()}));
                 continue;
             }
-            println!("{}", json!({
-                "type":"state-saved",
-                "path":path.to_string_lossy(),
-                "slot":selectedStateSlot,
-                "tick":player.current_frame(),
-                "partial":true,
-            }));
+            println!(
+                "{}",
+                json!({
+                    "type":"state-saved",
+                    "path":path.to_string_lossy(),
+                    "slot":selectedStateSlot,
+                    "tick":player.current_frame(),
+                    "partial":true,
+                })
+            );
             continue;
         }
 
         if name == "restore" {
             let Some(path) = command["path"].as_str().map(PathBuf::from) else {
-                println!("{}", json!({"type":"error", "message":"restore requires a path"}));
+                println!(
+                    "{}",
+                    json!({"type":"error", "message":"restore requires a path"})
+                );
                 continue;
             };
-            let path = if path.is_absolute() { path } else { root.join(path) };
+            let path = if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            };
             let text = match read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) => {
@@ -908,7 +1011,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             if text.len() > 20 * 1024 * 1024 {
-                println!("{}", json!({"type":"error", "message":"player state archive is too large"}));
+                println!(
+                    "{}",
+                    json!({"type":"error", "message":"player state archive is too large"})
+                );
                 continue;
             }
             let archive = match PlayerStateArchive::from_json(text.as_bytes()) {
@@ -926,8 +1032,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             player.render();
-            println!("{}", json!({"type":"restored", "tick":player.current_frame(), "partial":true}));
-            println!("{}", json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
+            println!(
+                "{}",
+                json!({"type":"restored", "tick":player.current_frame(), "partial":true})
+            );
+            println!(
+                "{}",
+                json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)})
+            );
             emitFrame(&framePath);
             continue;
         }
@@ -945,7 +1057,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", json!({"type":"negotiated", "frames":"png-binary"}));
             // `negotiate` warms one frame, and its bytes come first, matching the native worker.
             player.render();
-            println!("{}", json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
+            println!(
+                "{}",
+                json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)})
+            );
             emitFrame(&framePath);
             continue;
         }
@@ -957,11 +1072,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // one sweep tick advances exactly one frame at the fixture's frame rate.
             player.tick(FloatDuration::from_millis(seconds * 1000.0));
             drop(player);
-        // Loader futures take the Player lock; the worker must not hold it while
-        // the executor drives them, so release, drive, and re-acquire around the run.
-        executor.run();
-        player = playerArc.lock().map_err(|_| "player lock poisoned")?;
-            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
+            // Loader futures take the Player lock; the worker must not hold it while
+            // the executor drives them, so release, drive, and re-acquire around the run.
+            executor.run();
+            player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+            println!(
+                "{}",
+                json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)})
+            );
             continue;
         }
 
@@ -980,14 +1098,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 executor.run();
                 player = playerArc.lock().map_err(|_| "player lock poisoned")?;
             }
-            println!("{}", json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
+            println!(
+                "{}",
+                json!({"type":"advanced", "tick":player.current_frame(), "paused":!player.is_playing(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)})
+            );
             continue;
         }
 
         if name == "render" {
             // The virtual surface rasterized the stage into `framePath`; stream it back.
             player.render();
-            println!("{}", json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)}));
+            println!(
+                "{}",
+                json!({"type":"frame", "tick":player.current_frame(), "simulationFrameSequence":player.frames_advanced_total().saturating_sub(1)})
+            );
             emitFrame(&framePath);
             continue;
         }
@@ -1022,7 +1146,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f64::from(context.stage.quality().sample_count()),
                 ));
                 let (rngDrawCount, rngState) = context.rng.debug_state();
-                found.push(("avm1.player.rng_draw_count".to_string(), rngDrawCount as f64));
+                found.push((
+                    "avm1.player.rng_draw_count".to_string(),
+                    rngDrawCount as f64,
+                ));
                 if rngDrawCount > 0 {
                     found.push(("avm1.player.rng_state".to_string(), rngState as f64));
                 }
@@ -1054,7 +1181,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "avm1.player.max_frames_per_tick".to_string(),
                 max_frames_per_tick as f64,
             ));
-            println!("{}", json!({"type":"debug-state", "tick":player.current_frame(), "scalars":scalars}));
+            println!(
+                "{}",
+                json!({"type":"debug-state", "tick":player.current_frame(), "scalars":scalars})
+            );
             continue;
         }
 
@@ -1093,18 +1223,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if event == "mouse" {
                 if pressed {
-                    player.handle_event(PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: None });
+                    player.handle_event(PlayerEvent::MouseDown {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                        index: None,
+                    });
                 } else {
-                    player.handle_event(PlayerEvent::MouseUp { x, y, button: MouseButton::Left });
+                    player.handle_event(PlayerEvent::MouseUp {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                    });
                 }
 
                 // Adobe runs a button transition's actions after the state change.
                 player.tick(FloatDuration::from_secs(0.0));
                 drop(player);
-        // Loader futures take the Player lock; the worker must not hold it while
-        // the executor drives them, so release, drive, and re-acquire around the run.
-        executor.run();
-        player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+                // Loader futures take the Player lock; the worker must not hold it while
+                // the executor drives them, so release, drive, and re-acquire around the run.
+                executor.run();
+                player = playerArc.lock().map_err(|_| "player lock poisoned")?;
                 println!("{}", json!({"type":"input-accepted"}));
                 continue;
             }
@@ -1129,15 +1268,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Adobe runs a keyPress handler's action list after the state change.
                 player.tick(FloatDuration::from_secs(0.0));
                 drop(player);
-        // Loader futures take the Player lock; the worker must not hold it while
-        // the executor drives them, so release, drive, and re-acquire around the run.
-        executor.run();
-        player = playerArc.lock().map_err(|_| "player lock poisoned")?;
+                // Loader futures take the Player lock; the worker must not hold it while
+                // the executor drives them, so release, drive, and re-acquire around the run.
+                executor.run();
+                player = playerArc.lock().map_err(|_| "player lock poisoned")?;
                 println!("{}", json!({"type":"input-accepted"}));
                 continue;
             }
 
-            println!("{}", json!({"type":"error", "message":"unsupported input event"}));
+            println!(
+                "{}",
+                json!({"type":"error", "message":"unsupported input event"})
+            );
             continue;
         }
 

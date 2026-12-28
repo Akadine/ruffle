@@ -14,11 +14,13 @@ fn key_descriptor(name: &str) -> Option<KeyDescriptor> {
         "down" | "arrowdown" => Some((PhysicalKey::ArrowDown, NamedKey::ArrowDown)),
         "enter" | "return" => Some((PhysicalKey::Enter, NamedKey::Enter)),
         "escape" | "esc" => Some((PhysicalKey::Escape, NamedKey::Escape)),
-        "space" => return Some(KeyDescriptor {
-            physical_key: PhysicalKey::Space,
-            logical_key: LogicalKey::Character(' '),
-            key_location: KeyLocation::Standard,
-        }),
+        "space" => {
+            return Some(KeyDescriptor {
+                physical_key: PhysicalKey::Space,
+                logical_key: LogicalKey::Character(' '),
+                key_location: KeyLocation::Standard,
+            });
+        }
         _ => None,
     };
     if let Some((physical_key, logical_key)) = named {
@@ -34,19 +36,32 @@ fn key_descriptor(name: &str) -> Option<KeyDescriptor> {
         return None;
     }
     let physical_key = match ch.to_ascii_uppercase() {
-        'A' => PhysicalKey::KeyA, 'B' => PhysicalKey::KeyB,
-        'C' => PhysicalKey::KeyC, 'D' => PhysicalKey::KeyD,
-        'E' => PhysicalKey::KeyE, 'F' => PhysicalKey::KeyF,
-        'G' => PhysicalKey::KeyG, 'H' => PhysicalKey::KeyH,
-        'I' => PhysicalKey::KeyI, 'J' => PhysicalKey::KeyJ,
-        'K' => PhysicalKey::KeyK, 'L' => PhysicalKey::KeyL,
-        'M' => PhysicalKey::KeyM, 'N' => PhysicalKey::KeyN,
-        'O' => PhysicalKey::KeyO, 'P' => PhysicalKey::KeyP,
-        'Q' => PhysicalKey::KeyQ, 'R' => PhysicalKey::KeyR,
-        'S' => PhysicalKey::KeyS, 'T' => PhysicalKey::KeyT,
-        'U' => PhysicalKey::KeyU, 'V' => PhysicalKey::KeyV,
-        'W' => PhysicalKey::KeyW, 'X' => PhysicalKey::KeyX,
-        'Y' => PhysicalKey::KeyY, 'Z' => PhysicalKey::KeyZ,
+        'A' => PhysicalKey::KeyA,
+        'B' => PhysicalKey::KeyB,
+        'C' => PhysicalKey::KeyC,
+        'D' => PhysicalKey::KeyD,
+        'E' => PhysicalKey::KeyE,
+        'F' => PhysicalKey::KeyF,
+        'G' => PhysicalKey::KeyG,
+        'H' => PhysicalKey::KeyH,
+        'I' => PhysicalKey::KeyI,
+        'J' => PhysicalKey::KeyJ,
+        'K' => PhysicalKey::KeyK,
+        'L' => PhysicalKey::KeyL,
+        'M' => PhysicalKey::KeyM,
+        'N' => PhysicalKey::KeyN,
+        'O' => PhysicalKey::KeyO,
+        'P' => PhysicalKey::KeyP,
+        'Q' => PhysicalKey::KeyQ,
+        'R' => PhysicalKey::KeyR,
+        'S' => PhysicalKey::KeyS,
+        'T' => PhysicalKey::KeyT,
+        'U' => PhysicalKey::KeyU,
+        'V' => PhysicalKey::KeyV,
+        'W' => PhysicalKey::KeyW,
+        'X' => PhysicalKey::KeyX,
+        'Y' => PhysicalKey::KeyY,
+        'Z' => PhysicalKey::KeyZ,
         _ => return None,
     };
     Some(KeyDescriptor {
@@ -61,7 +76,10 @@ fn parse_request(command: &Value) -> Result<Option<DebugWorkerRequest>, String> 
     let id = command.get("id").cloned().unwrap_or(Value::Null);
     match name {
         "negotiate" => {
-            println!("{}", json!({"type":"negotiated", "id":id, "frames":"metadata-only"}));
+            println!(
+                "{}",
+                json!({"type":"negotiated", "id":id, "frames":"metadata-only"})
+            );
             Ok(None)
         }
         "debug-state" | "state" => Ok(Some(DebugWorkerRequest::State { id })),
@@ -77,11 +95,22 @@ fn parse_request(command: &Value) -> Result<Option<DebugWorkerRequest>, String> 
             let pressed = command["pressed"].as_bool().unwrap_or(false);
             let player_event = match event {
                 "mousemove" => PlayerEvent::MouseMove { x, y },
-                "mouse" => if pressed {
-                    PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: None }
-                } else {
-                    PlayerEvent::MouseUp { x, y, button: MouseButton::Left }
-                },
+                "mouse" => {
+                    if pressed {
+                        PlayerEvent::MouseDown {
+                            x,
+                            y,
+                            button: MouseButton::Left,
+                            index: None,
+                        }
+                    } else {
+                        PlayerEvent::MouseUp {
+                            x,
+                            y,
+                            button: MouseButton::Left,
+                        }
+                    }
+                }
                 "keyDown" | "keyUp" | "keydown" | "keyup" => {
                     let key = key_descriptor(command["key"].as_str().unwrap_or_default())
                         .ok_or_else(|| "unsupported debug key".to_owned())?;
@@ -94,7 +123,11 @@ fn parse_request(command: &Value) -> Result<Option<DebugWorkerRequest>, String> 
                 _ if event.starts_with("key:") => {
                     let key = key_descriptor(&event[4..])
                         .ok_or_else(|| "unsupported debug key".to_owned())?;
-                    if pressed { PlayerEvent::KeyDown { key } } else { PlayerEvent::KeyUp { key } }
+                    if pressed {
+                        PlayerEvent::KeyDown { key }
+                    } else {
+                        PlayerEvent::KeyUp { key }
+                    }
                 }
                 _ => return Err(format!("unsupported input event: {event}")),
             };
@@ -113,13 +146,17 @@ pub fn spawn(proxy: EventLoopProxy<RuffleEvent>) {
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            if line.trim().is_empty() { continue; }
+            if line.trim().is_empty() {
+                continue;
+            }
             let parsed = serde_json::from_str::<Value>(&line)
                 .map_err(|_| "invalid command JSON".to_owned())
                 .and_then(|value| parse_request(&value));
             match parsed {
                 Ok(Some(request)) => {
-                    if proxy.send_event(RuffleEvent::DebugWorker(request)).is_err() { break; }
+                    if proxy.send_event(RuffleEvent::DebugWorker(request)).is_err() {
+                        break;
+                    }
                 }
                 Ok(None) => {}
                 Err(message) => println!("{}", json!({"type":"error", "message":message})),

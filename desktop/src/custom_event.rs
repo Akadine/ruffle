@@ -1,7 +1,7 @@
 //! Custom event type for desktop ruffle
 
-use ruffle_core::events::PlayerNotification;
 use ruffle_core::events::PlayerEvent;
+use ruffle_core::events::PlayerNotification;
 use ruffle_frontend_utils::content::ContentDescriptor;
 
 use crate::gui::DialogDescriptor;
@@ -59,7 +59,14 @@ pub enum DebugWorkerRequest {
         event: PlayerEvent,
         native_resolution_coordinates: bool,
     },
-    State { id: serde_json::Value },
-    Focus { id: serde_json::Value, focused: bool },
-    Quit { id: serde_json::Value },
+    State {
+        id: serde_json::Value,
+    },
+    Focus {
+        id: serde_json::Value,
+        focused: bool,
+    },
+    Quit {
+        id: serde_json::Value,
+    },
 }

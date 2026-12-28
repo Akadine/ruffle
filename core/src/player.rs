@@ -2363,38 +2363,40 @@ impl Player {
         }
         archive.validate_swf(swf_sha256)?;
 
-        let restored_handles = self.mutate_with_update_context_and_shells(|context, restore_shells| {
-            restore_shells.clear();
-            let result: Result<Vec<ObjectHandle>, PlayerStateOperationError> = (|| {
-                let codecs = crate::avm1::player_state_node_codecs();
-                let codec_refs = codecs
-                    .iter()
-                    .map(|codec| codec.as_ref())
-                    .collect::<Vec<_>>();
-                let graph = restore_player_state_graph(
-                    archive,
-                    context.gc_context,
-                    restore_shells,
-                    &codec_refs,
-                )?;
-                if let Some(avm1_runtime) = &archive.avm1_runtime {
-                    avm1_runtime.restore_into(context, &graph)?;
-                }
-                let root_id = graph
-                    .roots()
-                    .first()
-                    .copied()
-                    .ok_or(crate::player_state::PlayerStateRestoreError::MissingNode)?;
-                let object = Object::from_snapshot_node(&graph, root_id)?;
-                Ok(vec![ObjectHandle::stash_in_root_set(
-                    context.gc_context,
-                    &context.dynamic_root,
-                    object,
-                )])
-            })();
-            restore_shells.clear();
-            result
-        })?;
+        let restored_handles =
+            self.mutate_with_update_context_and_shells(|context, restore_shells| {
+                restore_shells.clear();
+                let result: Result<Vec<ObjectHandle>, PlayerStateOperationError> = (|| {
+                    let codecs = crate::avm1::player_state_node_codecs();
+                    let codec_refs = codecs
+                        .iter()
+                        .map(|codec| codec.as_ref())
+                        .collect::<Vec<_>>();
+                    let graph = restore_player_state_graph(
+                        archive,
+                        context.gc_context,
+                        restore_shells,
+                        &codec_refs,
+                    )?;
+                    if let Some(avm1_runtime) = &archive.avm1_runtime {
+                        avm1_runtime.restore_into(context, &graph)?;
+                    }
+                    let root_id = graph
+                        .roots()
+                        .first()
+                        .copied()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::MissingNode)?;
+                    let object = Object::from_snapshot_node(&graph, root_id)?;
+                    Ok(vec![ObjectHandle::stash_in_root_set(
+                        context.gc_context,
+                        &context.dynamic_root,
+                        object,
+                    )])
+                })(
+                );
+                restore_shells.clear();
+                result
+            })?;
         self.restore_state_header(&archive.header)?;
         Ok(restored_handles)
     }
