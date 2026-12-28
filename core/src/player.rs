@@ -3866,6 +3866,33 @@ mod player_state_tests {
                         crate::avm2::Value::Object(regexp.into()),
                         context.gc_context,
                     );
+                    let dictionary = crate::avm2::object::DictionaryObject::new_for_snapshot(
+                        context.gc_context,
+                        context.avm2.classes().dictionary,
+                    );
+                    let object_key = crate::avm2::object::ScriptObject::new_object(context);
+                    dictionary.set_property_by_object(
+                        object_key,
+                        crate::avm2::Value::Integer(1054),
+                        context.gc_context,
+                    );
+                    dictionary.set_property_by_object(
+                        crate::avm2::Object::DictionaryObject(dictionary),
+                        crate::avm2::Value::Object(object_key),
+                        context.gc_context,
+                    );
+                    dictionary.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "checkpointNote"),
+                        crate::avm2::Value::Integer(1155),
+                        context.gc_context,
+                    );
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "dictionaryMarker"),
+                        crate::avm2::Value::Object(crate::avm2::Object::DictionaryObject(
+                            dictionary,
+                        )),
+                        context.gc_context,
+                    );
                     context.timers.add_timer(
                         crate::timer::TimerCallback::Avm2Callback {
                             closure: None,
@@ -3901,6 +3928,10 @@ mod player_state_tests {
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.regexp_object.v1")
         );
+        assert!(archive.nodes.iter().any(|node| {
+            node.type_tag == "ruffle.avm2.dictionary_object.v1"
+                && node.payload["weak_keys"] == false
+        }));
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
 
         let restored_player = make_player();
@@ -3963,7 +3994,36 @@ mod player_state_tests {
                                 Some(crate::avm2::Value::Integer(943))
                             )
                     );
-                    marker_matches && date_matches && regexp_matches
+                    let dictionary_matches = match script
+                        .global_object_for_snapshot()
+                        .get_dynamic_property(AvmString::new_utf8(
+                            context.gc_context,
+                            "dictionaryMarker",
+                        ))
+                    {
+                        Some(crate::avm2::Value::Object(
+                            crate::avm2::Object::DictionaryObject(dictionary),
+                        )) => {
+                            let dictionary_key = crate::avm2::Object::DictionaryObject(dictionary);
+                            match dictionary.get_property_by_object(dictionary_key) {
+                                crate::avm2::Value::Object(object_key) => {
+                                    matches!(
+                                        dictionary.get_property_by_object(object_key),
+                                        crate::avm2::Value::Integer(1054)
+                                    ) && matches!(
+                                        dictionary.get_dynamic_property(AvmString::new_utf8(
+                                            context.gc_context,
+                                            "checkpointNote",
+                                        )),
+                                        Some(crate::avm2::Value::Integer(1155))
+                                    )
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    marker_matches && date_matches && regexp_matches && dictionary_matches
                 })
         });
         assert!(global_matches);
