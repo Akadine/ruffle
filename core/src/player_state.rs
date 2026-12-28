@@ -428,6 +428,14 @@ impl PlayerStateArchive {
         if self.root_nodes.iter().any(|root| !node_ids.contains(root)) {
             return Err(PlayerStateArchiveError::DanglingReference);
         }
+        if self.timers.as_ref().is_some_and(|timers| {
+            timers
+                .root_node_ids()
+                .iter()
+                .any(|root| !node_ids.contains(root) || !self.root_nodes.contains(root))
+        }) {
+            return Err(PlayerStateArchiveError::DanglingReference);
+        }
         if self.nodes.iter().any(|node| {
             node.strong_refs
                 .iter()
