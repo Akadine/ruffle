@@ -3314,7 +3314,7 @@ mod player_state_tests {
             );
             context
                 .load_manager
-                .append_snapshot_records(&mut archive)
+                .append_snapshot_records(context.avm2, context.gc_context, &[handle], &mut archive)
                 .unwrap();
             assert!(!context.load_manager.is_empty());
             let movie_id = archive
@@ -3471,6 +3471,7 @@ mod player_state_tests {
             .find(|loader| loader.handle == callback_handle)
             .expect("callback LoaderHandle is in the archived manager records");
         assert_eq!(loader.vm_kind, crate::player_state::MovieLoaderVmKind::Avm2);
+        assert!(loader.default_domain_id.is_some());
         assert_eq!(
             loader.status,
             crate::player_state::MovieLoaderArchiveStatus::Parsing
@@ -3507,6 +3508,12 @@ mod player_state_tests {
         let encoded = archive.to_json().unwrap();
         let archive = crate::player_state::PlayerStateArchive::from_json(&encoded).unwrap();
         assert_eq!(archive.loader_callbacks.len(), 1);
+        let restored_loader = archive
+            .movie_loaders
+            .iter()
+            .find(|entry| entry.handle == loader.handle)
+            .expect("serialized manager record retains its handle");
+        assert_eq!(restored_loader.default_domain_id, loader.default_domain_id);
         assert_eq!(
             archive.loader_callbacks[0].kind,
             crate::player_state::LoaderCallbackArchiveKind::MovieComplete

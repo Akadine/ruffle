@@ -381,6 +381,9 @@ pub struct MovieLoaderArchiveRecord {
     pub status: MovieLoaderArchiveStatus,
     /// AVM1 or AVM2 event/LoaderInfo behavior.
     pub vm_kind: MovieLoaderVmKind,
+    /// AVM2 parent domain used to compile/preload a loaded SWF.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub default_domain_id: Option<u32>,
 }
 
 /// Stable archive representation of a Loader completion phase.
