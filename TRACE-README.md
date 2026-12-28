@@ -64,15 +64,16 @@ instances now restore by target TranslationUnit/class index with inherited vtabl
 supported prototype edges. Loaded application Script globals are additional graph roots keyed by target
 TranslationUnit/script index; their slot/property state and initialized guards restore without running initializers.
 DateObject and RegExpObject values reachable from those globals preserve intrinsic state, own properties, slots, and
-supported prototype edges. DictionaryObject preserves strong object-key identity and cycles; weak-key mode remains
+supported prototype edges. Public/package/internal/protected/explicit/static-protected NamespaceObject values preserve
+namespace kind, API version, URI, and prefix; private namespace identities fail closed. DictionaryObject preserves strong object-key identity and cycles; weak-key mode remains
 unsupported; restore rejects `weak_keys:true` because the runtime currently stubs `Dictionary(weakKeys=true)`. ByteArrayObject preserves bytes, position, endian, object encoding, slots, and supported prototype edges; unsupported subclasses fail closed. ClassObject references alias target classes
 and preserve supported static slots/properties. Script globals with unsupported reachable values are omitted by
 preflight; playerglobal scripts are rebuilt from target bootstrap. Classes using non-ScriptObject allocators, mutated
 ClassObject.prototype contents, and most other AVM2 Player roots remain unsupported. The combined
 `snapshot_runtime_archive`/`restore_runtime_archive` path is wired to debug-worker startup/save/restore. Unsupported
-AVM2 Script globals are skipped during preflight, new schema-6 saves store detached AVM1 clip subtrees and wrapper
+AVM2 Script globals are skipped during preflight, new schema-7 saves store detached AVM1 clip subtrees and wrapper
 graphs using structural identity; legacy schema-5 archives retain ordinal reads. A cold no-frame Player test covers the
-structural schema-6 path and schema-5 compatibility. Timer heap/deadlines/callback arguments are captured, while
+structural schema-7 path and schema-5/schema-6 compatibility. Timer heap/deadlines/callback arguments are captured, while
 non-timer Player-owned queues remain uncovered. Custom prototype overrides on supported plain
 Object/Array/FunctionObject and custom ScriptObject nodes are restored as graph edges when the prototype object is
 supported. Native callables are rebound through global/prototype data and accessor aliases, and their mutable own
