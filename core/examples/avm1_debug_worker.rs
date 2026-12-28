@@ -30,9 +30,10 @@
 //! * `routeSlot` (slot 1–6) and `saveRoute` -> a portable probe route checkpoint in the
 //!   selected slot. `--routeFile` reloads that route by replaying its command prefix;
 //!   this is separate from runtime state serialization and does not modify Ruffle Desktop.
-//! * `stateSlot`, `saveState`, `restore`, and startup `--stateFile` -> partial AVM1 Player
-//!   archives. Replies say `partial: true`; startup preloads definitions and restores before
-//!   executing a frame, while unsupported per-instance/runtime state remains out of scope.
+//! * `stateSlot`, `saveState`, `restore`, and startup `--stateFile` -> combined AVM1/AVM2
+//!   Player archives. Phase 1 snapshots at a paused frame boundary; playback resumes before
+//!   JSON encoding and disk I/O. Replies remain `partial: true` until unsupported runtime roots
+//!   and target-ordinal clip fallbacks are eliminated.
 //! * `callFunction` (`name`, optional scalar `args`) -> invoke a root clip's own AVM1 callable
 //!   property and return a scalar result; intended for cold-restore probes.
 //! * `cloneNativeCallable` (`source`, `name`, `property`, scalar `value`) -> construct a distinct
@@ -719,7 +720,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let text = read_to_string(path)?;
         let archive = PlayerStateArchive::from_json(text.as_bytes())?;
         player.set_is_playing(false);
-        player.restore_avm1_runtime_archive(&archive, &swfSha256)?;
+        player.restore_runtime_archive(&archive, &swfSha256)?;
         player.render();
         // State files are taken at a paused frame boundary. The worker's CLI checkpoint
         // protocol resumes playback at that cursor after the graph and derived view are ready.
@@ -965,7 +966,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let previously_playing = player.is_playing();
             player.set_is_playing(false);
-            let archive = player.snapshot_avm1_runtime_archive(&swfSha256);
+            // Phase 1: freeze the GC graph into an owned archive at the frame
+            // boundary. Resume before JSON encoding or disk I/O (phase 2).
+            let archive = player.snapshot_runtime_archive(&swfSha256);
             player.set_is_playing(previously_playing);
             let archive = match archive {
                 Ok(archive) => archive,
@@ -1041,7 +1044,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let previously_playing = player.is_playing();
             player.set_is_playing(false);
-            if let Err(error) = player.restore_avm1_runtime_archive(&archive, &swfSha256) {
+            if let Err(error) = player.restore_runtime_archive(&archive, &swfSha256) {
                 player.set_is_playing(previously_playing);
                 println!("{}", json!({"type":"error", "message":error.to_string()}));
                 continue;
