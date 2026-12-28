@@ -3660,6 +3660,24 @@ mod player_state_tests {
                 shared_events.into(),
                 context.gc_context,
             );
+            let root_movie = *context.root_swf;
+            let mut activation = Avm2Activation::from_nothing(context);
+            let loader_info = crate::avm2::object::LoaderInfoObject::not_yet_loaded(
+                &mut activation,
+                root_movie,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+            loader_info.set_content_type(crate::loader::ContentType::Swf);
+            loader_info.set_expose_content();
+            drop(activation);
+            root.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "loaderInfo"),
+                loader_info.into(),
+                context.gc_context,
+            );
             let custom_proto = crate::avm2::object::ScriptObject::new_object(context);
             custom_proto.set_dynamic_property(
                 AvmString::new_utf8(context.gc_context, "prototypeMarker"),
@@ -3698,6 +3716,18 @@ mod player_state_tests {
                 .nodes
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.event_dispatcher.v1")
+        );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.loader_info_object.v1")
+        );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.uncaught_error_events.v1")
         );
         assert_eq!(
             archive.avm2_domains,
@@ -3818,6 +3848,38 @@ mod player_state_tests {
                     if dispatcher.base().instance_class()
                         == context.avm2.classes().eventdispatcher.inner_class_definition()
             );
+            let loader_info_matches = match root.get_dynamic_property(AvmString::new_utf8(
+                context.gc_context,
+                "loaderInfo",
+            )) {
+                Some(crate::avm2::Value::Object(crate::avm2::Object::LoaderInfoObject(info))) => {
+                    info.content_type_for_snapshot() == crate::loader::ContentType::Swf
+                        && info.expose_content()
+                        && !info.init_event_fired()
+                        && !info.complete_event_fired()
+                        && matches!(
+                            info.loader_stream(),
+                            crate::avm2::object::LoaderStream::NotYetLoaded(
+                                _,
+                                None,
+                                true
+                            )
+                        )
+                        && matches!(
+                            info.shared_events(),
+                            crate::avm2::Object::ScriptObject(dispatcher)
+                                if dispatcher.base().instance_class()
+                                    == context.avm2.classes().eventdispatcher.inner_class_definition()
+                        )
+                        && matches!(
+                            info.uncaught_error_events(),
+                            crate::avm2::Object::ScriptObject(dispatcher)
+                                if dispatcher.base().instance_class()
+                                    == context.avm2.classes().uncaughterrorevents.inner_class_definition()
+                        )
+                }
+                _ => false,
+            };
             let prototype_matches = root.proto().is_some_and(|proto| {
                 matches!(
                     proto.get_dynamic_property(AvmString::new_utf8(
@@ -3832,6 +3894,7 @@ mod player_state_tests {
                 && tail_matches
                 && marker_matches
                 && shared_events_matches
+                && loader_info_matches
                 && prototype_matches
                 && items.base().proto().is_none()
         });

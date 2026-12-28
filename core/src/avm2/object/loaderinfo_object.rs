@@ -77,7 +77,7 @@ pub struct LoaderInfoObjectData<'gc> {
     /// The loaded stream that this gets its info from.
     loaded_stream: Lock<LoaderStream<'gc>>,
 
-    loader: Option<StageObject<'gc>>,
+    loader: Lock<Option<StageObject<'gc>>>,
 
     /// Whether or not we've fired our 'init' event
     init_event_fired: Cell<bool>,
@@ -88,9 +88,9 @@ pub struct LoaderInfoObjectData<'gc> {
     /// The `EventDispatcher` used for `LoaderInfo.sharedEvents`.
     // FIXME: If we ever implement sandboxing, then ensure that we allow
     // events to be fired across security boundaries using this object.
-    shared_events: Object<'gc>,
+    shared_events: Lock<Object<'gc>>,
 
-    uncaught_error_events: Object<'gc>,
+    uncaught_error_events: Lock<Object<'gc>>,
 
     content_type: Cell<ContentType>,
 
@@ -100,6 +100,71 @@ pub struct LoaderInfoObjectData<'gc> {
 }
 
 impl<'gc> LoaderInfoObject<'gc> {
+    /// Allocate an uninitialized shell for two-phase checkpoint restoration.
+    pub(crate) fn snapshot_shell(
+        mc: &Mutation<'gc>,
+        class: crate::avm2::object::ClassObject<'gc>,
+        movie: SwfMovie<'gc>,
+    ) -> Self {
+        Self(Gc::new(
+            mc,
+            LoaderInfoObjectData {
+                base: ScriptObjectData::new(class),
+                loaded_stream: Lock::new(LoaderStream::NotYetLoaded(movie, None, false)),
+                loader: Lock::new(None),
+                init_event_fired: Cell::new(false),
+                complete_event_fired: Cell::new(false),
+                shared_events: Lock::new(Object::ScriptObject(crate::avm2::object::ScriptObject(
+                    Gc::new(mc, ScriptObjectData::new(class)),
+                ))),
+                uncaught_error_events: Lock::new(Object::ScriptObject(
+                    crate::avm2::object::ScriptObject(Gc::new(mc, ScriptObjectData::new(class))),
+                )),
+                content_type: Cell::new(ContentType::Unknown),
+                expose_content: Cell::new(false),
+                errored: Cell::new(false),
+            },
+        ))
+    }
+
+    /// Resolve a shell allocated by the LoaderInfo snapshot codec.
+    ///
+    /// # Safety
+    /// `shell` must be allocated by `snapshot_shell`.
+    pub(crate) unsafe fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        Self(unsafe { Gc::cast(shell) })
+    }
+
+    /// Restore LoaderInfo's non-graph state after its object references have
+    /// been allocated in the first pass.
+    pub(crate) fn restore_snapshot_state(
+        self,
+        mc: &Mutation<'gc>,
+        stream: LoaderStream<'gc>,
+        shared_events: Object<'gc>,
+        uncaught_error_events: Object<'gc>,
+        init_event_fired: bool,
+        complete_event_fired: bool,
+        content_type: ContentType,
+        expose_content: bool,
+        errored: bool,
+    ) {
+        unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loaded_stream).set(stream);
+        unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loader).set(None);
+        unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, shared_events).set(shared_events);
+        unlock!(
+            Gc::write(mc, self.0),
+            LoaderInfoObjectData,
+            uncaught_error_events
+        )
+        .set(uncaught_error_events);
+        self.0.init_event_fired.set(init_event_fired);
+        self.0.complete_event_fired.set(complete_event_fired);
+        self.0.content_type.set(content_type);
+        self.0.expose_content.set(expose_content);
+        self.0.errored.set(errored);
+    }
+
     /// Create a loader info object that has not yet been loaded.
     ///
     /// Use `None` as the root clip to indicate that this is the stage's loader
@@ -119,25 +184,29 @@ impl<'gc> LoaderInfoObject<'gc> {
             LoaderInfoObjectData {
                 base,
                 loaded_stream: Lock::new(LoaderStream::NotYetLoaded(movie, root_clip, is_stage)),
-                loader,
+                loader: Lock::new(loader),
                 init_event_fired: Cell::new(false),
                 complete_event_fired: Cell::new(false),
-                shared_events: activation
-                    .context
-                    .avm2
-                    .classes()
-                    .eventdispatcher
-                    .construct(activation, &[])?
-                    .as_object()
-                    .unwrap(),
-                uncaught_error_events: activation
-                    .context
-                    .avm2
-                    .classes()
-                    .uncaughterrorevents
-                    .construct(activation, &[])?
-                    .as_object()
-                    .unwrap(),
+                shared_events: Lock::new(
+                    activation
+                        .context
+                        .avm2
+                        .classes()
+                        .eventdispatcher
+                        .construct(activation, &[])?
+                        .as_object()
+                        .unwrap(),
+                ),
+                uncaught_error_events: Lock::new(
+                    activation
+                        .context
+                        .avm2
+                        .classes()
+                        .uncaughterrorevents
+                        .construct(activation, &[])?
+                        .as_object()
+                        .unwrap(),
+                ),
                 content_type: Cell::new(ContentType::Unknown),
                 expose_content: Cell::new(false),
                 errored: Cell::new(false),
@@ -148,15 +217,15 @@ impl<'gc> LoaderInfoObject<'gc> {
     }
 
     pub fn loader(self) -> Option<StageObject<'gc>> {
-        self.0.loader
+        self.0.loader.get()
     }
 
     pub fn shared_events(self) -> Object<'gc> {
-        self.0.shared_events
+        self.0.shared_events.get()
     }
 
     pub fn uncaught_error_events(self) -> Object<'gc> {
-        self.0.uncaught_error_events
+        self.0.uncaught_error_events.get()
     }
 
     /// Gets the `ContentType`, 'hiding' it by returning `ContentType::Unknown`
@@ -241,7 +310,7 @@ impl<'gc> LoaderInfoObject<'gc> {
                 // 'init' and 'complete'. `Player::preload` leaves it to us: the root
                 // movie usually finishes preloading before its first frame runs, so
                 // a preloader that starts listening there would never see 100%.
-                if self.0.loader.is_none()
+                if self.0.loader.get().is_none()
                     && let LoaderStream::Swf(movie, _) = self.0.loaded_stream.get()
                 {
                     let total_len = movie.compressed_len();
@@ -298,6 +367,7 @@ impl<'gc> LoaderInfoObject<'gc> {
         let mut loader = self
             .0
             .loader
+            .get()
             .expect("LoaderInfo must have been created by Loader")
             .display_object()
             .as_container()
