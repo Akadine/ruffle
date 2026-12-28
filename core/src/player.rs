@@ -2305,7 +2305,7 @@ impl Player {
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
         self.enter_arena(|mc, root, _| {
-            if !root.post_frame_callbacks.is_empty() {
+            if !root.post_frame_callbacks.is_empty() || !root.load_manager.is_empty() {
                 return Err(
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
                 );
@@ -2341,7 +2341,7 @@ impl Player {
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
         self.enter_arena(|mc, root, _| {
-            if !root.post_frame_callbacks.is_empty() {
+            if !root.post_frame_callbacks.is_empty() || !root.load_manager.is_empty() {
                 return Err(
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
                 );
@@ -2371,10 +2371,11 @@ impl Player {
         let header = self.snapshot_state_header()?;
         self.mutate_with_update_context(|context| {
             // Frame-script cleanup work is scoped to UpdateContext and drained
-            // before a frame returns to Idle. Post-frame callbacks persist across
-            // updates, but their closures have no stable archive identity yet.
+            // before a frame returns to Idle. Post-frame callback kinds are stable,
+            // but their LoadManager entries and display-object roots are not archived.
             if !context.frame_script_cleanup_queue.is_empty()
                 || !context.post_frame_callbacks.is_empty()
+                || !context.load_manager.is_empty()
             {
                 return Err(
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
@@ -3205,6 +3206,50 @@ mod player_state_tests {
                 kind
             );
         }
+    }
+
+    #[test]
+    fn runtime_archive_rejects_unarchived_load_manager_entries() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
+        let bytes = std::fs::read(&movie_path).unwrap();
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let load_manager_has_state = player.mutate_with_update_context(|context| {
+            let root_clip = context.stage.root_clip().unwrap();
+            let target_clip = root_clip
+                .as_container()
+                .unwrap()
+                .iter_render_list()
+                .find(|child| child.as_movie_clip().is_some())
+                .unwrap();
+            crate::loader::LoadManager::load_movie_into_clip_bytes(
+                context,
+                target_clip,
+                bytes,
+                "memory://checkpoint.swf".to_owned(),
+                crate::loader::MovieLoaderVMData::Avm1 {
+                    broadcaster: None,
+                    base_clip: root_clip,
+                },
+            )
+            .unwrap();
+            !context.load_manager.is_empty()
+        });
+        assert!(load_manager_has_state);
+        assert!(matches!(
+            player.snapshot_runtime_archive(&"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Graph(
+                crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode
+            ))
+        ));
     }
 
     #[test]
