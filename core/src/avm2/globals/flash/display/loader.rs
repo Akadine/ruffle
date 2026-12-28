@@ -10,20 +10,46 @@ use crate::avm2::globals::flash::display::display_object::initialize_for_allocat
 use crate::avm2::globals::slots::flash_display_loader as loader_slots;
 use crate::avm2::globals::slots::flash_net_url_request as url_request_slots;
 use crate::avm2::globals::slots::flash_net_url_request_header as url_request_header_slots;
-use crate::avm2::object::LoaderInfoObject;
 use crate::avm2::object::LoaderStream;
 use crate::avm2::object::TObject as _;
+use crate::avm2::object::{LoaderInfoObject, StageObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::{Error, Object};
 use crate::avm2_stub_method;
 use crate::backend::navigator::{NavigationMethod, Request};
-use crate::display_object::LoaderDisplay;
 use crate::display_object::MovieClip;
+use crate::display_object::{LoaderDisplay, TDisplayObject as _};
 use crate::loader::LoadManager;
 use crate::loader::MovieLoaderVMData;
 use crate::tag_utils::{SwfMovie, SwfMovieData};
 use ruffle_common::tag_utils::LoadBytesInfo;
+
+/// Recreate the Loader-side shell for a cold checkpoint and bind its restored
+/// LoaderInfo before any pending completion callback is resumed.
+pub fn restore_loader_shell<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    movie: SwfMovie<'gc>,
+    loader_info: LoaderInfoObject<'gc>,
+    handle: crate::loader::LoaderHandle,
+) -> Result<Option<StageObject<'gc>>, Error<'gc>> {
+    let display_object = LoaderDisplay::empty(activation, movie);
+    let loader = StageObject::for_display_object(
+        activation.gc(),
+        display_object.into(),
+        activation.avm2().classes().loader,
+    );
+    display_object.set_object2(activation.context, loader);
+    if !loader_info.bind_owner_loader(handle, loader, activation.gc()) {
+        return Ok(None);
+    }
+    loader.set_slot(
+        loader_slots::_CONTENT_LOADER_INFO,
+        loader_info.into(),
+        activation,
+    )?;
+    Ok(Some(loader))
+}
 
 pub fn loader_allocator<'gc>(
     class: ClassObject<'gc>,

@@ -38,6 +38,17 @@ when the headless worker has no audible output.
 
 ## Headless probe route checkpoints (not runtime saves)
 
+Before starting NativeSwfRunner's dual-engine fixture sweep, build the Ruffle
+headless worker from this checkout and require that build to succeed:
+
+```bash
+distrobox enter strata-box -- bash -lc 'cd /var/home/Spidey1980/GithubProjects/RuffleTrace && cargo build --offline -j 10 --package ruffle_core --example avm1_debug_worker --features serde,default_font'
+```
+
+The binary is `target/debug/examples/avm1_debug_worker`. Run the NSR fixture
+command with `--runner both` only after this prerequisite; otherwise the Ruffle
+side may be missing or stale.
+
 `core/examples/avm1_debug_worker` implements checkpoint slots for route files;
 these save a replay prefix, not the live `Player` runtime. The Ruffle Desktop
 menu is unchanged. The shared
@@ -73,7 +84,7 @@ ClassObject.prototype contents, and most other AVM2 Player roots remain unsuppor
 `snapshot_runtime_archive`/`restore_runtime_archive` path is wired to debug-worker startup/save/restore. Unsupported
 AVM2 Script globals are skipped during preflight, new schema-8 saves store detached AVM1 clip subtrees and wrapper
 graphs using structural identity; legacy schema-5 archives retain ordinal reads. A cold no-frame Player test covers the
-structural schema-8 path and schema-5/schema-6/schema-7 compatibility. Timer heap/deadlines/callback arguments and the AVM1 action queue are captured. Action queue restoration preserves priority/FIFO ordering, rebinds on-tree display targets, and maps detached AVM1 clips through the restored clip-execution list; untracked detached targets fail closed. PlayerEvent input is dispatched synchronously (there is no Player-owned pending-event queue); frame-script cleanup is UpdateContext-scoped and drained before `FramePhase::Idle`, so it is not persisted; post-frame callbacks now have serde-stable Loader callback kinds (including the two-frame image delay), but checkpoints still fail closed whenever LoadManager entries or callbacks are pending. Schema 9 adds a deduplicated dynamic-SWF table with stable IDs and cold movie-data reconstruction. Schema 9 now connects dynamic movie IDs to stable MovieLoader records, LoaderInfo intrinsic state, and callback handle/discriminator metadata. typed EventDispatcher and LoaderInfo node codecs now preserve shared/uncaught-event edges, LoaderInfo properties/flags, and movie-table IDs for rootless NotYetLoaded streams; active LoaderInfo records now carry stable owner handles and structural display paths; a depth/name/class resolver works against stage or detached roots, and helpers now rebuild/preload a LoadBytes MovieClip root and attach it to a LoaderDisplay; the normal completion path shares that attach helper. Archived LoaderDisplay/StageObject restore and target/callback rebinding remain needed, so full snapshot/restore remains fail-closed. Custom prototype overrides on supported plain
+structural schema-8 path and schema-5/schema-6/schema-7 compatibility. Timer heap/deadlines/callback arguments and the AVM1 action queue are captured. Action queue restoration preserves priority/FIFO ordering, rebinds on-tree display targets, and maps detached AVM1 clips through the restored clip-execution list; untracked detached targets fail closed. PlayerEvent input is dispatched synchronously (there is no Player-owned pending-event queue); frame-script cleanup is UpdateContext-scoped and drained before `FramePhase::Idle`, so it is not persisted; post-frame callbacks now have serde-stable Loader callback kinds (including the two-frame image delay), but checkpoints still fail closed whenever LoadManager entries or callbacks are pending. Schema 9 adds a deduplicated dynamic-SWF table with stable IDs and cold movie-data reconstruction. Schema 9 now connects dynamic movie IDs to stable MovieLoader records, LoaderInfo intrinsic state, and callback handle/discriminator metadata. typed EventDispatcher and LoaderInfo node codecs now preserve shared/uncaught-event edges, LoaderInfo properties/flags, and movie-table IDs for rootless NotYetLoaded streams; active LoaderInfo records now carry stable owner handles and structural display paths; a depth/name/class resolver works against stage or detached roots, and helpers now rebuild/preload a LoadBytes MovieClip root and attach it to a LoaderDisplay; the normal completion path shares that attach helper. a cold Loader shell helper now binds LoaderInfo by handle and installs its contentLoaderInfo slot, but archived Loader StageObject graph restore, manager reconstruction, and target/callback rebinding remain needed, so full snapshot/restore remains fail-closed. Custom prototype overrides on supported plain
 Object/Array/FunctionObject and custom ScriptObject nodes are restored as graph edges when the prototype object is
 supported. Native callables are rebound through global/prototype data and accessor aliases, and their mutable own
 properties are archived. Distinct runtime-created `FunctionObject`s can rebind by a process-local executable identity to

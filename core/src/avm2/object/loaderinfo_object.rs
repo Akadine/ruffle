@@ -242,9 +242,13 @@ impl<'gc> LoaderInfoObject<'gc> {
         loader: StageObject<'gc>,
         mc: &Mutation<'gc>,
     ) -> bool {
-        if self.owner_loader_handle() != Some(handle) {
+        if self
+            .owner_loader_handle()
+            .is_some_and(|expected| expected != handle)
+        {
             return false;
         }
+        self.0.owner_loader_handle.set(Some(handle));
         unlock!(Gc::write(mc, self.0), LoaderInfoObjectData, loader).set(Some(loader));
         true
     }
