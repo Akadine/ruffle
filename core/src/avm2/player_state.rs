@@ -9,8 +9,9 @@ use crate::avm2::dynamic_map::DynamicKey;
 use crate::avm2::function::BoundMethod;
 use crate::avm2::method::Method;
 use crate::avm2::object::{
-    ArrayObject, ClassObject, ClassObjectData, DateObject, FunctionObject, FunctionObjectData,
-    Object, RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper, TObject,
+    ArrayObject, ClassObject, ClassObjectData, DateObject, DictionaryObject, FunctionObject,
+    FunctionObjectData, Object, RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper,
+    TObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -33,6 +34,7 @@ const CLASS_OBJECT_TYPE_TAG: &str = "ruffle.avm2.class_object.v1";
 const SCRIPT_GLOBAL_TYPE_TAG: &str = "ruffle.avm2.script_global.v1";
 const DATE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.date_object.v1";
 const REGEXP_OBJECT_TYPE_TAG: &str = "ruffle.avm2.regexp_object.v1";
+const DICTIONARY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.dictionary_object.v1";
 
 /// Serializable AVM2 closure environment, including its target domain ID.
 #[derive(Clone, Debug, PartialEq)]
@@ -701,6 +703,87 @@ fn snapshot_regexp_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_dictionary_object<'gc>(
+    dictionary: DictionaryObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let (id, is_new) = graph.begin_node(dictionary.0, DICTIONARY_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let base = dictionary.base();
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in base.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(object) => {
+                let child = snapshot_object_root(*object, context, graph)?;
+                strong_refs.push(child);
+                serde_json::json!({"kind":"object", "node":child.get()})
+            }
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let dictionary_class = context.avm2.classes().dictionary;
+    let source_prototype = base.proto();
+    let base_prototype_is_default = source_prototype
+        .is_some_and(|prototype| Object::ptr_eq(prototype, dictionary_class.prototype()));
+    let base_prototype = if base_prototype_is_default {
+        None
+    } else if let Some(prototype) = source_prototype {
+        let child = snapshot_object_root(prototype, context, graph)?;
+        strong_refs.push(child);
+        Some(child)
+    } else {
+        None
+    };
+    let mut slots = Vec::new();
+    for slot_id in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(slot_id), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":slot_id,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"dictionary_object",
+            // Ruffle currently stubs Dictionary(weakKeys=true); supported
+            // Dictionary instances therefore always use strong object keys.
+            "weak_keys":false,
+            "properties":properties,
+            "base_prototype_is_default":base_prototype_is_default,
+            "base_prototype":base_prototype.map(|prototype| prototype.get()),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 pub(crate) fn snapshot_loaded_script_globals<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
@@ -1015,6 +1098,9 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             Some(REGEXP_OBJECT_TYPE_TAG) => Ok(Object::RegExpObject(
                 RegExpObject::from_snapshot_shell(graph.get_erased(id)?),
             )),
+            Some(DICTIONARY_OBJECT_TYPE_TAG) => Ok(Object::DictionaryObject(
+                DictionaryObject::from_snapshot_shell(graph.get_erased(id)?),
+            )),
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
     }
@@ -1097,6 +1183,15 @@ fn restore_script_properties<'gc>(
                     .and_then(|value| u32::try_from(value).ok())
                     .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
             ),
+            Some("object") => {
+                let id = property["key"]["node"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                expected_refs.push(id);
+                DynamicKey::Object(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+            }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         let value = Avm2ValueSnapshot::from_json_value(&property["value"])?;
@@ -1346,6 +1441,106 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2RegExpObjectNodeCodec<'gc> {
             let value =
                 value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
             regexp.base().set_slot(index, value, mc);
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct Avm2DictionaryObjectNodeCodec<'gc> {
+    dictionary_class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm2DictionaryObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        DICTIONARY_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("dictionary_object")
+            || payload["weak_keys"].as_bool() != Some(false)
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(
+            DictionaryObject::new_for_snapshot(mc, self.dictionary_class).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty()
+            || record.payload["kind"].as_str() != Some("dictionary_object")
+            || record.payload["weak_keys"].as_bool() != Some(false)
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let dictionary = DictionaryObject::from_snapshot_shell(shell);
+        if dictionary.base().instance_class() != self.dictionary_class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            dictionary.gc_base(),
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let base_prototype_is_default = record.payload["base_prototype_is_default"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base_prototype = if record.payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = record.payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+        if base_prototype_is_default {
+            if base_prototype.is_some()
+                || !dictionary.base().proto().is_some_and(|prototype| {
+                    Object::ptr_eq(prototype, self.dictionary_class.prototype())
+                })
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            dictionary.base().set_proto_option(mc, base_prototype);
+        }
+
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != dictionary.base().vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            let value =
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?;
+            dictionary.base().set_slot(index, value, mc);
         }
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -2141,6 +2336,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
     }
 
     Ok(vec![
+        Box::new(Avm2DictionaryObjectNodeCodec {
+            dictionary_class: context.avm2.classes().dictionary,
+        }),
         Box::new(Avm2RegExpObjectNodeCodec {
             regexp_class: context.avm2.classes().regexp,
         }),
@@ -2198,6 +2396,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::RegExpObject(regexp) = object {
         return snapshot_regexp_object(regexp, context, graph);
+    }
+    if let Object::DictionaryObject(dictionary) = object {
+        return snapshot_dictionary_object(dictionary, context, graph);
     }
     if let Some((script, unit_id, script_index)) = loaded_script_global_identity(context, object) {
         return snapshot_script_global(script, unit_id, script_index, context, graph);
