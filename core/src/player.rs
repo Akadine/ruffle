@@ -3864,6 +3864,24 @@ mod player_state_tests {
                         crate::avm2::Value::Object(crate::avm2::Object::ByteArrayObject(bytearray)),
                         context.gc_context,
                     );
+                    let namespace = crate::avm2::Namespace::package(
+                        AvmString::new_utf8(context.gc_context, "org.nsr.checkpoint"),
+                        crate::avm2::api_version::ApiVersion::SWF_13,
+                        &mut context.strings,
+                    );
+                    let namespace_object = crate::avm2::object::NamespaceObject::new_for_snapshot(
+                        context.gc_context,
+                        context.avm2.classes().namespace,
+                        namespace,
+                        Some(AvmString::new_utf8(context.gc_context, "ckpt")),
+                    );
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "namespaceMarker"),
+                        crate::avm2::Value::Object(crate::avm2::Object::NamespaceObject(
+                            namespace_object,
+                        )),
+                        context.gc_context,
+                    );
                     context.timers.add_timer(
                         crate::timer::TimerCallback::Avm2Callback {
                             closure: None,
@@ -3908,6 +3926,12 @@ mod player_state_tests {
                 .nodes
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.bytearray_object.v1")
+        );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.namespace_object.v1")
         );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
 
@@ -4032,11 +4056,37 @@ mod player_state_tests {
                             && bytearray.storage().object_encoding()
                                 == crate::avm2::bytearray::ObjectEncoding::Amf3
                     );
+                    let namespace_matches = match script
+                        .global_object_for_snapshot()
+                        .get_dynamic_property(AvmString::new_utf8(
+                            context.gc_context,
+                            "namespaceMarker",
+                        ))
+                    {
+                        Some(crate::avm2::Value::Object(
+                            crate::avm2::Object::NamespaceObject(namespace_object),
+                        )) => {
+                            namespace_object
+                                .namespace()
+                                .snapshot_parts(&mut context.strings)
+                                .is_some_and(|(kind, version, uri)| {
+                                    kind == 1
+                                        && version
+                                            == crate::avm2::api_version::ApiVersion::SWF_13 as u8
+                                        && uri.as_wstr() == b"org.nsr.checkpoint"
+                                })
+                                && namespace_object
+                                    .prefix()
+                                    .is_some_and(|prefix| prefix.as_wstr() == b"ckpt")
+                        }
+                        _ => false,
+                    };
                     marker_matches
                         && date_matches
                         && regexp_matches
                         && dictionary_matches
                         && bytearray_matches
+                        && namespace_matches
                 })
         });
         assert!(global_matches);

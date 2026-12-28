@@ -3,8 +3,8 @@
 use crate::avm2::Error;
 use crate::avm2::Namespace;
 use crate::avm2::activation::Activation;
-use crate::avm2::object::TObject;
 use crate::avm2::object::script_object::ScriptObjectData;
+use crate::avm2::object::{ClassObject, TObject};
 use crate::avm2::value::Value;
 use crate::string::AvmString;
 use core::fmt;
@@ -44,6 +44,29 @@ pub struct NamespaceObjectData<'gc> {
 }
 
 impl<'gc> NamespaceObject<'gc> {
+    /// Allocate a NamespaceObject shell from already-restored scalar namespace data.
+    pub(crate) fn new_for_snapshot(
+        mc: &gc_arena::Mutation<'gc>,
+        class: ClassObject<'gc>,
+        namespace: Namespace<'gc>,
+        prefix: Option<AvmString<'gc>>,
+    ) -> Self {
+        NamespaceObject(Gc::new(
+            mc,
+            NamespaceObjectData {
+                base: ScriptObjectData::new(class),
+                namespace,
+                prefix,
+            },
+        ))
+    }
+
+    /// Recover a shell allocated by its typed state codec.
+    pub(crate) fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: callers check NAMESPACE_OBJECT_TYPE_TAG before recovering this shell.
+        NamespaceObject(unsafe { Gc::cast(shell) })
+    }
+
     pub fn from_ns_and_prefix(
         activation: &mut Activation<'_, 'gc>,
         namespace: Namespace<'gc>,

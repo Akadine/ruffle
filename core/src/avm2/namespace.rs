@@ -244,6 +244,58 @@ impl<'gc> Namespace<'gc> {
         )))
     }
 
+    /// Return the portable scalar identity for supported non-private namespaces.
+    pub(crate) fn snapshot_parts(
+        self,
+        context: &mut StringContext<'gc>,
+    ) -> Option<(u8, u8, AvmString<'gc>)> {
+        Some(match self.0.as_deref() {
+            None => (0, 0, context.empty()),
+            Some(NamespaceData::Namespace(uri, version)) => (1, *version as u8, (*uri).into()),
+            Some(NamespaceData::PackageInternal(uri)) => (2, 0, (*uri).into()),
+            Some(NamespaceData::Protected(uri)) => (3, 0, (*uri).into()),
+            Some(NamespaceData::Explicit(uri)) => (4, 0, (*uri).into()),
+            Some(NamespaceData::StaticProtected(uri)) => (5, 0, (*uri).into()),
+            Some(NamespaceData::Private(_)) => return None,
+        })
+    }
+
+    /// Rebuild a supported namespace from its portable scalar identity.
+    pub(crate) fn from_snapshot_parts(
+        kind: u8,
+        version: u8,
+        uri: AvmString<'gc>,
+        context: &mut StringContext<'gc>,
+    ) -> Option<Self> {
+        match kind {
+            0 if version == 0 && uri.as_wstr().is_empty() => Some(Self::any()),
+            1 => Some(Self::package(uri, ApiVersion::from_u8(version)?, context)),
+            2 if version == 0 => Some(Self::internal(uri, context)),
+            3 if version == 0 => {
+                let atom = context.intern(uri);
+                Some(Self(Some(Gc::new(
+                    context.gc(),
+                    NamespaceData::Protected(atom),
+                ))))
+            }
+            4 if version == 0 => {
+                let atom = context.intern(uri);
+                Some(Self(Some(Gc::new(
+                    context.gc(),
+                    NamespaceData::Explicit(atom),
+                ))))
+            }
+            5 if version == 0 => {
+                let atom = context.intern(uri);
+                Some(Self(Some(Gc::new(
+                    context.gc(),
+                    NamespaceData::StaticProtected(atom),
+                ))))
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_public(self) -> bool {
         matches!(self.0.as_deref(), Some(NamespaceData::Namespace(name, _)) if name.as_wstr().is_empty())
     }
