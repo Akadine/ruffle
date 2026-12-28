@@ -2308,9 +2308,9 @@ impl Player {
         })
     }
 
-    /// Capture a rooted plain AVM2 Object/Array subgraph using target Player classes.
-    /// This is a typed graph building block; domain globals and function scopes
-    /// are not yet attached to the Player archive.
+    /// Capture a rooted AVM2 Object/Array/FunctionObject subgraph using Player classes.
+    /// This is a typed graph building block; domain globals and full-Player
+    /// runtime roots are not yet attached to the Player archive.
     #[allow(dead_code)] // Kept as an internal seam until per-domain roots call it.
     pub(crate) fn snapshot_avm2_object_archive(
         &mut self,
@@ -2332,8 +2332,8 @@ impl Player {
         })
     }
 
-    /// Restore one rooted plain AVM2 Object/Array graph in a cold Player.
-    /// The returned handle is rooted, but domain-global/function scope
+    /// Restore one rooted AVM2 Object/Array/FunctionObject graph in a cold Player.
+    /// The returned handle is rooted, but domain-global and full-Player root
     /// reattachment remains a later step.
     #[allow(dead_code)] // Kept as an internal seam until per-domain roots call it.
     pub(crate) fn restore_avm2_object_archive(
@@ -2376,7 +2376,7 @@ impl Player {
                         crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
                     );
                 }
-                let codecs = crate::avm2::player_state::player_state_node_codecs(context.avm2);
+                let codecs = crate::avm2::player_state::player_state_node_codecs(context, archive)?;
                 let codec_refs = codecs
                     .iter()
                     .map(|codec| codec.as_ref())
@@ -3313,6 +3313,9 @@ mod player_state_tests {
             let scope_snapshot =
                 crate::avm2::player_state::snapshot_scope_chain(chain, context, &mut graph)
                     .unwrap();
+            for id in scope_snapshot.root_node_ids() {
+                graph.add_root(id);
+            }
             let mut archive = graph.finish().unwrap();
             archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
             let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
@@ -3321,7 +3324,8 @@ mod player_state_tests {
             >(&serde_json::to_vec(&scope_snapshot).unwrap())
             .unwrap();
 
-            let codecs = crate::avm2::player_state::player_state_node_codecs(context.avm2);
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
             let codec_refs = codecs
                 .iter()
                 .map(|codec| codec.as_ref())
@@ -3329,9 +3333,20 @@ mod player_state_tests {
             let restored_graph =
                 restore_player_state_graph(&archive, context.gc_context, shells, &codec_refs)
                     .unwrap();
+            let domains = archive
+                .avm2_domains
+                .iter()
+                .filter_map(|record| {
+                    context
+                        .avm2
+                        .domain_by_id(context.gc_context, record.id)
+                        .map(|domain| (record.id, domain))
+                })
+                .collect::<std::collections::HashMap<_, _>>();
             let restored_chain = crate::avm2::player_state::restore_scope_chain(
                 &scope_snapshot,
-                context,
+                context.gc_context,
+                &domains,
                 &restored_graph,
             )
             .unwrap();
@@ -3360,6 +3375,147 @@ mod player_state_tests {
         });
 
         assert!(scope_restored);
+    }
+
+    #[test]
+    fn avm2_function_archive_cold_restores_method_scope_receiver_and_prototype_cycle() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/function_unbound_this/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut source = player.lock().unwrap();
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+
+        let function_handle = source.mutate_with_update_context(|context| {
+            let unit_count = context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context)
+                .len();
+            let mut method = None;
+            for unit_id in 0..unit_count as u32 {
+                let Some(unit) = context
+                    .avm2
+                    .translation_unit_by_id(context.gc_context, unit_id)
+                else {
+                    continue;
+                };
+                for method_index in 0..unit.abc().methods.len() as u32 {
+                    if let Ok(Some(resolved)) = crate::avm2::Avm2::resolve_method_by_snapshot_id(
+                        context,
+                        unit_id,
+                        method_index,
+                        true,
+                    ) {
+                        method = Some(resolved);
+                        break;
+                    }
+                }
+                if method.is_some() {
+                    break;
+                }
+            }
+            let method = method.expect("fixture should load a closure method");
+            let captured = crate::avm2::object::ScriptObject::new_object(context);
+            captured.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "capturedValue"),
+                crate::avm2::Value::Integer(29),
+                context.gc_context,
+            );
+            let scope = ScopeChain::new(context.avm2.playerglobals_domain()).chain(
+                context.gc_context,
+                &[Scope::new(crate::avm2::Value::Object(captured.into()))],
+            );
+            let function = crate::avm2::object::FunctionObject::from_method(
+                context,
+                method,
+                scope,
+                Some(crate::avm2::Value::Object(captured.into())),
+                None,
+            );
+            Avm2ObjectHandle::stash(context, function.into())
+        });
+        let swf_hash = "a".repeat(64);
+        let archive = source
+            .snapshot_avm2_object_archive(&function_handle, &swf_hash)
+            .unwrap();
+        let function_node = archive
+            .nodes
+            .iter()
+            .find(|node| node.type_tag == "ruffle.avm2.function_object.v1")
+            .expect("FunctionObject node should be archived");
+        let method_key = (
+            function_node.payload["method"]["unit_id"].as_u64().unwrap() as u32,
+            function_node.payload["method"]["method_index"]
+                .as_u64()
+                .unwrap() as u32,
+            function_node.payload["method"]["is_function"]
+                .as_bool()
+                .unwrap(),
+        );
+        let encoded = archive.to_json().unwrap();
+        let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
+
+        let movie = crate::tag_utils::movie_from_path(movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut restored = player.lock().unwrap();
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        let restored_handle = restored
+            .restore_avm2_object_archive(&decoded, &swf_hash)
+            .unwrap();
+        let function_matches = restored.mutate_with_update_context(|context| {
+            let crate::avm2::Object::FunctionObject(function) = restored_handle.fetch(context)
+            else {
+                return false;
+            };
+            let executable = function.executable();
+            let method = executable.as_method();
+            let method_matches = context
+                .avm2
+                .translation_unit_id(context.gc_context, method.translation_unit())
+                == Some(method_key.0)
+                && method.abc_method_index() == method_key.1
+                && method.is_function() == method_key.2;
+            let Some(scope) = executable.scope_chain().scope_entries() else {
+                return false;
+            };
+            let crate::avm2::Value::Object(scope_object) = scope[0].values() else {
+                return false;
+            };
+            let receiver_matches = matches!(
+                executable.bound_receiver(),
+                Some(crate::avm2::Value::Object(receiver))
+                    if Avm2Object::ptr_eq(receiver, scope_object)
+            );
+            let value_matches = matches!(
+                scope_object
+                    .get_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "capturedValue",)
+                    ),
+                Some(crate::avm2::Value::Integer(29))
+            );
+            let prototype_matches = function.prototype().is_some_and(|prototype| {
+                matches!(
+                    prototype.get_dynamic_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "constructor",
+                    )),
+                    Some(crate::avm2::Value::Object(constructor))
+                        if Avm2Object::ptr_eq(constructor, Avm2Object::FunctionObject(function))
+                )
+            });
+            method_matches && receiver_matches && value_matches && prototype_matches
+        });
+        assert!(function_matches);
     }
 
     #[test]
