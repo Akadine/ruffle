@@ -6,7 +6,7 @@ use crate::avm2::value::Hint;
 use crate::context::UpdateContext;
 use chrono::{DateTime, Utc};
 use core::fmt;
-use gc_arena::{Collect, Gc, GcWeak};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use std::cell::Cell;
 
@@ -41,6 +41,24 @@ impl fmt::Debug for DateObject<'_> {
 }
 
 impl<'gc> DateObject<'gc> {
+    /// Recover a Date shell allocated by its state codec.
+    pub(crate) fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: callers check DATE_OBJECT_TYPE_TAG before recovering this shell.
+        DateObject(unsafe { Gc::cast(shell) })
+    }
+
+    /// Allocate an invalid Date shell whose instance class is already set.
+    /// State codecs fill the timestamp and graph edges after every shell exists.
+    pub(crate) fn new_for_snapshot(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        DateObject(Gc::new(
+            mc,
+            DateObjectData {
+                base: ScriptObjectData::new(class),
+                date_time: Cell::new(None),
+            },
+        ))
+    }
+
     pub fn from_date_time(
         context: &mut UpdateContext<'gc>,
         date_time: DateTime<Utc>,

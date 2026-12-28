@@ -3783,6 +3783,20 @@ mod player_state_tests {
                         crate::avm2::Value::Integer(731),
                         context.gc_context,
                     );
+                    let date = crate::avm2::object::DateObject::from_date_time(
+                        context,
+                        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(123_456).unwrap(),
+                    );
+                    date.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "checkpointNote"),
+                        crate::avm2::Value::Integer(842),
+                        context.gc_context,
+                    );
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "dateMarker"),
+                        crate::avm2::Value::Object(date),
+                        context.gc_context,
+                    );
                     context.timers.add_timer(
                         crate::timer::TimerCallback::Avm2Callback {
                             closure: None,
@@ -3806,6 +3820,12 @@ mod player_state_tests {
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.script_global.v1")
         );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.date_object.v1")
+        );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
 
         let restored_player = make_player();
@@ -3827,12 +3847,28 @@ mod player_state_tests {
                 .translation_unit_by_id(context.gc_context, global_key.0)
                 .and_then(|unit| unit.get_script(global_key.1 as usize))
                 .is_some_and(|script| {
-                    matches!(
+                    let marker_matches = matches!(
                         script.global_object_for_snapshot().get_dynamic_property(
                             AvmString::new_utf8(context.gc_context, "fullRuntimeMarker"),
                         ),
                         Some(crate::avm2::Value::Integer(731))
-                    )
+                    );
+                    let date_matches = matches!(
+                        script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "dateMarker"),
+                        ),
+                        Some(crate::avm2::Value::Object(
+                            crate::avm2::Object::DateObject(date)
+                        )) if date.date_time().is_some_and(|time| time.timestamp_millis() == 123_456)
+                            && matches!(
+                                date.get_dynamic_property(AvmString::new_utf8(
+                                    context.gc_context,
+                                    "checkpointNote",
+                                )),
+                                Some(crate::avm2::Value::Integer(842))
+                            )
+                    );
+                    marker_matches && date_matches
                 })
         });
         assert!(global_matches);
