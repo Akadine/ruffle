@@ -367,6 +367,24 @@ pub fn resolve_display_object_path<'gc>(
     Some(current)
 }
 
+/// Reconstruct the detached MovieClip root used by a pending `loadBytes`
+/// completion from its restored movie and LoaderInfo shells. The normal
+/// completion callback still owns first-frame construction and Loader attach.
+pub fn reconstruct_load_bytes_target<'gc>(
+    context: &mut UpdateContext<'gc>,
+    movie: SwfMovie<'gc>,
+    loader_info: LoaderInfoObject<'gc>,
+) -> MovieClip<'gc> {
+    let target = MovieClip::new(movie, context.gc());
+    target.replace_with_movie(context, Some(movie), true, Some(loader_info));
+    loader_info.set_loader_stream(
+        LoaderStream::NotYetLoaded(movie, Some(target.into()), false),
+        context.gc(),
+    );
+    let _ = target.preload(context, &mut ExecutionLimit::none());
+    target
+}
+
 impl<'gc> LoadManager<'gc> {
     /// Construct a new `LoadManager`.
     pub fn new() -> Self {
