@@ -2323,7 +2323,9 @@ impl Player {
             let object = root_object.fetch(context);
             let root_id = snapshot_object_root(object, context, &mut graph)?;
             graph.add_root(root_id);
-            graph.finish().map_err(Into::into)
+            let mut archive = graph.finish()?;
+            archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
+            Ok(archive)
         })
     }
 
@@ -2343,13 +2345,22 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
-        if archive.avm1_runtime.is_some() || archive.root_nodes.len() != 1 {
+        if archive.avm1_runtime.is_some()
+            || archive.root_nodes.len() != 1
+            || archive.avm2_domains.is_empty()
+        {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
 
         let restored = self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
             let result = (|| {
+                if context.avm2.snapshot_domain_registry(context.gc_context) != archive.avm2_domains
+                {
+                    return Err(
+                        crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                    );
+                }
                 let codecs = crate::avm2::player_state::player_state_node_codecs(context.avm2);
                 let codec_refs = codecs
                     .iter()
@@ -3126,6 +3137,27 @@ mod player_state_tests {
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.array_object.v1")
         );
+        assert_eq!(
+            archive.avm2_domains,
+            vec![
+                crate::player_state::Avm2DomainRecord {
+                    id: 0,
+                    parent_id: None,
+                    live: true,
+                },
+                crate::player_state::Avm2DomainRecord {
+                    id: 1,
+                    parent_id: Some(0),
+                    live: true,
+                },
+            ]
+        );
+        let mut invalid_domains = archive.clone();
+        invalid_domains.avm2_domains[1].parent_id = Some(1);
+        assert_eq!(
+            invalid_domains.validate(),
+            Err(crate::player_state::PlayerStateArchiveError::InvalidDomainRegistry)
+        );
         let encoded = archive.to_json().unwrap();
         let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
 
@@ -3138,6 +3170,20 @@ mod player_state_tests {
         restored.set_is_playing(true);
         restored.run_frame();
         restored.set_is_playing(false);
+        let mut mismatched_domains = decoded.clone();
+        mismatched_domains
+            .avm2_domains
+            .push(crate::player_state::Avm2DomainRecord {
+                id: 2,
+                parent_id: Some(1),
+                live: true,
+            });
+        assert!(matches!(
+            restored.restore_avm2_object_archive(&mismatched_domains, &swf_hash),
+            Err(PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
         let restored_handle = restored
             .restore_avm2_object_archive(&decoded, &swf_hash)
             .unwrap();
