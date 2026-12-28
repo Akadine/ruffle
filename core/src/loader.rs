@@ -305,6 +305,71 @@ pub(crate) fn snapshot_display_object_path(
     DisplayObjectPathSnapshot { anchor, segments }
 }
 
+fn display_object_path_kind(object: DisplayObject<'_>) -> DisplayObjectPathKind {
+    match object {
+        DisplayObject::MovieClip(_) => DisplayObjectPathKind::MovieClip,
+        DisplayObject::LoaderDisplay(_) => DisplayObjectPathKind::LoaderDisplay,
+        DisplayObject::Bitmap(_) => DisplayObjectPathKind::Bitmap,
+        DisplayObject::Avm1Button(_) | DisplayObject::Avm2Button(_) => {
+            DisplayObjectPathKind::Button
+        }
+        DisplayObject::EditText(_) | DisplayObject::Text(_) => DisplayObjectPathKind::Text,
+        DisplayObject::TextLine(_) => DisplayObjectPathKind::TextLine,
+        DisplayObject::Graphic(_) => DisplayObjectPathKind::Graphic,
+        DisplayObject::MorphShape(_) => DisplayObjectPathKind::MorphShape,
+        DisplayObject::Video(_) => DisplayObjectPathKind::Video,
+        DisplayObject::Stage(_) => DisplayObjectPathKind::Other,
+    }
+}
+
+/// Resolve a structural display path against a stage or supplied detached root.
+/// Depth is the primary identity; name and class kind protect against stale paths.
+pub fn resolve_display_object_path<'gc>(
+    path: &DisplayObjectPathSnapshot,
+    stage: DisplayObject<'gc>,
+    detached_root: Option<DisplayObject<'gc>>,
+) -> Option<DisplayObject<'gc>> {
+    let (mut current, first_segment) = match path.anchor {
+        DisplayObjectPathAnchor::Stage if matches!(stage, DisplayObject::Stage(_)) => (stage, 0),
+        DisplayObjectPathAnchor::DetachedRoot => (detached_root?, 1),
+        _ => return None,
+    };
+    if first_segment == 1 {
+        let segment = path.segments.first()?;
+        if display_object_path_kind(current) != segment.kind || current.depth() != segment.depth {
+            return None;
+        }
+        match (&segment.name, current.name()) {
+            (None, None) => {}
+            (Some(expected), Some(actual)) => {
+                let expected = expected.to_wstring()?;
+                if expected.as_wstr() != actual.as_wstr() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    for segment in &path.segments[first_segment..] {
+        let child = current.as_container()?.child_by_depth(segment.depth)?;
+        if display_object_path_kind(child) != segment.kind {
+            return None;
+        }
+        match (&segment.name, child.name()) {
+            (None, None) => {}
+            (Some(expected), Some(actual)) => {
+                let expected = expected.to_wstring()?;
+                if expected.as_wstr() != actual.as_wstr() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        current = child;
+    }
+    Some(current)
+}
+
 impl<'gc> LoadManager<'gc> {
     /// Construct a new `LoadManager`.
     pub fn new() -> Self {
