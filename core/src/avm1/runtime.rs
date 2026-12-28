@@ -600,6 +600,55 @@ fn restore_display_tree<'gc>(
         map_existing(context, child, &saved.path, saved_nodes, &mut resolved)?;
     }
 
+    // Existing children are first matched by character/depth because that is
+    // stable across a cold start. Their archived identity, however, is the
+    // saved render-index path. Restore that order explicitly after missing or
+    // replaced children have been materialized.
+    let parent_paths = saved_nodes
+        .iter()
+        .filter(|parent| {
+            saved_nodes.iter().any(|child| {
+                child.path.len() == parent.path.len() + 1
+                    && child.path[..parent.path.len()] == parent.path
+            })
+        })
+        .map(|parent| parent.path.clone())
+        .collect::<Vec<_>>();
+    for parent_path in parent_paths {
+        let parent = resolved
+            .get(&parent_path)
+            .copied()
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        let mut container = parent
+            .as_container()
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        let mut saved_children = saved_nodes
+            .iter()
+            .filter(|child| {
+                child.path.len() == parent_path.len() + 1
+                    && child.path[..parent_path.len()] == parent_path
+            })
+            .collect::<Vec<_>>();
+        saved_children.sort_by_key(|child| child.path[parent_path.len()]);
+        if container.iter_render_list().count() != saved_children.len() {
+            tracing::warn!(path = ?parent_path, "state display-tree child count did not reconcile");
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+        }
+        for (index, saved_child) in saved_children.into_iter().enumerate() {
+            let child = resolved
+                .get(&saved_child.path)
+                .copied()
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            let current_index = container
+                .iter_render_list()
+                .position(|current| DisplayObject::ptr_eq(current, child))
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            if current_index != index {
+                container.swap_at_index(context, current_index, index);
+            }
+        }
+    }
+
     for saved in saved_nodes {
         let display_object = resolved
             .get(&saved.path)

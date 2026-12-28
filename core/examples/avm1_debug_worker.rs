@@ -40,6 +40,8 @@
 //!   Intended to verify canonical rebinding, not a shared NativeSwfRunner protocol command.
 //! * `removeDisplayChild` (`target`, `child`) -> remove a named display edge for cold-restore
 //!   reconciliation probes; not a shared NativeSwfRunner protocol command.
+//! * `swapDisplayChildren` (`target`, `firstIndex`, `secondIndex`) -> reorder render-list siblings
+//!   without changing their depths, for saved-path reconciliation probes only.
 //! * `setOwnProperty`/`getOwnProperty` (`target`, `property`, scalar `value` for set) -> mutate
 //!   or inspect an AVM1 display wrapper's own property by dotted instance path; intended for
 //!   checkpoint probes, not the shared NativeSwfRunner worker protocol.
@@ -1294,6 +1296,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "{}",
                     json!({"type":"display-child-result", "target":targetPath,
                           "child":childName, "result":value})
+                ),
+                Err(error) => println!("{}", json!({"type":"error", "message":error})),
+            }
+            continue;
+        }
+
+        if name == "swapDisplayChildren" {
+            let targetPath = command["target"].as_str().unwrap_or("_root").to_owned();
+            let firstIndex = command["firstIndex"].as_u64().unwrap_or(u64::MAX) as usize;
+            let secondIndex = command["secondIndex"].as_u64().unwrap_or(u64::MAX) as usize;
+            let result = player.mutate_with_update_context(|context| {
+                let Some(root) = context.stage.root_clip() else {
+                    return Err("movie has no root clip".to_owned());
+                };
+                let mut target = root;
+                let remainder = targetPath
+                    .strip_prefix("_root")
+                    .unwrap_or(&targetPath)
+                    .strip_prefix('.')
+                    .unwrap_or_else(|| targetPath.strip_prefix("_root").unwrap_or(&targetPath));
+                for segment in remainder.split('.').filter(|segment| !segment.is_empty()) {
+                    let name = AvmString::new_utf8(context.gc_context, segment);
+                    let Some(child) = target
+                        .as_container()
+                        .and_then(|container| container.child_by_name(name.as_wstr(), false))
+                    else {
+                        return Err(format!("display path segment {segment:?} was not found"));
+                    };
+                    target = child;
+                }
+                let Some(mut container) = target.as_container() else {
+                    return Err("display target is not a container".to_owned());
+                };
+                let count = container.iter_render_list().count();
+                if firstIndex >= count || secondIndex >= count {
+                    return Err(format!(
+                        "render-list index is out of bounds (count {count})"
+                    ));
+                }
+                container.swap_at_index(context, firstIndex, secondIndex);
+                Ok(json!({"kind":"swapped", "count":count}))
+            });
+            match result {
+                Ok(value) => println!(
+                    "{}",
+                    json!({"type":"display-order-result", "target":targetPath,
+                          "firstIndex":firstIndex, "secondIndex":secondIndex, "result":value})
                 ),
                 Err(error) => println!("{}", json!({"type":"error", "message":error})),
             }
