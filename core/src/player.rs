@@ -6,6 +6,7 @@ use crate::avm1::Value;
 use crate::avm1::{Activation, ActivationIdentifier};
 use crate::avm1::{Object, ObjectHandle};
 use crate::avm2::object::EventObject as Avm2EventObject;
+use crate::avm2::player_state::{Avm2ObjectHandle, restore_object_root, snapshot_object_root};
 use crate::avm2::{
     Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
 };
@@ -2268,6 +2269,73 @@ impl Player {
         })
     }
 
+    /// Capture a rooted plain AVM2 Object/Array subgraph using target Player classes.
+    /// This is a typed graph building block; domain globals and function scopes
+    /// are not yet attached to the Player archive.
+    #[allow(dead_code)] // Kept as an internal seam until per-domain roots call it.
+    pub(crate) fn snapshot_avm2_object_archive(
+        &mut self,
+        root_object: &Avm2ObjectHandle,
+        swf_sha256: &str,
+    ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
+        let header = self.snapshot_state_header()?;
+        self.mutate_with_update_context(|context| {
+            let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header);
+            let object = root_object.fetch(context);
+            let root_id = snapshot_object_root(object, context, &mut graph)?;
+            graph.add_root(root_id);
+            graph.finish().map_err(Into::into)
+        })
+    }
+
+    /// Restore one rooted plain AVM2 Object/Array graph in a cold Player.
+    /// The returned handle is rooted, but domain-global/function scope
+    /// reattachment remains a later step.
+    #[allow(dead_code)] // Kept as an internal seam until per-domain roots call it.
+    pub(crate) fn restore_avm2_object_archive(
+        &mut self,
+        archive: &PlayerStateArchive,
+        swf_sha256: &str,
+    ) -> Result<Avm2ObjectHandle, PlayerStateOperationError> {
+        if self.frame_phase != FramePhase::Idle {
+            return Err(PlayerStateHeaderError::NotAtFrameBoundary.into());
+        }
+        if self.is_playing() {
+            return Err(PlayerStateHeaderError::NotPaused.into());
+        }
+        archive.validate_swf(swf_sha256)?;
+        if archive.avm1_runtime.is_some() || archive.root_nodes.len() != 1 {
+            return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
+        }
+
+        let restored = self.mutate_with_update_context_and_shells(|context, restore_shells| {
+            restore_shells.clear();
+            let result = (|| {
+                let codecs = crate::avm2::player_state::player_state_node_codecs(context.avm2);
+                let codec_refs = codecs
+                    .iter()
+                    .map(|codec| codec.as_ref())
+                    .collect::<Vec<_>>();
+                let graph = restore_player_state_graph(
+                    archive,
+                    context.gc_context,
+                    restore_shells,
+                    &codec_refs,
+                )?;
+                let root = restore_object_root(&graph, archive.root_nodes[0])?;
+                Ok::<_, PlayerStateOperationError>(Avm2ObjectHandle::stash_in_root_set(
+                    context.gc_context,
+                    &context.dynamic_root,
+                    root,
+                ))
+            })();
+            restore_shells.clear();
+            result
+        })?;
+        self.restore_state_header(&archive.header)?;
+        Ok(restored)
+    }
+
     /// Restore a supported AVM1/runtime archive into this Player.
     pub fn restore_avm1_runtime_archive(
         &mut self,
@@ -2849,6 +2917,7 @@ impl Drop for Player {
 #[cfg(test)]
 mod player_state_tests {
     use super::*;
+    use crate::avm2::object::{ArrayObject, Object as Avm2Object, TObject};
     use crate::display_object::DisplayObjectBase;
 
     #[test]
@@ -2957,6 +3026,97 @@ mod player_state_tests {
                     .is_ok()
         });
         assert!(property_and_call_restored);
+    }
+
+    #[test]
+    fn avm2_object_archive_cold_restores_object_array_cycle() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/array_holes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut source = player.lock().unwrap();
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+
+        let root_handle = source.mutate_with_update_context(|context| {
+            let root = crate::avm2::object::ScriptObject::new_object(context);
+            let array = ArrayObject::empty(context);
+            root.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "items"),
+                array.into(),
+                context.gc_context,
+            );
+            root.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "marker"),
+                crate::avm2::Value::Number(43.25),
+                context.gc_context,
+            );
+            array
+                .storage_mut(context.gc_context)
+                .set(0, crate::avm2::Value::Object(root));
+            array.storage_mut(context.gc_context).set(
+                2,
+                crate::avm2::Value::String(AvmString::new_utf8(context.gc_context, "tail")),
+            );
+            Avm2ObjectHandle::stash(context, root)
+        });
+        let swf_hash = "e".repeat(64);
+        let archive = source
+            .snapshot_avm2_object_archive(&root_handle, &swf_hash)
+            .unwrap();
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.script_object.v1")
+        );
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.array_object.v1")
+        );
+        let encoded = archive.to_json().unwrap();
+        let decoded = PlayerStateArchive::from_json(&encoded).unwrap();
+
+        let movie = crate::tag_utils::movie_from_path(movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut restored = player.lock().unwrap();
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        let restored_handle = restored
+            .restore_avm2_object_archive(&decoded, &swf_hash)
+            .unwrap();
+        let graph_matches = restored.mutate_with_update_context(|context| {
+            let root = restored_handle.fetch(context);
+            let Some(crate::avm2::Value::Object(items)) =
+                root.get_dynamic_property(AvmString::new_utf8(context.gc_context, "items"))
+            else {
+                return false;
+            };
+            let Avm2Object::ArrayObject(items) = items else {
+                return false;
+            };
+            let cycle_matches = matches!(items.storage().get(0),
+                Some(crate::avm2::Value::Object(back)) if Avm2Object::ptr_eq(back, root));
+            let hole_matches = items.storage().length() == 3 && items.storage().get(1).is_none();
+            let tail_matches = matches!(items.storage().get(2),
+                Some(crate::avm2::Value::String(value)) if value.to_utf8_lossy() == "tail");
+            let marker_matches = matches!(root.get_dynamic_property(AvmString::new_utf8(
+                context.gc_context,
+                "marker",
+            )), Some(crate::avm2::Value::Number(value)) if value == 43.25);
+            cycle_matches && hole_matches && tail_matches && marker_matches
+        });
+        assert!(graph_matches);
     }
 
     #[test]

@@ -62,6 +62,24 @@ pub struct ArrayObjectData<'gc> {
 }
 
 impl<'gc> ArrayObject<'gc> {
+    /// Allocate an empty Array shell for the two-pass Player-state restorer.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, array_class: ClassObject<'gc>) -> Self {
+        let base = ScriptObjectData::new(array_class);
+        Self(Gc::new(
+            mc,
+            ArrayObjectData {
+                base,
+                array: RefLock::new(ArrayStorage::new(0)),
+            },
+        ))
+    }
+
+    /// Resolve a typed Array shell after the graph codec has checked its tag.
+    pub(crate) fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: only the AVM2 Array codec stores ArrayObjectData for this tag.
+        Self(unsafe { Gc::cast(shell) })
+    }
+
     /// Construct an empty array.
     pub fn empty(context: &mut UpdateContext<'gc>) -> ArrayObject<'gc> {
         Self::from_storage(context, ArrayStorage::new(0))
