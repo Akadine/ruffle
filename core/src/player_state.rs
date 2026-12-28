@@ -324,6 +324,12 @@ pub struct PlayerStateArchive {
     /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
     #[cfg_attr(feature = "serde", serde(default))]
     pub swf_movies: Vec<SwfMovieDataSnapshot>,
+    /// Stable Loader handles and the movie-data records they currently own.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub movie_loaders: Vec<MovieLoaderArchiveRecord>,
+    /// Stable post-frame Loader callback metadata; display roots are graph IDs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loader_callbacks: Vec<LoaderCallbackArchiveRecord>,
     /// Strong roots held by `GcRootData` and `DynamicRootSet`.
     pub root_nodes: Vec<NodeId>,
     /// Typed runtime graph records, emitted in deterministic traversal order.
@@ -348,6 +354,77 @@ impl SwfMovieDataId {
     }
 }
 
+/// AVM family associated with a serialized MovieLoader record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum MovieLoaderVmKind {
+    /// Legacy AVM1 MovieClipLoader/loadMovie path.
+    Avm1,
+    /// AVM2 Loader/LoaderInfo path.
+    Avm2,
+}
+
+/// Portable subset of a LoadManager entry. Runtime object roots are connected
+/// separately through graph IDs before this record can be cold-restored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MovieLoaderArchiveRecord {
+    /// SlotMap identity used by callbacks to find this loader.
+    pub handle: crate::loader::LoaderHandle,
+    /// Parsed movie payload currently held by the loader, if available.
+    pub movie_data: Option<SwfMovieDataId>,
+    /// Loader completion phase.
+    pub status: MovieLoaderArchiveStatus,
+    /// AVM1 or AVM2 event/LoaderInfo behavior.
+    pub vm_kind: MovieLoaderVmKind,
+}
+
+/// Stable archive representation of a Loader completion phase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum MovieLoaderArchiveStatus {
+    /// No response or bytes have been loaded yet.
+    Pending,
+    /// Parsed content is being initialized/preloaded.
+    Parsing,
+    /// Completion succeeded; removal is still pending.
+    Succeeded,
+    /// Loading failed; cleanup/removal is still pending.
+    Failed,
+}
+
+/// Stable discriminator for deferred Loader completion work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum LoaderCallbackArchiveKind {
+    /// Complete a loaded SWF after preload.
+    MovieComplete,
+    /// First phase of the two-frame image completion delay.
+    ImageCompletionDelay,
+    /// Complete an image after its second-frame delay.
+    ImageComplete,
+}
+
+/// Serializable post-frame callback metadata. A missing display root means the
+/// callback can be inspected but is not yet safe to cold-restore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LoaderCallbackArchiveRecord {
+    /// Callback action to resume.
+    pub kind: LoaderCallbackArchiveKind,
+    /// Loader slot that owns completion state.
+    pub handle: crate::loader::LoaderHandle,
+    /// HTTP status forwarded to LoaderInfo.
+    pub status: u16,
+    /// Whether the HTTP request was redirected.
+    pub redirected: bool,
+    /// Restored AVM2 display-object node for callback data, when available.
+    pub display_root: Option<NodeId>,
+}
+
 impl PlayerStateArchive {
     /// Create an empty archive envelope for a specific SWF.
     pub fn new(swf_sha256: impl Into<String>, header: PlayerStateHeader) -> Self {
@@ -362,6 +439,8 @@ impl PlayerStateArchive {
             avm2_translation_units: Vec::new(),
             timers: None,
             swf_movies: Vec::new(),
+            movie_loaders: Vec::new(),
+            loader_callbacks: Vec::new(),
             root_nodes: Vec::new(),
             nodes: Vec::new(),
         }
@@ -447,6 +526,23 @@ impl PlayerStateArchive {
         if self.root_nodes.iter().any(|root| !node_ids.contains(root)) {
             return Err(PlayerStateArchiveError::DanglingReference);
         }
+        let mut loader_handles = std::collections::HashSet::new();
+        if self.movie_loaders.iter().any(|loader| {
+            !loader_handles.insert(loader.handle)
+                || loader
+                    .movie_data
+                    .is_some_and(|id| id.0 as usize >= self.swf_movies.len())
+        }) {
+            return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+        }
+        if self.loader_callbacks.iter().any(|callback| {
+            !loader_handles.contains(&callback.handle)
+                || callback.display_root.is_some_and(|root| {
+                    !node_ids.contains(&root) || !self.root_nodes.contains(&root)
+                })
+        }) {
+            return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+        }
         if self.timers.as_ref().is_some_and(|timers| {
             timers
                 .root_node_ids()
@@ -483,6 +579,50 @@ impl PlayerStateArchive {
             .map_err(|_| PlayerStateArchiveError::InvalidSwfMovieData)?;
         self.swf_movies.push(snapshot);
         Ok(SwfMovieDataId(id))
+    }
+
+    /// Add a Loader record; duplicate SlotMap handles are rejected.
+    pub fn add_movie_loader(
+        &mut self,
+        record: MovieLoaderArchiveRecord,
+    ) -> Result<(), PlayerStateArchiveError> {
+        if self
+            .movie_loaders
+            .iter()
+            .any(|existing| existing.handle == record.handle)
+        {
+            return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+        }
+        if record
+            .movie_data
+            .is_some_and(|id| id.0 as usize >= self.swf_movies.len())
+        {
+            return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+        }
+        self.movie_loaders.push(record);
+        Ok(())
+    }
+
+    /// Add a deferred callback record, requiring its owning loader handle.
+    pub fn add_loader_callback(
+        &mut self,
+        record: LoaderCallbackArchiveRecord,
+    ) -> Result<(), PlayerStateArchiveError> {
+        if !self
+            .movie_loaders
+            .iter()
+            .any(|loader| loader.handle == record.handle)
+        {
+            return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+        }
+        if record
+            .display_root
+            .is_some_and(|root| !self.root_nodes.contains(&root))
+        {
+            return Err(PlayerStateArchiveError::DanglingReference);
+        }
+        self.loader_callbacks.push(record);
+        Ok(())
     }
 
     /// Cold-reconstruct a movie table entry before rebinding runtime roots.
