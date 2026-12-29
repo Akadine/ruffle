@@ -23,7 +23,7 @@ use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
 use crate::player_state::{Avm2DomainRecord, Avm2TranslationUnitRecord, PlayerStateArchiveError};
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfMovie;
-use crate::{PlayerMode, PlayerRuntime};
+use crate::{PlayerMode, PlayerRuntime, PlayerVersion};
 
 use fnv::FnvHashMap;
 use gc_arena::lock::GcRefLock;
@@ -113,7 +113,7 @@ const BROADCAST_WHITELIST: [&[u8]; 4] =
 #[collect(no_drop)]
 pub struct Avm2<'gc> {
     /// The Flash Player version we're emulating.
-    player_version: u8,
+    player_version: PlayerVersion,
 
     /// The player runtime we're emulating
     #[collect(require_static)]
@@ -232,7 +232,7 @@ impl<'gc> Avm2<'gc> {
     /// Construct a new AVM interpreter.
     pub fn new(
         context: &mut StringContext<'gc>,
-        player_version: u8,
+        player_version: PlayerVersion,
         player_runtime: PlayerRuntime,
     ) -> Self {
         let mc = context.gc();
