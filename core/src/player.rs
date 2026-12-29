@@ -3099,7 +3099,30 @@ impl Player {
                                     })
                                 })
                         });
+                    let tab_stops_matches = node.payload.get("tab_stops").is_none_or(|value| {
+                        value.is_null()
+                            || value.as_u64().is_some_and(|id| {
+                                archive.nodes.iter().any(|candidate| {
+                                    candidate.id.get() as u64 == id
+                                        && candidate.type_tag == "ruffle.avm2.vector_object.v1"
+                                })
+                            })
+                    });
+                    let text_justifier_matches =
+                        node.payload.get("text_justifier").is_none_or(|value| {
+                            value.is_null()
+                                || value.as_u64().is_some_and(|id| {
+                                    archive.nodes.iter().any(|candidate| {
+                                        candidate.id.get() as u64 == id
+                                            && candidate.type_tag
+                                                == "ruffle.avm2.text_justifier_object.v1"
+                                    })
+                                })
+                        });
                     if archive.version < 22
+                        || (archive.version < 25
+                            && (node.payload.get("tab_stops").is_some()
+                                || node.payload.get("text_justifier").is_some()))
                         || !crate::avm2::player_state::validate_text_block_object_edges(
                             &node.payload,
                             &node.strong_refs,
@@ -3113,6 +3136,8 @@ impl Player {
                         })
                         || !first_line_matches
                         || !baseline_font_description_matches
+                        || !tab_stops_matches
+                        || !text_justifier_matches
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
@@ -3176,6 +3201,28 @@ impl Player {
                     if archive.version < 24
                         || !font_description_matches
                         || !crate::avm2::player_state::validate_element_format_object_edges(
+                            &node.payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                "ruffle.avm2.tab_stop_object.v1" => {
+                    if archive.version < 25
+                        || !crate::avm2::player_state::validate_tab_stop_object_edges(
+                            &node.payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                "ruffle.avm2.text_justifier_object.v1" => {
+                    if archive.version < 25
+                        || !crate::avm2::player_state::validate_text_justifier_object_edges(
                             &node.payload,
                             &node.strong_refs,
                             &node.weak_refs,
@@ -6410,6 +6457,86 @@ mod player_state_tests {
             let element_format_class =
                 crate::avm2::player_state::resolve_fte_playerglobal_class(context, "ElementFormat")
                     .unwrap();
+            let tab_stop_class =
+                crate::avm2::player_state::resolve_fte_playerglobal_class(context, "TabStop")
+                    .unwrap();
+            let justifier_class =
+                crate::avm2::player_state::resolve_fte_playerglobal_class(
+                    context,
+                    "SpaceJustifier",
+                )
+                .unwrap();
+            let east_asian_justifier_class =
+                crate::avm2::player_state::resolve_fte_playerglobal_class(
+                    context,
+                    "EastAsianJustifier",
+                )
+                .unwrap();
+            let tab_stop = crate::avm2::object::TabStopObject::snapshot_shell(
+                context.gc_context,
+                tab_stop_class,
+            );
+            tab_stop.set_alignment(crate::fte::TabAlignmentValue::Decimal);
+            tab_stop.set_position(42.5);
+            tab_stop.set_decimal_alignment_token(
+                crate::string::AvmString::new_utf8(context.gc_context, ","),
+                context.gc_context,
+            );
+            let tab_stop_definition = tab_stop_class.inner_class_definition();
+            let generic_vector = context.avm2.class_defs().generic_vector;
+            let domain = context.avm2.playerglobals_domain();
+            let mut activation = crate::avm2::activation::Activation::from_domain(context, domain);
+            activation.set_outer(crate::avm2::ScopeChain::new(domain));
+            let tab_stops_class = generic_vector
+                .class_object()
+                .expect("Vector.<*> should have a class object")
+                .parametrize(&mut activation, Some(tab_stop_definition));
+            let tab_stops = crate::avm2::object::VectorObject::new_for_snapshot(
+                activation.gc(),
+                tab_stops_class,
+                Some(tab_stop_definition),
+            );
+            *tab_stops.storage_mut(activation.gc()) =
+                crate::avm2::vector::VectorStorage::from_values(
+                    vec![crate::avm2::Value::Object(crate::avm2::Object::TabStopObject(
+                        tab_stop,
+                    ))],
+                    false,
+                    Some(tab_stop_definition),
+                );
+            let locale = crate::string::AvmString::new_utf8(activation.gc(), "fr-CA");
+            let justification = crate::string::AvmString::new_utf8(activation.gc(), "allButLast");
+            let justifier = justifier_class
+                .construct(
+                    &mut activation,
+                    &[
+                        crate::avm2::Value::String(locale),
+                        crate::avm2::Value::String(justification),
+                        crate::avm2::Value::Bool(true),
+                    ],
+                )
+                .unwrap()
+                .as_object()
+                .unwrap();
+            let source_justifier = justifier.as_script_object().unwrap();
+            let source_justifier_slots = (0..source_justifier.base().vtable().slot_count())
+                .map(|index| source_justifier.base().get_slot(index))
+                .collect::<Vec<_>>();
+            let east_asian_justifier = east_asian_justifier_class
+                .construct(&mut activation, &[])
+                .unwrap()
+                .as_object()
+                .unwrap();
+            let source_east_asian = east_asian_justifier.as_script_object().unwrap();
+            let source_east_asian_slots = (0..source_east_asian.base().vtable().slot_count())
+                .map(|index| source_east_asian.base().get_slot(index))
+                .collect::<Vec<_>>();
+            drop(activation);
+            let east_asian_block = crate::avm2::object::TextBlockObject::snapshot_shell(
+                context.gc_context,
+                block_class,
+            );
+            east_asian_block.set_text_justifier(east_asian_justifier, context.gc_context);
             let font_description = crate::avm2::object::FontDescriptionObject::snapshot_shell(
                 context.gc_context,
                 font_description_class,
@@ -6489,6 +6616,8 @@ mod player_state_tests {
             );
             block.set_content(Some(group), context.gc_context);
             block.set_baseline_font_description(Some(font_description), context.gc_context);
+            block.set_tab_stops(Some(tab_stops), context.gc_context);
+            block.set_text_justifier(justifier, context.gc_context);
             block.set_apply_non_linear_font_scaling(true);
             block.set_baseline_font_size(18.5);
             block.set_bidi_level(1);
@@ -6553,6 +6682,13 @@ mod player_state_tests {
             )
             .expect("TextBlock with a TextElement/GroupElement tree should snapshot");
             builder.add_root(root_node);
+            let east_asian_block_node = crate::avm2::player_state::snapshot_object_root(
+                crate::avm2::Object::TextBlockObject(east_asian_block),
+                context,
+                &mut builder,
+            )
+            .expect("TextBlock with EastAsianJustifier should snapshot");
+            builder.add_root(east_asian_block_node);
             let archive = builder.finish().unwrap();
             let block_record = archive
                 .nodes
@@ -6560,7 +6696,21 @@ mod player_state_tests {
                 .find(|node| node.id == root_node)
                 .unwrap();
             assert_eq!(block_record.type_tag, "ruffle.avm2.text_block_object.v1");
-            assert_eq!(block_record.strong_refs.len(), 3);
+            assert_eq!(block_record.strong_refs.len(), 5);
+            assert!(
+                archive
+                    .nodes
+                    .iter()
+                    .any(|node| node.type_tag == "ruffle.avm2.tab_stop_object.v1")
+            );
+            assert_eq!(
+                archive
+                    .nodes
+                    .iter()
+                    .filter(|node| node.type_tag == "ruffle.avm2.text_justifier_object.v1")
+                    .count(),
+                2
+            );
             assert!(
                 archive
                     .nodes
@@ -6615,6 +6765,72 @@ mod player_state_tests {
             assert!(restored.apply_non_linear_font_scaling());
             assert_eq!(restored.baseline_font_size(), 18.5);
             assert_eq!(restored.bidi_level(), 1);
+            let restored_tab_stops = restored.tab_stops().expect("tab stops should restore");
+            assert!(matches!(
+                restored_tab_stops.storage().get_optional(0),
+                Some(crate::avm2::Value::Object(crate::avm2::Object::TabStopObject(restored_tab_stop)))
+                    if restored_tab_stop.alignment() == crate::fte::TabAlignmentValue::Decimal
+                        && restored_tab_stop.position() == 42.5
+                        && restored_tab_stop.decimal_alignment_token().to_utf8_lossy() == ","
+            ));
+            let restored_justifier = restored.text_justifier().unwrap().as_script_object().unwrap();
+            assert_eq!(
+                restored_justifier.base().instance_class(),
+                justifier_class.inner_class_definition()
+            );
+            assert_eq!(
+                restored_justifier.base().vtable().slot_count(),
+                source_justifier_slots.len()
+            );
+            for (index, source) in source_justifier_slots.iter().enumerate() {
+                let restored = restored_justifier.base().get_slot(index);
+                let matches = match (*source, restored) {
+                    (crate::avm2::Value::Undefined, crate::avm2::Value::Undefined)
+                    | (crate::avm2::Value::Null, crate::avm2::Value::Null) => true,
+                    (crate::avm2::Value::Bool(left), crate::avm2::Value::Bool(right)) => left == right,
+                    (crate::avm2::Value::Integer(left), crate::avm2::Value::Integer(right)) => left == right,
+                    (crate::avm2::Value::Number(left), crate::avm2::Value::Number(right)) => left.to_bits() == right.to_bits(),
+                    (crate::avm2::Value::String(left), crate::avm2::Value::String(right)) => left == right,
+                    _ => false,
+                };
+                assert!(matches, "TextJustifier slot {index} should restore exactly");
+            }
+            let restored_east_asian = crate::avm2::player_state::restore_object_root(
+                &graph,
+                east_asian_block_node,
+            )
+            .unwrap()
+            .as_text_block_object()
+            .unwrap()
+            .text_justifier()
+            .unwrap()
+            .as_script_object()
+            .unwrap();
+            assert_eq!(
+                restored_east_asian.base().instance_class(),
+                east_asian_justifier_class.inner_class_definition()
+            );
+            for (index, source) in source_east_asian_slots.iter().enumerate() {
+                let restored = restored_east_asian.base().get_slot(index);
+                let matches = match (*source, restored) {
+                    (crate::avm2::Value::Undefined, crate::avm2::Value::Undefined)
+                    | (crate::avm2::Value::Null, crate::avm2::Value::Null) => true,
+                    (crate::avm2::Value::Bool(left), crate::avm2::Value::Bool(right)) => {
+                        left == right
+                    }
+                    (crate::avm2::Value::Integer(left), crate::avm2::Value::Integer(right)) => {
+                        left == right
+                    }
+                    (crate::avm2::Value::Number(left), crate::avm2::Value::Number(right)) => {
+                        left.to_bits() == right.to_bits()
+                    }
+                    (crate::avm2::Value::String(left), crate::avm2::Value::String(right)) => {
+                        left == right
+                    }
+                    _ => false,
+                };
+                assert!(matches, "EastAsianJustifier slot {index} should restore exactly");
+            }
             assert_eq!(
                 restored.text_line_creation_result(),
                 Some(crate::fte::TextLineCreationResultValue::Emergency)

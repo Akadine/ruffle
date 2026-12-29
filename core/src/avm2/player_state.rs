@@ -17,7 +17,7 @@ use crate::avm2::object::{
     DictionaryObject, ElementData, ElementFormatObject, FontDescriptionObject, FunctionObject,
     FunctionObjectData, LoaderInfoObject, LoaderStream, NamespaceObject, Object, RegExpObject,
     ScriptObject, ScriptObjectData, ScriptObjectWrapper, StageObject, StyleSheetObject, TObject,
-    TextBlockObject, VectorObject,
+    TabStopObject, TextBlockObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -33,8 +33,8 @@ use crate::display_object::{
 use crate::fte::{
     BreakOpportunityValue, CffHintingValue, DigitCaseValue, DigitWidthValue, FontLookupValue,
     FontPostureValue, FontWeightValue, KerningValue, LigatureLevelValue, RenderingModeValue,
-    TextBaselineValue, TextLineCreationResultValue, TextLineValidity, TextRotationValue,
-    TypographicCaseValue,
+    TabAlignmentValue, TextBaselineValue, TextLineCreationResultValue, TextLineValidity,
+    TextRotationValue, TypographicCaseValue,
 };
 use crate::html::{TextDisplay, TextFormat};
 use crate::loader::ContentType;
@@ -72,6 +72,8 @@ const TEXT_BLOCK_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_block_object.v1";
 const CONTENT_ELEMENT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.content_element_object.v1";
 const FONT_DESCRIPTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.font_description_object.v1";
 const ELEMENT_FORMAT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.element_format_object.v1";
+const TAB_STOP_OBJECT_TYPE_TAG: &str = "ruffle.avm2.tab_stop_object.v1";
+const TEXT_JUSTIFIER_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_justifier_object.v1";
 
 pub(crate) fn resolve_fte_playerglobal_class<'gc>(
     context: &mut UpdateContext<'gc>,
@@ -85,13 +87,17 @@ pub(crate) fn resolve_fte_playerglobal_class<'gc>(
         "TextBlock" => activation.avm2().class_defs().textblock,
         "TextElement" => activation.avm2().class_defs().textelement,
         "GroupElement" => activation.avm2().class_defs().groupelement,
-        "FontDescription" | "ElementFormat" => {
+        "FontDescription" | "ElementFormat" | "TabStop" | "SpaceJustifier"
+        | "EastAsianJustifier" => {
             let package = activation
                 .strings()
                 .intern_static(WStr::from_units(b"flash.text.engine"));
             let class_name = match local_name {
                 "FontDescription" => b"FontDescription" as &'static [u8],
                 "ElementFormat" => b"ElementFormat" as &'static [u8],
+                "TabStop" => b"TabStop" as &'static [u8],
+                "SpaceJustifier" => b"SpaceJustifier" as &'static [u8],
+                "EastAsianJustifier" => b"EastAsianJustifier" as &'static [u8],
                 _ => unreachable!(),
             };
             let name = activation
@@ -1627,6 +1633,12 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             Some(ELEMENT_FORMAT_OBJECT_TYPE_TAG) => Ok(Object::ElementFormatObject(unsafe {
                 ElementFormatObject(Gc::cast(graph.get_erased(id)?))
             })),
+            Some(TAB_STOP_OBJECT_TYPE_TAG) => Ok(Object::TabStopObject(unsafe {
+                TabStopObject(Gc::cast(graph.get_erased(id)?))
+            })),
+            Some(TEXT_JUSTIFIER_OBJECT_TYPE_TAG) => Ok(Object::ScriptObject(unsafe {
+                ScriptObject(Gc::cast(graph.get_erased(id)?))
+            })),
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
     }
@@ -2275,6 +2287,11 @@ pub(crate) fn validate_text_block_object_state(payload: &serde_json::Value) -> b
                         .as_u64()
                         .is_some_and(|id| u32::try_from(id).is_ok())
             });
+    let optional_graph_refs_valid = ["tab_stops", "text_justifier"].iter().all(|key| {
+        payload.get(*key).is_none_or(|value| {
+            value.is_null() || value.as_u64().is_some_and(|id| u32::try_from(id).is_ok())
+        })
+    });
     payload["kind"].as_str() == Some("text_block_object")
         && [
             "apply_non_linear_font_scaling",
@@ -2305,6 +2322,7 @@ pub(crate) fn validate_text_block_object_state(payload: &serde_json::Value) -> b
         && content_valid
         && first_line_valid
         && baseline_font_description_valid
+        && optional_graph_refs_valid
         && creation_result_valid
 }
 
@@ -2334,6 +2352,18 @@ pub(crate) fn validate_text_block_object_edges(
             .and_then(|id| u32::try_from(id).ok())
             .and_then(NodeId::from_u32),
     );
+    expected_refs.extend(
+        payload["tab_stops"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32),
+    );
+    expected_refs.extend(
+        payload["text_justifier"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32),
+    );
     expected_refs == strong_refs
 }
 
@@ -2344,6 +2374,61 @@ fn validate_avm2_slots(payload: &serde_json::Value) -> bool {
                 && Avm2ValueSnapshot::from_json_value(&slot["value"]).is_ok()
         })
     })
+}
+
+pub(crate) fn validate_tab_stop_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    weak_refs.is_empty()
+        && validate_tab_stop_object_state(payload)
+        && slots_strong_refs(payload).is_some_and(|refs| refs.as_slice() == strong_refs)
+}
+
+fn validate_tab_stop_object_state(payload: &serde_json::Value) -> bool {
+    payload["kind"].as_str() == Some("tab_stop_object")
+        && parse_avm2_enum::<TabAlignmentValue>(&payload["alignment"]).is_some()
+        && payload["position"]
+            .as_f64()
+            .is_some_and(|position| position.is_finite() && position >= 0.0)
+        && SnapshotString::from_json_value(&payload["decimal_alignment_token"]).is_some()
+        && validate_avm2_slots(payload)
+}
+
+pub(crate) fn validate_text_justifier_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    weak_refs.is_empty()
+        && validate_text_justifier_object_state(payload)
+        && slots_strong_refs(payload).is_some_and(|refs| refs.as_slice() == strong_refs)
+}
+
+fn validate_text_justifier_object_state(payload: &serde_json::Value) -> bool {
+    payload["kind"].as_str() == Some("text_justifier_object")
+        && matches!(
+            payload["class_name"].as_str(),
+            Some("SpaceJustifier" | "EastAsianJustifier")
+        )
+        && validate_avm2_slots(payload)
+}
+
+fn slots_strong_refs(payload: &serde_json::Value) -> Option<Vec<NodeId>> {
+    Some(
+        payload["slots"]
+            .as_array()?
+            .iter()
+            .map(|slot| Avm2ValueSnapshot::from_json_value(&slot["value"]).ok())
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|value| match value {
+                Avm2ValueSnapshot::Object(id) => Some(id),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn validate_font_description_object_state(payload: &serde_json::Value) -> bool {
@@ -5450,6 +5535,24 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextBlockObjectNodeCodec<'gc> {
                     .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
             })
             .transpose()?;
+        let tab_stops = record.payload["tab_stops"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+            .transpose()?
+            .map(|object| {
+                object
+                    .as_vector_object()
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+            })
+            .transpose()?;
+        let text_justifier = record.payload["text_justifier"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+            .transpose()?;
         block.set_apply_non_linear_font_scaling(
             record.payload["apply_non_linear_font_scaling"]
                 .as_bool()
@@ -5487,6 +5590,172 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextBlockObjectNodeCodec<'gc> {
         block.set_content(content, mc);
         block.set_first_line(first_line, mc);
         block.set_baseline_font_description(baseline_font_description, mc);
+        block.set_tab_stops(tab_stops, mc);
+        if let Some(text_justifier) = text_justifier {
+            block.set_text_justifier(text_justifier, mc);
+        }
+        Ok(())
+    }
+}
+
+struct TabStopObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for TabStopObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        TAB_STOP_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_tab_stop_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(TabStopObject::snapshot_shell(mc, self.class).0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_tab_stop_object_edges(&record.payload, &record.strong_refs, &record.weak_refs)
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: this codec allocates only TabStopObject shells.
+        let tab_stop = unsafe { TabStopObject(Gc::cast(shell)) };
+        if tab_stop.instance_class() != self.class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        tab_stop.set_alignment(
+            parse_avm2_enum::<TabAlignmentValue>(&record.payload["alignment"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        tab_stop.set_position(
+            record.payload["position"]
+                .as_f64()
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        let decimal_alignment_token =
+            SnapshotString::from_json_value(&record.payload["decimal_alignment_token"])
+                .and_then(|value| value.to_wstring())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        tab_stop.set_decimal_alignment_token(AvmString::new(mc, decimal_alignment_token), mc);
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base = ScriptObjectWrapper(tab_stop.gc_base());
+        if slots.len() != base.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            base.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct TextJustifierObjectNodeCodec<'gc> {
+    space_class: ClassObject<'gc>,
+    east_asian_class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for TextJustifierObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        TEXT_JUSTIFIER_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_text_justifier_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let class = match payload["class_name"].as_str() {
+            Some("SpaceJustifier") => self.space_class,
+            Some("EastAsianJustifier") => self.east_asian_class,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        Ok(Gc::erase(Gc::new(mc, ScriptObjectData::new(class))))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_text_justifier_object_edges(
+            &record.payload,
+            &record.strong_refs,
+            &record.weak_refs,
+        ) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let class = match record.payload["class_name"].as_str() {
+            Some("SpaceJustifier") => self.space_class,
+            Some("EastAsianJustifier") => self.east_asian_class,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        // SAFETY: this codec allocates ScriptObjectData shells with the selected justifier class.
+        let base = ScriptObjectWrapper(unsafe { Gc::cast(shell) });
+        if base.instance_class() != class.inner_class_definition()
+            || !base
+                .proto()
+                .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != base.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            base.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
         Ok(())
     }
 }
@@ -6874,11 +7143,60 @@ pub(crate) fn player_state_node_codecs<'gc>(
     {
         let value_type = resolve_vector_type(context, &record.payload["value_type"], 0)?;
         let generic_vector = context.avm2.class_defs().generic_vector;
-        let class = Class::with_type_param(context, generic_vector, value_type);
-        let class_object = class
+        let generic_vector_class = generic_vector
             .class_object()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let domain = context.avm2.playerglobals_domain();
+        let mut activation = Activation::from_domain(context, domain);
+        let class_object = generic_vector_class.parametrize(&mut activation, value_type);
+        drop(activation);
         vectors_by_payload.insert(record.payload.to_string(), (class_object, value_type));
+    }
+
+    let has_text_block_tab_stops = archive.nodes.iter().any(|node| {
+        node.type_tag == TEXT_BLOCK_OBJECT_TYPE_TAG && node.payload["tab_stops"].as_u64().is_some()
+    });
+    if has_text_block_tab_stops {
+        let tab_stop_class =
+            resolve_fte_playerglobal_class(context, "TabStop")?.inner_class_definition();
+        for text_block in archive
+            .nodes
+            .iter()
+            .filter(|node| node.type_tag == TEXT_BLOCK_OBJECT_TYPE_TAG)
+        {
+            let Some(vector_id) = text_block.payload["tab_stops"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+            else {
+                continue;
+            };
+            let vector = archive
+                .nodes
+                .iter()
+                .find(|node| node.id == vector_id && node.type_tag == VECTOR_OBJECT_TYPE_TAG)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let (_, value_type) = vectors_by_payload
+                .get(&vector.payload.to_string())
+                .copied()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            if value_type != Some(tab_stop_class) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            for value in vector.payload["values"]
+                .as_array()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            {
+                match Avm2ValueSnapshot::from_json_value(value)? {
+                    Avm2ValueSnapshot::Null => {}
+                    Avm2ValueSnapshot::Object(id)
+                        if archive.nodes.iter().any(|node| {
+                            node.id == id && node.type_tag == TAB_STOP_OBJECT_TYPE_TAG
+                        }) => {}
+                    _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+                }
+            }
+        }
     }
 
     let has_fte_nodes = archive.nodes.iter().any(|node| {
@@ -6888,6 +7206,8 @@ pub(crate) fn player_state_node_codecs<'gc>(
                 | CONTENT_ELEMENT_OBJECT_TYPE_TAG
                 | FONT_DESCRIPTION_OBJECT_TYPE_TAG
                 | ELEMENT_FORMAT_OBJECT_TYPE_TAG
+                | TAB_STOP_OBJECT_TYPE_TAG
+                | TEXT_JUSTIFIER_OBJECT_TYPE_TAG
         )
     });
     let mut codecs: Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> = Vec::new();
@@ -6909,6 +7229,25 @@ pub(crate) fn player_state_node_codecs<'gc>(
         }));
         codecs.push(Box::new(ElementFormatObjectNodeCodec {
             class: element_format_class,
+        }));
+    }
+    if archive
+        .nodes
+        .iter()
+        .any(|node| node.type_tag == TAB_STOP_OBJECT_TYPE_TAG)
+    {
+        codecs.push(Box::new(TabStopObjectNodeCodec {
+            class: resolve_fte_playerglobal_class(context, "TabStop")?,
+        }));
+    }
+    if archive
+        .nodes
+        .iter()
+        .any(|node| node.type_tag == TEXT_JUSTIFIER_OBJECT_TYPE_TAG)
+    {
+        codecs.push(Box::new(TextJustifierObjectNodeCodec {
+            space_class: resolve_fte_playerglobal_class(context, "SpaceJustifier")?,
+            east_asian_class: resolve_fte_playerglobal_class(context, "EastAsianJustifier")?,
         }));
     }
     let base_codecs: Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> = vec![
@@ -7042,6 +7381,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::FontDescriptionObject(font_description) = object {
         return snapshot_font_description_object(font_description, context, graph);
+    }
+    if let Object::TabStopObject(tab_stop) = object {
+        return snapshot_tab_stop_object(tab_stop, context, graph);
     }
     if let Object::StageObject(loader) = object {
         return match loader.display_object() {
@@ -7275,10 +7617,7 @@ fn snapshot_text_block_object<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
-    if text_block.tab_stops().is_some()
-        || text_block.text_justifier().is_some()
-        || !text_block.baseline_font_size().is_finite()
-    {
+    if !text_block.baseline_font_size().is_finite() {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
     let class = resolve_fte_playerglobal_class(context, "TextBlock")
@@ -7320,6 +7659,14 @@ fn snapshot_text_block_object<'gc>(
             )
         })
         .transpose()?;
+    let tab_stops = text_block
+        .tab_stops()
+        .map(|tab_stops| snapshot_object_root(Object::VectorObject(tab_stops), context, graph))
+        .transpose()?;
+    let text_justifier = text_block
+        .text_justifier()
+        .map(|justifier| snapshot_text_justifier_object(justifier, context, graph))
+        .transpose()?;
     let creation_result = text_block
         .text_line_creation_result()
         .map(text_line_creation_result_name);
@@ -7336,12 +7683,124 @@ fn snapshot_text_block_object<'gc>(
             "content":content.map(NodeId::get),
             "first_line":first_line.map(NodeId::get),
             "baseline_font_description":baseline_font_description.map(NodeId::get),
+            "tab_stops":tab_stops.map(NodeId::get),
+            "text_justifier":text_justifier.map(NodeId::get),
         }),
         content
             .into_iter()
             .chain(first_line)
             .chain(baseline_font_description)
+            .chain(tab_stops)
+            .chain(text_justifier)
             .collect(),
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+fn snapshot_tab_stop_object<'gc>(
+    tab_stop: TabStopObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let class = resolve_fte_playerglobal_class(context, "TabStop")
+        .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let base = ScriptObjectWrapper(tab_stop.gc_base());
+    if base.instance_class() != class.inner_class_definition()
+        || !base
+            .proto()
+            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || base.values().iter().next().is_some()
+        || !tab_stop.position().is_finite()
+        || tab_stop.position() < 0.0
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(tab_stop.0, TAB_STOP_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let mut strong_refs = Vec::new();
+    let mut slots = Vec::with_capacity(base.vtable().slot_count());
+    for index in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":index,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"tab_stop_object",
+            "alignment":snapshot_avm2_enum(tab_stop.alignment(), context),
+            "position":tab_stop.position(),
+            "decimal_alignment_token":SnapshotString::from_wstr(tab_stop.decimal_alignment_token().as_wstr()).to_json_value(),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+fn snapshot_text_justifier_object<'gc>(
+    justifier: Object<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let Object::ScriptObject(script_object) = justifier else {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    };
+    let base = script_object.base();
+    let class_name = ["SpaceJustifier", "EastAsianJustifier"]
+        .into_iter()
+        .find(|name| {
+            resolve_fte_playerglobal_class(context, name)
+                .is_ok_and(|class| base.instance_class() == class.inner_class_definition())
+        })
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let class = resolve_fte_playerglobal_class(context, class_name)
+        .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let base = ScriptObjectWrapper(script_object.0);
+    if !base
+        .proto()
+        .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || base.values().iter().next().is_some()
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(script_object.0, TEXT_JUSTIFIER_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let mut strong_refs = Vec::new();
+    let mut slots = Vec::with_capacity(base.vtable().slot_count());
+    for index in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":index,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"text_justifier_object",
+            "class_name":class_name,
+            "slots":slots,
+        }),
+        strong_refs,
         Vec::new(),
     )?;
     Ok(id)

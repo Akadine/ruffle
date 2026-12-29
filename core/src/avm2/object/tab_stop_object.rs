@@ -55,6 +55,19 @@ pub struct TabStopObjectData<'gc> {
 }
 
 impl<'gc> TabStopObject<'gc> {
+    /// Allocate an empty TabStop shell without running an AVM2 initializer.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        Self(Gc::new(
+            mc,
+            TabStopObjectData {
+                base: ScriptObjectData::new(class),
+                alignment: Cell::new(TabAlignmentValue::Start),
+                position: Cell::new(0.0),
+                decimal_alignment_token: Lock::new(AvmString::new_utf8(mc, "")),
+            },
+        ))
+    }
+
     pub fn alignment(self) -> TabAlignmentValue {
         self.0.alignment.get()
     }
