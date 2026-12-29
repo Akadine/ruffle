@@ -67,6 +67,15 @@ second pass, restores scheduler/timer/callback state, and renders without
 executing a SWF frame before returning to the saved run state. Probe route
 checkpoints are separate input-prefix replay files.
 
+Ruffle Desktop exposes six per-SWF save/load slots under File; the selected
+slot is marked in both menus, and Ctrl/Cmd+S and Ctrl/Cmd+L save/load that
+selection. Slot archives live under the configured save directory at
+`player-states/<canonical-swf-sha256>/slot-N.json`. Capture pauses only while
+building the owned archive, then restores playback before JSON encoding and
+disk I/O. Loading reads and validates off the UI thread, creates a fresh
+paused Player, preloads its root SWF, verifies the canonical content hash, and
+restores the graph before the first frame before resuming the prior play state.
+
 The debug scalar API is not part of this archive. `ruffle_core::debug_scalars`
 is compiled only with the opt-in `debug_scalars` feature, which is required by
 the local probe-worker example; ordinary library and release builds leave it
@@ -76,6 +85,8 @@ Focused validation:
 
 ```bash
 cargo fmt --all -- --check
+cargo check --locked --offline -j 10 --package ruffle_desktop
+cargo test --locked --offline -j 10 --package ruffle_desktop
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_mixed_completed_and_pending_load_bytes_tree
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_timeline_character_and_cursor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_custom_symbol_class_without_constructor

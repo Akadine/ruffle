@@ -18,6 +18,16 @@ file-menu-recents-empty = No recent entries
 file-menu-preferences = Preferences...
 file-menu-exit = Exit
 file-menu-export = Export...
+file-menu-save-state = Save State
+file-menu-load-state = Load State
+file-menu-state-slot = Slot
+file-menu-state-slot-selected = selected
+state-save-success-title = State Saved
+state-save-success-message = Save state written successfully.
+state-save-failure-title = Save State Failed
+state-load-success-title = State Loaded
+state-load-success-message = Save state loaded successfully.
+state-load-failure-title = Load State Failed
 
 controls-menu = Controls
 controls-menu-suspend = Suspend

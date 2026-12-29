@@ -179,4 +179,11 @@ impl RuffleGui {
 
         player.set_volume(self.dialogs.volume_controls.get_volume());
     }
+
+    fn current_movie(&self) -> Option<(ContentDescriptor, LaunchOptions)> {
+        self.menu_bar
+            .currently_opened
+            .as_ref()
+            .map(|(content, options)| (content.clone(), options.clone()))
+    }
 }

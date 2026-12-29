@@ -5,7 +5,7 @@ use crate::custom_event::RuffleEvent;
 use crate::gui::movie::{MovieView, MovieViewRenderer};
 use crate::gui::theme::ThemeController;
 use crate::gui::{MENU_HEIGHT, RuffleGui};
-use crate::player::{LaunchOptions, PlayerController};
+use crate::player::{LaunchOptions, PendingStateRestore, PlayerController};
 use crate::preferences::GlobalPreferences;
 use anyhow::anyhow;
 use egui::{Context, FontData, FontDefinitions, ViewportId};
@@ -275,6 +275,31 @@ impl GuiController {
         opt: LaunchOptions,
         content_descriptor: ContentDescriptor,
     ) {
+        self.create_movie_with_pending_state(player, opt, content_descriptor, None);
+    }
+
+    pub fn create_movie_with_state(
+        &mut self,
+        player: &mut PlayerController,
+        opt: LaunchOptions,
+        content_descriptor: ContentDescriptor,
+        pending_state_restore: PendingStateRestore,
+    ) {
+        self.create_movie_with_pending_state(
+            player,
+            opt,
+            content_descriptor,
+            Some(pending_state_restore),
+        );
+    }
+
+    fn create_movie_with_pending_state(
+        &mut self,
+        player: &mut PlayerController,
+        opt: LaunchOptions,
+        content_descriptor: ContentDescriptor,
+        pending_state_restore: Option<PendingStateRestore>,
+    ) {
         tracing::info!("Opening {}", content_descriptor.describe());
 
         self.close_movie(player);
@@ -286,7 +311,7 @@ impl GuiController {
             #[cfg(feature = "tracy_images")]
             self.tracy_frame_captures.clone(),
         );
-        player.create(&opt, &content_descriptor, movie_view);
+        player.create_with_state(&opt, &content_descriptor, movie_view, pending_state_restore);
         self.gui.on_player_created(
             opt,
             content_descriptor,
@@ -294,6 +319,10 @@ impl GuiController {
                 .get()
                 .expect("Player must exist after being created."),
         );
+    }
+
+    pub fn current_movie(&self) -> Option<(ContentDescriptor, LaunchOptions)> {
+        self.gui.current_movie()
     }
 
     pub fn height_offset(&self) -> f64 {

@@ -62,8 +62,12 @@ command with `--runner both` only after this prerequisite; otherwise the Ruffle
 side may be missing or stale.
 
 `core/examples/avm1_debug_worker` implements checkpoint slots for route files;
-these save a replay prefix, not the live `Player` runtime. The Ruffle Desktop
-menu is unchanged. The shared
+these save a replay prefix, not the live `Player` runtime. Ruffle Desktop's
+File menu now has six per-SWF Save State and Load State slots. It stores native
+archive JSON under the configured save directory at
+`player-states/<canonical-swf-sha256>/slot-N.json`; loading reopens and
+preloads a fresh Player before the two-phase restore. Ctrl/Cmd+S and Ctrl/Cmd+L
+quick-save or load the selected slot. The shared
 `probe_runner.py` sends one canonical route checkpoint to both workers, which
 write `<movie-file>.<slot>.route.json` into separate engine-specific route
 directories. These replay files are not runtime save states. Pass Ruffle's file

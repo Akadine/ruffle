@@ -14,6 +14,8 @@ use ruffle_core::backend::navigator::{OwnedFuture, SocketMode};
 use ruffle_core::config::Letterbox;
 use ruffle_core::events::{GamepadButton, KeyCode};
 use ruffle_core::font::DefaultFont;
+use ruffle_core::limits::ExecutionLimit;
+use ruffle_core::player_state::PlayerStateArchive;
 use ruffle_core::{LoadBehavior, Player, PlayerBuilder, PlayerEvent};
 use ruffle_frontend_utils::backends::audio::CpalAudioBackend;
 use ruffle_frontend_utils::backends::navigator::{ExternalNavigatorBackend, FutureSpawner};
@@ -27,6 +29,7 @@ use ruffle_render::quality::StageQuality;
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::clap::PowerPreference;
 use ruffle_render_wgpu::descriptors::Descriptors;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -122,6 +125,7 @@ fn window_title(content_name: &str, custom_title: Option<&str>) -> String {
 struct ActivePlayer {
     id: PlayerId,
     player: Arc<Mutex<Player>>,
+    pending_state_restore: Option<PendingStateRestore>,
 
     #[cfg(target_os = "linux")]
     _gamemode_session: crate::dbus::GameModeSession,
@@ -139,8 +143,10 @@ impl ActivePlayer {
         font_database: Rc<fontdb::Database>,
         preferences: GlobalPreferences,
         file_picker: FilePicker,
+        pending_state_restore: Option<PendingStateRestore>,
     ) -> Self {
         let player_id = PlayerId::new();
+        let autoplay = pending_state_restore.is_none();
         let mut builder = PlayerBuilder::new();
 
         match CpalAudioBackend::new(preferences.output_device_name().as_deref()) {
@@ -329,7 +335,7 @@ impl ActivePlayer {
                 )
                 .expect("Couldn't create ui backend"),
             )
-            .with_autoplay(true)
+            .with_autoplay(autoplay)
             .with_letterbox(opt.player.letterbox.unwrap_or(Letterbox::On))
             .with_max_execution_duration(opt.player.max_execution_duration.unwrap_or(Duration::MAX))
             .with_quality(opt.player.quality.unwrap_or(StageQuality::High))
@@ -430,6 +436,7 @@ impl ActivePlayer {
         Self {
             id: player_id,
             player,
+            pending_state_restore,
             #[cfg(target_os = "linux")]
             _gamemode_session: crate::dbus::GameModeSession::new(gamemode_enable),
         }
@@ -468,11 +475,12 @@ impl PlayerController {
         }
     }
 
-    pub fn create(
+    pub fn create_with_state(
         &mut self,
         opt: &LaunchOptions,
         content_descriptor: &ContentDescriptor,
         movie_view: MovieView,
+        pending_state_restore: Option<PendingStateRestore>,
     ) {
         self.player = Some(ActivePlayer::new(
             opt,
@@ -484,6 +492,7 @@ impl PlayerController {
             self.font_database.clone(),
             self.preferences.clone(),
             self.file_picker.clone(),
+            pending_state_restore,
         ));
     }
 
@@ -524,6 +533,69 @@ impl PlayerController {
             task.0.run();
         }
     }
+
+    /// Preload a fresh, paused Player and cold-restore its pending save state.
+    /// Returns once restore either succeeds or fails.
+    pub fn poll_pending_state_restore(&mut self) -> Option<(u8, Result<(), String>)> {
+        let active = self.player.as_mut()?;
+        let pending = active.pending_state_restore.take()?;
+        let mut player = active
+            .player
+            .try_lock()
+            .expect("Player lock must be available");
+        let root_ready = player.mutate_with_update_context(|context| {
+            context.root_swf.is_movie() && context.stage.root_clip().is_some()
+        });
+        if !root_ready {
+            active.pending_state_restore = Some(pending);
+            return None;
+        }
+
+        let mut limit = ExecutionLimit::with_max_ops_and_time(10_000, Duration::from_millis(5));
+        if !player.preload(&mut limit) {
+            active.pending_state_restore = Some(pending);
+            return None;
+        }
+
+        let loaded_swf_sha256 = player.mutate_with_update_context(|context| {
+            context
+                .root_swf
+                .snapshot()
+                .map(|snapshot| {
+                    Sha256::digest(snapshot.swf_bytes())
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                })
+                .map_err(|error| error.to_string())
+        });
+        let loaded_swf_sha256 = match loaded_swf_sha256 {
+            Ok(swf_sha256) => swf_sha256,
+            Err(error) => return Some((pending.slot, Err(error))),
+        };
+        if loaded_swf_sha256 != pending.swf_sha256 {
+            return Some((
+                pending.slot,
+                Err("The loaded SWF does not match this save state.".to_owned()),
+            ));
+        }
+
+        let result = player
+            .restore_runtime_archive(&pending.archive, &pending.swf_sha256)
+            .map_err(|error| error.to_string());
+        if result.is_ok() {
+            player.set_is_playing(pending.resume_playing);
+        }
+        Some((pending.slot, result))
+    }
+}
+
+/// Save state to apply after a fresh Player has loaded and preloaded its root SWF.
+pub struct PendingStateRestore {
+    pub slot: u8,
+    pub swf_sha256: String,
+    pub archive: PlayerStateArchive,
+    pub resume_playing: bool,
 }
 
 /// A unique identifier for a given `Player` instance.

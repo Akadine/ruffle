@@ -321,7 +321,8 @@ pub struct PlayerStateArchive {
     pub version: u16,
     /// Ruffle core version that wrote the archive.
     pub engine_version: String,
-    /// SHA-256 of the original SWF bytes.
+    /// SHA-256 identifying the source SWF. Callers normally use the original
+    /// bytes, or canonical uncompressed FWS bytes from an already parsed movie.
     pub swf_sha256: String,
     /// Deterministic scalar state captured outside the GC graph.
     pub header: PlayerStateHeader,

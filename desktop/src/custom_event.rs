@@ -2,6 +2,7 @@
 
 use ruffle_core::events::PlayerEvent;
 use ruffle_core::events::PlayerNotification;
+use ruffle_core::player_state::PlayerStateArchive;
 use ruffle_frontend_utils::content::ContentDescriptor;
 
 use crate::gui::DialogDescriptor;
@@ -51,6 +52,19 @@ pub enum RuffleEvent {
 
     /// Export Ruffle Bundle from currently playing content and open save dialog.
     ExportBundle,
+
+    /// A save-state archive has been read and validated on a blocking worker.
+    StateArchiveLoaded {
+        slot: u8,
+        swf_sha256: String,
+        result: Result<PlayerStateArchive, String>,
+    },
+
+    /// A save-state archive has finished writing.
+    StateSaveCompleted {
+        slot: u8,
+        result: Result<(), String>,
+    },
 }
 
 pub enum DebugWorkerRequest {

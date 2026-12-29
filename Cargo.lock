@@ -4923,6 +4923,7 @@ dependencies = [
  "ruffle_video_external",
  "ruffle_video_software",
  "serde_json",
+ "sha2",
  "sys-locale",
  "thiserror 2.0.21",
  "tokio",

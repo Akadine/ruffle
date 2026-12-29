@@ -1,6 +1,7 @@
 use crate::custom_event::{DebugWorkerRequest, OpenType, RuffleEvent};
-use crate::gui::{GuiController, MENU_HEIGHT};
-use crate::player::{LaunchOptions, PlayerController};
+use crate::gui::dialogs::message_dialog::MessageDialogConfiguration;
+use crate::gui::{DialogDescriptor, GuiController, LocalizableText, MENU_HEIGHT};
+use crate::player::{LaunchOptions, PendingStateRestore, PlayerController};
 use crate::preferences::GlobalPreferences;
 use crate::util::{
     get_screen_size, gilrs_button_to_gamepad_button, winit_input_to_ruffle_key_descriptor,
@@ -100,6 +101,12 @@ fn format_player_event(event: PlayerEvent, frame: u64) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+fn show_state_message(gui: &mut GuiController, title: &'static str, body: LocalizableText) {
+    gui.open_dialog(DialogDescriptor::ShowMessage(
+        MessageDialogConfiguration::new(LocalizableText::LocalizedText(title), body),
+    ));
 }
 
 impl MainWindow {
@@ -421,6 +428,21 @@ impl MainWindow {
         // When we don't have any more pending events, flush any pending mouse
         // moves, so that they can get coalesced properly.
         self.flush_mouse_move();
+
+        if let Some((slot, result)) = self.player.poll_pending_state_restore() {
+            match result {
+                Ok(()) => show_state_message(
+                    &mut self.gui,
+                    "state-load-success-title",
+                    LocalizableText::LocalizedText("state-load-success-message"),
+                ),
+                Err(error) => show_state_message(
+                    &mut self.gui,
+                    "state-load-failure-title",
+                    LocalizableText::NonLocalizedText(format!("Slot {slot}: {error}").into()),
+                ),
+            }
+        }
 
         if let Some(Event { event, .. }) = gilrs.and_then(|gilrs| gilrs.next_event()) {
             match event {
@@ -912,6 +934,62 @@ impl ApplicationHandler<RuffleEvent> for App {
             (Some(main_window), RuffleEvent::ExportBundle) => {
                 main_window.gui.export_bundle();
             }
+
+            (Some(main_window), RuffleEvent::StateSaveCompleted { slot, result }) => match result {
+                Ok(()) => show_state_message(
+                    &mut main_window.gui,
+                    "state-save-success-title",
+                    LocalizableText::LocalizedText("state-save-success-message"),
+                ),
+                Err(error) => show_state_message(
+                    &mut main_window.gui,
+                    "state-save-failure-title",
+                    LocalizableText::NonLocalizedText(format!("Slot {slot}: {error}").into()),
+                ),
+            },
+
+            (
+                Some(main_window),
+                RuffleEvent::StateArchiveLoaded {
+                    slot,
+                    swf_sha256,
+                    result,
+                },
+            ) => match result {
+                Ok(archive) => {
+                    if let Some((content_descriptor, options)) = main_window.gui.current_movie() {
+                        let resume_playing = main_window
+                            .player
+                            .get()
+                            .is_some_and(|player| player.is_playing());
+                        let pending_state_restore = PendingStateRestore {
+                            slot,
+                            swf_sha256,
+                            archive,
+                            resume_playing,
+                        };
+                        main_window.gui.create_movie_with_state(
+                            &mut main_window.player,
+                            options,
+                            content_descriptor,
+                            pending_state_restore,
+                        );
+                    } else {
+                        show_state_message(
+                            &mut main_window.gui,
+                            "state-load-failure-title",
+                            LocalizableText::NonLocalizedText(
+                                "There is no active movie to restore.".into(),
+                            ),
+                        );
+                    }
+                }
+                Err(error) => show_state_message(
+                    &mut main_window.gui,
+                    "state-load-failure-title",
+                    LocalizableText::NonLocalizedText(format!("Slot {slot}: {error}").into()),
+                ),
+            },
 
             (Some(main_window), RuffleEvent::EnterFullScreen) => {
                 if let Some(mut player) = main_window.player.get()

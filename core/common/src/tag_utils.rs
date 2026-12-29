@@ -474,6 +474,13 @@ pub struct SwfMovieDataSnapshot {
     sandbox_type: SnapshotSandboxType,
 }
 
+impl SwfMovieDataSnapshot {
+    /// Return the canonical uncompressed FWS bytes represented by this snapshot.
+    pub fn swf_bytes(&self) -> &[u8] {
+        &self.swf_data
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SnapshotSandboxType {
