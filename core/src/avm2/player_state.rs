@@ -1571,6 +1571,9 @@ pub(crate) fn validate_loader_content_root_payload(
     if state["kind"].as_str() != Some("movie_clip")
         || frame.is_none()
         || state["playing"].as_bool().is_none()
+        || (!state["tag_stream_position"].is_null()
+            && state["tag_stream_position"].as_u64().is_none())
+        || (!state["child_count"].is_null() && state["child_count"].as_u64().is_none())
         || payload["has_load_bytes_content"].as_bool() == Some(false)
     {
         return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -1631,6 +1634,8 @@ fn snapshot_loader_stage_object<'gc>(
                 "kind":"movie_clip",
                 "current_frame":root.current_frame(),
                 "playing":root.playing(),
+                "tag_stream_position":root.tag_stream_position(),
+                "child_count":root.iter_render_list().count(),
             })
         });
 

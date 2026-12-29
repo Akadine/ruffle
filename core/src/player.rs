@@ -3825,6 +3825,16 @@ mod player_state_tests {
                 .as_bool()
                 .is_some()
         );
+        assert!(
+            completed_loader_root.payload["content_root_state"]["tag_stream_position"]
+                .as_u64()
+                .is_some()
+        );
+        assert!(
+            completed_loader_root.payload["content_root_state"]["child_count"]
+                .as_u64()
+                .is_some()
+        );
         let cold_player = PlayerBuilder::new()
             .with_movie(movie.clone())
             .with_autoplay(false)
