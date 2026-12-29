@@ -1556,6 +1556,28 @@ fn restore_loader_info_content_type(
     }
 }
 
+/// Validate the frame state captured for a LoaderDisplay's MovieClip content.
+/// Older LoaderStageObject archives omit this optional payload.
+pub(crate) fn validate_loader_content_root_payload(
+    payload: &serde_json::Value,
+) -> Result<(), PlayerStateRestoreError> {
+    let state = &payload["content_root_state"];
+    if state.is_null() {
+        return Ok(());
+    }
+    let frame = state["current_frame"]
+        .as_u64()
+        .and_then(|frame| u16::try_from(frame).ok());
+    if state["kind"].as_str() != Some("movie_clip")
+        || frame.is_none()
+        || state["playing"].as_bool().is_none()
+        || payload["has_load_bytes_content"].as_bool() == Some(false)
+    {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    Ok(())
+}
+
 fn snapshot_loader_stage_object<'gc>(
     loader: StageObject<'gc>,
     context: &mut UpdateContext<'gc>,
@@ -1601,6 +1623,16 @@ fn snapshot_loader_stage_object<'gc>(
         [child] if content_root.is_some_and(|root| DisplayObject::ptr_eq(*child, root)) => true,
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
+    let content_root_state = has_load_bytes_content
+        .then(|| content_root.and_then(DisplayObject::as_movie_clip))
+        .flatten()
+        .map(|root| {
+            serde_json::json!({
+                "kind":"movie_clip",
+                "current_frame":root.current_frame(),
+                "playing":root.playing(),
+            })
+        });
 
     let (id, is_new) = graph.begin_node(loader.0, LOADER_STAGE_OBJECT_TYPE_TAG)?;
     if !is_new {
@@ -1620,6 +1652,7 @@ fn snapshot_loader_stage_object<'gc>(
             "movie_data":movie_data.get(),
             "loader_info":loader_info_id.get(),
             "has_load_bytes_content":has_load_bytes_content,
+            "content_root_state":content_root_state,
         }),
         vec![loader_info_id],
         Vec::new(),
@@ -1754,6 +1787,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderStageObjectNodeCodec<'gc> {
         mc: &Mutation<'gc>,
         payload: &serde_json::Value,
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        validate_loader_content_root_payload(payload)?;
         if payload["kind"].as_str() != Some("loader_stage_object")
             || payload["loader_info"].as_u64().is_none()
             || (!payload["has_load_bytes_content"].is_null()
@@ -1782,6 +1816,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderStageObjectNodeCodec<'gc> {
         record: &RuntimeNodeRecord,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Result<(), PlayerStateRestoreError> {
+        validate_loader_content_root_payload(&record.payload)?;
         if !record.weak_refs.is_empty()
             || record.payload["kind"].as_str() != Some("loader_stage_object")
             || (!record.payload["has_load_bytes_content"].is_null()
