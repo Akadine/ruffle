@@ -2730,6 +2730,8 @@ impl Player {
                         })
                         || movie_id.is_none_or(|movie_id| movie_id >= archive.swf_movies.len())
                         || !node.weak_refs.is_empty()
+                        || crate::avm2::player_state::validate_loader_content_root_payload(payload)
+                            .is_err()
                         || (!payload["has_load_bytes_content"].is_null()
                             && payload["has_load_bytes_content"].as_bool().is_none())
                     {
@@ -3806,6 +3808,28 @@ mod player_state_tests {
                 .iter()
                 .any(|node| node.type_tag == "ruffle.avm2.loader_stage_object.v1")
         );
+        let completed_loader_root = captured
+            .nodes
+            .iter()
+            .find(|node| {
+                node.type_tag == "ruffle.avm2.loader_stage_object.v1"
+                    && node.payload["has_load_bytes_content"].as_bool() == Some(true)
+            })
+            .expect("completed Loader should retain its exact content root marker");
+        assert_eq!(
+            completed_loader_root.payload["content_root_state"]["kind"].as_str(),
+            Some("movie_clip")
+        );
+        assert!(
+            completed_loader_root.payload["content_root_state"]["current_frame"]
+                .as_u64()
+                .is_some()
+        );
+        assert!(
+            completed_loader_root.payload["content_root_state"]["playing"]
+                .as_bool()
+                .is_some()
+        );
         let cold_player = PlayerBuilder::new()
             .with_movie(movie.clone())
             .with_autoplay(false)
@@ -4518,6 +4542,43 @@ mod player_state_tests {
             )
         });
         assert_eq!(after_edge_failure, before_failure);
+
+        let mut malformed_content_state_archive = archive.clone();
+        let loader_stage_node = malformed_content_state_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.loader_stage_object.v1")
+            .unwrap();
+        loader_stage_node.payload["has_load_bytes_content"] = serde_json::json!(true);
+        loader_stage_node.payload["content_root_state"] = serde_json::json!({
+            "kind":"movie_clip",
+            "current_frame":u64::from(u16::MAX) + 1,
+            "playing":true,
+        });
+        assert!(matches!(
+            malformed_target
+                .restore_runtime_archive(&malformed_content_state_archive, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
+        let after_content_state_failure = malformed_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        assert_eq!(after_content_state_failure, before_failure);
 
         let cold = PlayerBuilder::new()
             .with_movie(movie)
