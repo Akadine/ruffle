@@ -544,7 +544,10 @@ fn restore_display_tree<'gc>(
                         saved.depth == child_depth
                             && saved.name == child_name
                             && saved.avm1_object.is_none()
-                            && matches!(child, DisplayObject::LoaderDisplay(_))
+                            && matches!(
+                                child,
+                                DisplayObject::LoaderDisplay(_) | DisplayObject::MovieClip(_)
+                            )
                             && child.object2().is_some()
                     })
                 })

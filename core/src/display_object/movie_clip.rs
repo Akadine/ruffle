@@ -851,6 +851,10 @@ impl<'gc> MovieClip<'gc> {
         self.0.playing()
     }
 
+    pub(crate) fn restore_playing_state(self, playing: bool) {
+        self.0.set_playing(playing);
+    }
+
     pub fn programmatically_played(self) -> bool {
         self.0.programmatically_played()
     }
