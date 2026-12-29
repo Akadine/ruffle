@@ -90,6 +90,23 @@ impl SnapshotString {
             Some(WString::from_buf(Units::Bytes(bytes)))
         }
     }
+
+    /// Convert to the archive's lossless JSON representation without relying
+    /// on the optional serde derives.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({"wide":self.wide,"units":self.units})
+    }
+
+    /// Decode the archive's lossless JSON representation without serde.
+    pub fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        let wide = value["wide"].as_bool()?;
+        let units = value["units"]
+            .as_array()?
+            .iter()
+            .map(|unit| unit.as_u64().and_then(|unit| u16::try_from(unit).ok()))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { wide, units })
+    }
 }
 
 /// Portable checkpoint cursor for Ruffle's AVM1 random generator.
@@ -340,7 +357,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 11;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 12;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -542,6 +559,72 @@ pub struct DisplayObjectPathSnapshot {
     pub segments: Vec<DisplayObjectPathSegment>,
 }
 
+impl DisplayObjectPathSnapshot {
+    /// Convert a structural path to JSON without relying on optional serde.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "anchor": match self.anchor {
+                DisplayObjectPathAnchor::Stage => "stage",
+                DisplayObjectPathAnchor::DetachedRoot => "detached_root",
+            },
+            "segments": self.segments.iter().map(|segment| serde_json::json!({
+                "depth": segment.depth,
+                "name": segment.name.as_ref().map(SnapshotString::to_json_value),
+                "kind": match segment.kind {
+                    DisplayObjectPathKind::MovieClip => "movie_clip",
+                    DisplayObjectPathKind::LoaderDisplay => "loader_display",
+                    DisplayObjectPathKind::Bitmap => "bitmap",
+                    DisplayObjectPathKind::Button => "button",
+                    DisplayObjectPathKind::Text => "text",
+                    DisplayObjectPathKind::TextLine => "text_line",
+                    DisplayObjectPathKind::Graphic => "graphic",
+                    DisplayObjectPathKind::MorphShape => "morph_shape",
+                    DisplayObjectPathKind::Video => "video",
+                    DisplayObjectPathKind::Other => "other",
+                },
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Decode a structural path from JSON without relying on optional serde.
+    pub fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        let anchor = match value["anchor"].as_str()? {
+            "stage" => DisplayObjectPathAnchor::Stage,
+            "detached_root" => DisplayObjectPathAnchor::DetachedRoot,
+            _ => return None,
+        };
+        let segments = value["segments"]
+            .as_array()?
+            .iter()
+            .map(|segment| {
+                let depth = segment["depth"]
+                    .as_i64()
+                    .and_then(|depth| i32::try_from(depth).ok())?;
+                let name = if segment["name"].is_null() {
+                    None
+                } else {
+                    Some(SnapshotString::from_json_value(&segment["name"])?)
+                };
+                let kind = match segment["kind"].as_str()? {
+                    "movie_clip" => DisplayObjectPathKind::MovieClip,
+                    "loader_display" => DisplayObjectPathKind::LoaderDisplay,
+                    "bitmap" => DisplayObjectPathKind::Bitmap,
+                    "button" => DisplayObjectPathKind::Button,
+                    "text" => DisplayObjectPathKind::Text,
+                    "text_line" => DisplayObjectPathKind::TextLine,
+                    "graphic" => DisplayObjectPathKind::Graphic,
+                    "morph_shape" => DisplayObjectPathKind::MorphShape,
+                    "video" => DisplayObjectPathKind::Video,
+                    "other" => DisplayObjectPathKind::Other,
+                    _ => return None,
+                };
+                Some(DisplayObjectPathSegment { depth, name, kind })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { anchor, segments })
+    }
+}
+
 impl PlayerStateArchive {
     /// Create an empty archive envelope for a specific SWF.
     pub fn new(swf_sha256: impl Into<String>, header: PlayerStateHeader) -> Self {
@@ -569,7 +652,7 @@ impl PlayerStateArchive {
         if self.format != PLAYER_STATE_ARCHIVE_FORMAT
             || !matches!(
                 self.version,
-                5 | 6 | 7 | 8 | 9 | 10 | PLAYER_STATE_ARCHIVE_VERSION
+                5 | 6 | 7 | 8 | 9 | 10 | 11 | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
         {
@@ -1379,6 +1462,9 @@ mod tests {
             let mut schema7 = archive.clone();
             schema7.version = 7;
             assert!(schema7.validate().is_ok());
+            let mut schema11 = archive.clone();
+            schema11.version = 11;
+            assert!(schema11.validate().is_ok());
         });
     }
 

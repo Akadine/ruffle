@@ -2678,30 +2678,70 @@ impl Player {
                         .as_u64()
                         .and_then(|id| u32::try_from(id).ok())
                         .and_then(NodeId::from_u32);
+                    let child_node_ids = payload["content_root_state"]["children"]
+                        .as_array()
+                        .map(|children| {
+                            children
+                                .iter()
+                                .map(|child| {
+                                    child["node_id"]
+                                        .as_u64()
+                                        .and_then(|id| u32::try_from(id).ok())
+                                        .and_then(NodeId::from_u32)
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .unwrap_or(Some(Vec::new()));
+                    let strong_refs_match = loader_info_id
+                        .zip(child_node_ids.as_ref())
+                        .is_some_and(|(loader_info_id, child_node_ids)| {
+                            let mut expected_refs = vec![loader_info_id];
+                            expected_refs.extend(child_node_ids.iter().copied());
+                            node.strong_refs == expected_refs
+                        });
                     let movie_id = payload["movie_data"]
                         .as_u64()
                         .and_then(|id| usize::try_from(id).ok());
                     if payload["kind"].as_str() != Some("loader_stage_object")
+                        || !strong_refs_match
                         || loader_info_id.is_none_or(|loader_info_id| {
-                            node.strong_refs.as_slice() != [loader_info_id]
-                                || !archive.nodes.iter().any(|candidate| {
-                                    candidate.id == loader_info_id
-                                        && candidate.type_tag == "ruffle.avm2.loader_info_object.v1"
-                                })
+                            !archive.nodes.iter().any(|candidate| {
+                                candidate.id == loader_info_id
+                                    && candidate.type_tag == "ruffle.avm2.loader_info_object.v1"
+                            })
                         })
                         || movie_id.is_none_or(|movie_id| movie_id >= archive.swf_movies.len())
                         || !node.weak_refs.is_empty()
                         || crate::avm2::player_state::validate_loader_content_root_payload(payload)
                             .is_err()
+                        || (!payload["display_path"].is_null()
+                            && crate::player_state::DisplayObjectPathSnapshot::from_json_value(
+                                &payload["display_path"],
+                            )
+                            .is_none())
                         || (!payload["has_load_bytes_content"].is_null()
                             && payload["has_load_bytes_content"].as_bool().is_none())
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
-                    if payload["has_load_bytes_content"].as_bool() == Some(true)
-                        && payload["content_root_state"]["child_count"].as_u64() != Some(0)
-                    {
-                        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                    if payload["has_load_bytes_content"].as_bool() == Some(true) {
+                        let children = payload["content_root_state"]["children"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        for child in children {
+                            let child_id = child["node_id"]
+                                .as_u64()
+                                .and_then(|id| u32::try_from(id).ok())
+                                .and_then(NodeId::from_u32)
+                                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                            if !archive.nodes.iter().any(|candidate| {
+                                candidate.id == child_id
+                                    && candidate.type_tag == "ruffle.avm2.loader_stage_object.v1"
+                            }) {
+                                return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -2761,8 +2801,6 @@ impl Player {
                     crate::player_state::MovieLoaderArchiveStatus::Succeeded => {
                         info.stream_kind == crate::player_state::LoaderInfoStreamKind::Swf
                             && callback.is_none()
-                            && info.init_event_fired
-                            && info.complete_event_fired
                     }
                     _ => false,
                 };
@@ -2961,10 +2999,11 @@ impl Player {
                     );
                 }
                 let mut codecs = crate::avm1::player_state_node_codecs();
-                codecs.extend(crate::avm2::player_state::player_state_node_codecs(
+                let avm2_codecs = crate::avm2::player_state::player_state_node_codecs(
                     context,
                     &archive_for_restore,
-                )?);
+                );
+                codecs.extend(avm2_codecs?);
                 let codec_refs = codecs
                     .iter()
                     .map(|codec| codec.as_ref())
@@ -2975,11 +3014,7 @@ impl Player {
                     restore_shells,
                     &codec_refs,
                 )?;
-                archive_for_restore
-                    .avm1_runtime
-                    .as_ref()
-                    .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
-                    .restore_into(context, &graph)?;
+                let mut pending_root_children = Vec::new();
                 for (
                     archived_handle,
                     root_handle,
@@ -3025,9 +3060,7 @@ impl Player {
                         let tag_stream_position = state["tag_stream_position"]
                             .as_u64()
                             .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
-                        if state["child_count"].as_u64() != Some(0)
-                            || tag_stream_position > root.tag_stream_len() as u64
-                        {
+                        if tag_stream_position > root.tag_stream_len() as u64 {
                             return Err(
                                 crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
                                     .into(),
@@ -3040,6 +3073,10 @@ impl Player {
                         } else {
                             root.stop(context);
                         }
+                        pending_root_children.push((
+                            root_handle,
+                            state["children"].as_array().cloned().unwrap_or_default(),
+                        ));
                     }
                     let is_completed =
                         archived_status == crate::player_state::MovieLoaderArchiveStatus::Succeeded;
@@ -3128,6 +3165,148 @@ impl Player {
                         });
                     }
                 }
+                for (root_handle, children) in pending_root_children {
+                    let root = root_handle.fetch(context);
+                    let container = root
+                        .as_container()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    for child in children {
+                        let child_node = child["node_id"]
+                            .as_u64()
+                            .and_then(|id| u32::try_from(id).ok())
+                            .and_then(NodeId::from_u32)
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                        let child_display =
+                            crate::avm2::player_state::restore_object_root(&graph, child_node)?
+                                .as_stage_object()
+                                .filter(|child| {
+                                    matches!(
+                                        child.display_object(),
+                                        DisplayObject::LoaderDisplay(_)
+                                    )
+                                })
+                                .map(|child| child.display_object())
+                                .ok_or(
+                                    crate::player_state::PlayerStateRestoreError::InvalidNodeData,
+                                )?;
+                        let matrix = child["matrix"]
+                            .as_array()
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                        let tx = matrix[4]
+                            .as_i64()
+                            .and_then(|value| i32::try_from(value).ok())
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                        let ty = matrix[5]
+                            .as_i64()
+                            .and_then(|value| i32::try_from(value).ok())
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                        child_display.set_matrix(Matrix {
+                            a: matrix[0].as_f64().unwrap() as f32,
+                            b: matrix[1].as_f64().unwrap() as f32,
+                            c: matrix[2].as_f64().unwrap() as f32,
+                            d: matrix[3].as_f64().unwrap() as f32,
+                            tx: swf::Twips::new(tx),
+                            ty: swf::Twips::new(ty),
+                        });
+                        let color = child["color_transform"]
+                            .as_array()
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                        let color_value = |index: usize| {
+                            color[index]
+                                .as_i64()
+                                .and_then(|value| i16::try_from(value).ok())
+                                .ok_or(
+                                    crate::player_state::PlayerStateRestoreError::InvalidNodeData,
+                                )
+                        };
+                        child_display.set_color_transform(swf::ColorTransform {
+                            r_multiply: swf::Fixed8::from_bits(color_value(0)?),
+                            g_multiply: swf::Fixed8::from_bits(color_value(1)?),
+                            b_multiply: swf::Fixed8::from_bits(color_value(2)?),
+                            a_multiply: swf::Fixed8::from_bits(color_value(3)?),
+                            r_add: color_value(4)?,
+                            g_add: color_value(5)?,
+                            b_add: color_value(6)?,
+                            a_add: color_value(7)?,
+                        });
+                        child_display
+                            .set_visible(context, child["visible"].as_bool().unwrap_or(true));
+                        if let Some(name) =
+                            crate::player_state::SnapshotString::from_json_value(&child["name"])
+                        {
+                            let name = name.to_wstring().ok_or(
+                                crate::player_state::PlayerStateRestoreError::InvalidNodeData,
+                            )?;
+                            child_display.set_name(
+                                context.gc_context,
+                                AvmString::new(context.gc_context, name),
+                            );
+                        }
+                        let depth = child["depth"]
+                            .as_i64()
+                            .and_then(|depth| i32::try_from(depth).ok())
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                        container.replace_at_depth(context, child_display, depth);
+                    }
+                }
+                let mut loader_display_paths = archive_for_restore
+                    .nodes
+                    .iter()
+                    .filter(|node| node.type_tag == "ruffle.avm2.loader_stage_object.v1")
+                    .filter_map(|node| {
+                        crate::player_state::DisplayObjectPathSnapshot::from_json_value(
+                            &node.payload["display_path"],
+                        )
+                        .map(|path| (node.id, path))
+                    })
+                    .collect::<Vec<_>>();
+                loader_display_paths.sort_by_key(|(_, path)| path.segments.len());
+                for (node_id, path) in loader_display_paths {
+                    if path.anchor != crate::player_state::DisplayObjectPathAnchor::Stage
+                        || path.segments.len() < 2
+                    {
+                        continue;
+                    }
+                    let loader_display =
+                        crate::avm2::player_state::restore_object_root(&graph, node_id)?
+                            .as_stage_object()
+                            .filter(|loader| {
+                                matches!(loader.display_object(), DisplayObject::LoaderDisplay(_))
+                            })
+                            .map(|loader| loader.display_object())
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    if loader_display.parent().is_some() {
+                        continue;
+                    }
+                    let target = path
+                        .segments
+                        .last()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let mut parent_path = path.clone();
+                    parent_path.segments.pop();
+                    let parent = crate::loader::resolve_display_object_path(
+                        &parent_path,
+                        DisplayObject::Stage(context.stage),
+                        None,
+                    )
+                    .ok_or(crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                    let parent = parent
+                        .as_container()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    if let Some(name) = &target.name {
+                        let name = name
+                            .to_wstring()
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                        loader_display
+                            .set_name(context.gc_context, AvmString::new(context.gc_context, name));
+                    }
+                    parent.replace_at_depth(context, loader_display, target.depth);
+                }
+                archive_for_restore
+                    .avm1_runtime
+                    .as_ref()
+                    .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
+                    .restore_into(context, &graph)?;
                 if let Some(timers) = &archive_for_restore.timers {
                     crate::timer::restore_timers(context, timers, &graph)?;
                 } else {
@@ -3887,7 +4066,7 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn runtime_archive_captures_pending_load_bytes_state_and_rebinds_helpers() {
+    fn runtime_archive_cold_restores_mixed_completed_and_pending_load_bytes_tree() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/large_preload_from_bytes/test.swf");
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
@@ -3949,20 +4128,57 @@ mod player_state_tests {
                 .as_u64()
                 .is_some()
         );
+        let expected_frame = completed_loader_root.payload["content_root_state"]["current_frame"]
+            .as_u64()
+            .unwrap() as u16;
+        let expected_playing = completed_loader_root.payload["content_root_state"]["playing"]
+            .as_bool()
+            .unwrap();
+        let expected_tag_stream_position =
+            completed_loader_root.payload["content_root_state"]["tag_stream_position"]
+                .as_u64()
+                .unwrap();
         let cold_player = PlayerBuilder::new()
             .with_movie(movie.clone())
             .with_autoplay(false)
             .build();
         let mut cold_player = cold_player.lock().unwrap();
         while !cold_player.preload(&mut ExecutionLimit::none()) {}
-        let cold_restore = cold_player.restore_runtime_archive(&captured, &"b".repeat(64));
-        assert!(matches!(
-            cold_restore,
-            Err(crate::player_state::PlayerStateOperationError::Restore(
-                crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
-            ))
-        ));
-        assert!(cold_player.mutate_with_update_context(|context| context.load_manager.is_empty()));
+        let restore_result = cold_player.restore_runtime_archive(&captured, &"b".repeat(64));
+        restore_result
+            .expect("completed parent and pending child Loader roots should cold-restore");
+        cold_player.mutate_with_update_context(|context| {
+            assert_eq!(context.load_manager.loader_handles().len(), 2);
+            assert_eq!(context.post_frame_callbacks.len(), 1);
+            let completed = context
+                .load_manager
+                .loader_handles()
+                .into_iter()
+                .find(|handle| {
+                    context
+                        .load_manager
+                        .get_loader(*handle)
+                        .is_some_and(|loader| {
+                            loader.status() == crate::loader::LoaderStatus::Succeeded
+                        })
+                })
+                .expect("completed parent Loader should have a fresh manager key");
+            let loader_info = context.load_manager.avm2_loader_info(completed).unwrap();
+            let root = match loader_info.loader_stream() {
+                crate::avm2::object::LoaderStream::Swf(_, root) => root,
+                _ => panic!("completed LoaderInfo should bind its loaded root"),
+            }
+            .as_movie_clip()
+            .unwrap();
+            assert_eq!(root.current_frame(), expected_frame);
+            assert_eq!(root.tag_stream_position(), expected_tag_stream_position);
+            assert_eq!(root.playing(), expected_playing);
+            assert_eq!(root.iter_render_list().count(), 1);
+            assert!(matches!(
+                root.iter_render_list().next(),
+                Some(DisplayObject::LoaderDisplay(_))
+            ));
+        });
         let header = player.snapshot_state_header().unwrap();
         let mut archive = crate::player_state::PlayerStateArchive::new("b".repeat(64), header);
         let root = crate::player_state::NodeId::from_u32(1).unwrap();
