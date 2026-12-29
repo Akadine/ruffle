@@ -2051,9 +2051,14 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
                         crate::player_state::DisplayObjectPathSnapshot,
                     >(record.payload["target_display_path"].clone())
                     .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
-                    let root = crate::loader::resolve_display_object_path(&path, self.stage, None)
-                        .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-                    LoaderStream::Swf(movie, root)
+                    // A completed LoadBytes root may not be attached until the
+                    // Player adapter restores its LoaderDisplay child. Keep the
+                    // movie and defer stream binding instead of resolving the
+                    // path against the still-empty cold display tree.
+                    match crate::loader::resolve_display_object_path(&path, self.stage, None) {
+                        Some(root) => LoaderStream::Swf(movie, root),
+                        None => LoaderStream::NotYetLoaded(movie, None, is_stage),
+                    }
                 }
                 #[cfg(not(feature = "serde"))]
                 {
