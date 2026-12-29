@@ -127,6 +127,21 @@ impl<'gc> ClassObject<'gc> {
         Ok(class_object)
     }
 
+    /// Restore a class object without executing the class initializer.
+    ///
+    /// The archive restores static traits separately, so running the class
+    /// initializer here would replay user code and duplicate side effects.
+    pub fn from_class_without_initializer(
+        activation: &mut Activation<'_, 'gc>,
+        class: Class<'gc>,
+        superclass_object: Option<ClassObject<'gc>>,
+    ) -> Result<Self, Error<'gc>> {
+        let class_object = Self::from_class_partial(activation, class, superclass_object);
+        class_object.bind_methods(activation)?;
+        class_object.validate_class(activation)?;
+        Ok(class_object)
+    }
+
     /// Like `from_class`, but skips the method binding, class validation, and
     /// class initializer execution steps. This method is used for Vector.<T>
     /// ClassObject creation, since Vector.<T> classes have their methods
