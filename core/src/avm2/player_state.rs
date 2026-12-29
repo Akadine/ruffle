@@ -1,8 +1,9 @@
 //! AVM2 value/object graph codecs for Player state.
 #![allow(dead_code)] // The domain-global adapter is still being connected.
 
-use crate::avm2::Avm2;
+use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
+use crate::avm2::api_version::ApiVersion;
 use crate::avm2::array::ArrayStorage;
 use crate::avm2::bytearray::{Endian, ObjectEncoding};
 use crate::avm2::class::Class;
@@ -13,14 +14,16 @@ use crate::avm2::method::Method;
 use crate::avm2::namespace::Namespace;
 use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, ContentElementObject, DateObject,
-    DictionaryObject, ElementData, FunctionObject, FunctionObjectData, LoaderInfoObject,
-    LoaderStream, NamespaceObject, Object, RegExpObject, ScriptObject, ScriptObjectData,
-    ScriptObjectWrapper, StageObject, StyleSheetObject, TObject, TextBlockObject, VectorObject,
+    DictionaryObject, ElementData, ElementFormatObject, FontDescriptionObject, FunctionObject,
+    FunctionObjectData, LoaderInfoObject, LoaderStream, NamespaceObject, Object, RegExpObject,
+    ScriptObject, ScriptObjectData, ScriptObjectWrapper, StageObject, StyleSheetObject, TObject,
+    TextBlockObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
 use crate::avm2::value::Avm2ValueSnapshot;
 use crate::avm2::vector::VectorStorage;
+use crate::avm2::{Avm2, Avm2StrRepresentable};
 use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::TDisplayObjectContainer as _;
@@ -28,7 +31,10 @@ use crate::display_object::{
     Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _, TextLine,
 };
 use crate::fte::{
+    BreakOpportunityValue, CffHintingValue, DigitCaseValue, DigitWidthValue, FontLookupValue,
+    FontPostureValue, FontWeightValue, KerningValue, LigatureLevelValue, RenderingModeValue,
     TextBaselineValue, TextLineCreationResultValue, TextLineValidity, TextRotationValue,
+    TypographicCaseValue,
 };
 use crate::html::{TextDisplay, TextFormat};
 use crate::loader::ContentType;
@@ -37,7 +43,7 @@ use crate::player_state::{
     PlayerStateNodeCodec, PlayerStateRestoreError, RestoredPlayerGraph, RuntimeNodeRecord,
     SnapshotString,
 };
-use crate::string::AvmString;
+use crate::string::{AvmString, WStr};
 use crate::tag_utils::{SwfMovie, SwfMovieData};
 use gc_arena::{DynamicRoot, DynamicRootSet, Gc, Mutation, Rootable};
 use std::collections::HashMap;
@@ -64,21 +70,41 @@ const STYLE_SHEET_OBJECT_TYPE_TAG: &str = "ruffle.avm2.stylesheet_object.v1";
 const TEXT_LINE_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_line_stage_object.v1";
 const TEXT_BLOCK_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_block_object.v1";
 const CONTENT_ELEMENT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.content_element_object.v1";
+const FONT_DESCRIPTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.font_description_object.v1";
+const ELEMENT_FORMAT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.element_format_object.v1";
 
 pub(crate) fn resolve_fte_playerglobal_class<'gc>(
     context: &mut UpdateContext<'gc>,
     local_name: &str,
 ) -> Result<ClassObject<'gc>, PlayerStateRestoreError> {
-    let class = match local_name {
-        "ContentElement" => context.avm2.class_defs().contentelement,
-        "TextBlock" => context.avm2.class_defs().textblock,
-        "TextElement" => context.avm2.class_defs().textelement,
-        "GroupElement" => context.avm2.class_defs().groupelement,
-        _ => return Err(PlayerStateRestoreError::InvalidNodeData),
-    };
     let domain = context.avm2.playerglobals_domain();
     let mut activation = Activation::from_domain(context, domain);
     activation.set_outer(ScopeChain::new(domain));
+    let class = match local_name {
+        "ContentElement" => activation.avm2().class_defs().contentelement,
+        "TextBlock" => activation.avm2().class_defs().textblock,
+        "TextElement" => activation.avm2().class_defs().textelement,
+        "GroupElement" => activation.avm2().class_defs().groupelement,
+        "FontDescription" | "ElementFormat" => {
+            let package = activation
+                .strings()
+                .intern_static(WStr::from_units(b"flash.text.engine"));
+            let class_name = match local_name {
+                "FontDescription" => b"FontDescription" as &'static [u8],
+                "ElementFormat" => b"ElementFormat" as &'static [u8],
+                _ => unreachable!(),
+            };
+            let name = activation
+                .strings()
+                .intern_static(WStr::from_units(class_name));
+            let namespace =
+                Namespace::package(package, ApiVersion::VM_INTERNAL, activation.strings());
+            domain
+                .get_class(activation.context, &Multiname::new(namespace, name))
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+        }
+        _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+    };
     class_object_without_initializer(&mut activation, class, 0)
 }
 
@@ -1595,6 +1621,12 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             Some(CONTENT_ELEMENT_OBJECT_TYPE_TAG) => Ok(Object::ContentElementObject(unsafe {
                 ContentElementObject(Gc::cast(graph.get_erased(id)?))
             })),
+            Some(FONT_DESCRIPTION_OBJECT_TYPE_TAG) => Ok(Object::FontDescriptionObject(unsafe {
+                FontDescriptionObject(Gc::cast(graph.get_erased(id)?))
+            })),
+            Some(ELEMENT_FORMAT_OBJECT_TYPE_TAG) => Ok(Object::ElementFormatObject(unsafe {
+                ElementFormatObject(Gc::cast(graph.get_erased(id)?))
+            })),
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
     }
@@ -2104,6 +2136,22 @@ pub(crate) fn validate_text_line_stage_object_state(payload: &serde_json::Value)
         && SnapshotString::from_json_value(&payload["fallback_text"]).is_some()
         && restore_text_format(&payload["fallback_format"])
             .is_some_and(|format| text_format_is_finite(&format))
+        && payload.get("fallback_span_formats").is_none_or(|span_formats| {
+            let Some(text_len) = SnapshotString::from_json_value(&payload["fallback_text"])
+                .map(|text| text.units.len())
+            else {
+                return false;
+            };
+            span_formats.as_array().is_some_and(|spans| {
+                spans.iter().all(|span| {
+                    let start = span["start"].as_u64().and_then(|value| usize::try_from(value).ok());
+                    let end = span["end"].as_u64().and_then(|value| usize::try_from(value).ok());
+                    matches!((start, end), (Some(start), Some(end)) if start <= end && end <= text_len)
+                        && restore_text_format(&span["format"])
+                            .is_some_and(|format| text_format_is_finite(&format))
+                })
+            })
+        })
         && ["fallback_width", "fallback_height"].iter().all(|key| {
             payload[*key]
                 .as_f64()
@@ -2150,6 +2198,9 @@ pub(crate) fn validate_text_line_stage_object_edges(
 }
 
 pub(crate) fn validate_content_element_object_state(payload: &serde_json::Value) -> bool {
+    let element_format_valid = payload.get("element_format").is_none_or(|format| {
+        format.is_null() || format.as_u64().is_some_and(|id| u32::try_from(id).is_ok())
+    });
     let text_valid =
         payload["text"].is_null() || SnapshotString::from_json_value(&payload["text"]).is_some();
     let children_valid = payload["children"].as_array().is_some_and(|children| {
@@ -2163,6 +2214,7 @@ pub(crate) fn validate_content_element_object_state(payload: &serde_json::Value)
             .all(|key| payload.get(*key).is_some())
         && matches!(payload["element_kind"].as_str(), Some("text" | "group"))
         && text_valid
+        && element_format_valid
         && children_valid
         && parse_text_rotation(payload["text_rotation"].as_str().unwrap_or_default()).is_some()
         && (payload["element_kind"].as_str() != Some("text")
@@ -2178,13 +2230,21 @@ pub(crate) fn validate_content_element_object_edges(
     if !weak_refs.is_empty() || !validate_content_element_object_state(payload) {
         return false;
     }
-    let expected_refs = payload["children"]
-        .as_array()
+    let mut expected_refs = payload["element_format"]
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .and_then(NodeId::from_u32)
         .into_iter()
-        .flatten()
-        .filter_map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()))
-        .filter_map(NodeId::from_u32)
         .collect::<Vec<_>>();
+    expected_refs.extend(
+        payload["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()))
+            .filter_map(NodeId::from_u32)
+            .collect::<Vec<_>>(),
+    );
     expected_refs == strong_refs
 }
 
@@ -2206,6 +2266,15 @@ pub(crate) fn validate_text_block_object_state(payload: &serde_json::Value) -> b
                 .as_u64()
                 .is_some_and(|id| u32::try_from(id).is_ok())
     });
+    let baseline_font_description_valid =
+        payload
+            .get("baseline_font_description")
+            .is_none_or(|font_description| {
+                font_description.is_null()
+                    || font_description
+                        .as_u64()
+                        .is_some_and(|id| u32::try_from(id).is_ok())
+            });
     payload["kind"].as_str() == Some("text_block_object")
         && [
             "apply_non_linear_font_scaling",
@@ -2235,6 +2304,7 @@ pub(crate) fn validate_text_block_object_state(payload: &serde_json::Value) -> b
             .is_some()
         && content_valid
         && first_line_valid
+        && baseline_font_description_valid
         && creation_result_valid
 }
 
@@ -2258,7 +2328,136 @@ pub(crate) fn validate_text_block_object_edges(
             .and_then(|id| u32::try_from(id).ok())
             .and_then(NodeId::from_u32),
     );
+    expected_refs.extend(
+        payload["baseline_font_description"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32),
+    );
     expected_refs == strong_refs
+}
+
+fn validate_avm2_slots(payload: &serde_json::Value) -> bool {
+    payload["slots"].as_array().is_some_and(|slots| {
+        slots.iter().enumerate().all(|(index, slot)| {
+            slot["index"].as_u64() == Some(index as u64)
+                && Avm2ValueSnapshot::from_json_value(&slot["value"]).is_ok()
+        })
+    })
+}
+
+pub(crate) fn validate_font_description_object_state(payload: &serde_json::Value) -> bool {
+    payload["kind"].as_str() == Some("font_description_object")
+        && SnapshotString::from_json_value(&payload["font_name"]).is_some()
+        && parse_avm2_enum::<FontWeightValue>(&payload["font_weight"]).is_some()
+        && parse_avm2_enum::<FontPostureValue>(&payload["font_posture"]).is_some()
+        && parse_avm2_enum::<FontLookupValue>(&payload["font_lookup"]).is_some()
+        && parse_avm2_enum::<RenderingModeValue>(&payload["rendering_mode"]).is_some()
+        && parse_avm2_enum::<CffHintingValue>(&payload["cff_hinting"]).is_some()
+        && payload["locked"].as_bool().is_some()
+        && validate_avm2_slots(payload)
+}
+
+pub(crate) fn validate_element_format_object_state(payload: &serde_json::Value) -> bool {
+    let color_valid = payload["color"].as_array().is_some_and(|color| {
+        color.len() == 4
+            && color
+                .iter()
+                .all(|component| component.as_u64().is_some_and(|v| v <= 255))
+    });
+    payload["kind"].as_str() == Some("element_format_object")
+        && payload["font_description"]
+            .as_u64()
+            .is_some_and(|id| u32::try_from(id).is_ok())
+        && parse_avm2_enum::<TextBaselineValue>(&payload["alignment_baseline"]).is_some()
+        && payload["alpha"]
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+        && payload["baseline_shift"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+        && parse_avm2_enum::<BreakOpportunityValue>(&payload["break_opportunity"]).is_some()
+        && color_valid
+        && parse_avm2_enum::<DigitCaseValue>(&payload["digit_case"]).is_some()
+        && parse_avm2_enum::<DigitWidthValue>(&payload["digit_width"]).is_some()
+        && parse_avm2_enum::<TextBaselineValue>(&payload["dominant_baseline"]).is_some()
+        && payload["font_size"].as_f64().is_some_and(f64::is_finite)
+        && parse_avm2_enum::<KerningValue>(&payload["kerning"]).is_some()
+        && parse_avm2_enum::<LigatureLevelValue>(&payload["ligature_level"]).is_some()
+        && SnapshotString::from_json_value(&payload["locale"]).is_some()
+        && parse_avm2_enum::<TextRotationValue>(&payload["text_rotation"]).is_some()
+        && payload["tracking_left"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+        && payload["tracking_right"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+        && parse_avm2_enum::<TypographicCaseValue>(&payload["typographic_case"]).is_some()
+        && payload["locked"].as_bool().is_some()
+        && validate_avm2_slots(payload)
+}
+
+pub(crate) fn validate_font_description_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    validate_font_description_object_state(payload)
+        && validate_avm2_slot_edges(payload, strong_refs, weak_refs)
+}
+
+pub(crate) fn validate_element_format_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    validate_element_format_object_state(payload)
+        && validate_avm2_slot_edges_with_first_ref(
+            payload,
+            strong_refs,
+            weak_refs,
+            payload["font_description"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32),
+        )
+}
+
+fn validate_avm2_slot_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    validate_avm2_slot_edges_with_first_ref(payload, strong_refs, weak_refs, None)
+}
+
+fn validate_avm2_slot_edges_with_first_ref(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+    first_ref: Option<NodeId>,
+) -> bool {
+    if !weak_refs.is_empty() || !validate_avm2_slots(payload) {
+        return false;
+    }
+    let mut expected_refs = first_ref.into_iter().collect::<Vec<_>>();
+    expected_refs.extend(
+        payload["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|slot| Avm2ValueSnapshot::from_json_value(&slot["value"]).ok())
+            .filter_map(|value| match value {
+                Avm2ValueSnapshot::Object(id) => Some(id),
+                _ => None,
+            }),
+    );
+    expected_refs == strong_refs
+}
+
+fn parse_avm2_enum<T: Avm2StrRepresentable>(value: &serde_json::Value) -> Option<T> {
+    let string = SnapshotString::from_json_value(value)?.to_wstring()?;
+    T::from_avm2_str(string.as_wstr())
 }
 
 pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> bool {
@@ -2929,6 +3128,26 @@ pub(crate) fn restore_text_line_stage_object_runtime_state<'gc>(
         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
     text_line.fallback().set_new_text_format(format);
     text_line.fallback().set_text(text.as_wstr(), context);
+    if let Some(span_formats) = payload["fallback_span_formats"].as_array() {
+        for span in span_formats {
+            let start = span["start"]
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let end = span["end"]
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let format = restore_text_format(&span["format"])
+                .filter(text_format_is_finite)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            text_line
+                .fallback()
+                .set_text_format(start, end, format, context);
+        }
+    } else if !payload["fallback_span_formats"].is_null() {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
     text_line.fallback().set_width(
         context,
         payload["fallback_width"]
@@ -5219,6 +5438,18 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextBlockObjectNodeCodec<'gc> {
                     .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
             })
             .transpose()?;
+        let baseline_font_description = record.payload["baseline_font_description"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+            .transpose()?
+            .map(|object| {
+                object
+                    .as_font_description_object()
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+            })
+            .transpose()?;
         block.set_apply_non_linear_font_scaling(
             record.payload["apply_non_linear_font_scaling"]
                 .as_bool()
@@ -5255,6 +5486,273 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextBlockObjectNodeCodec<'gc> {
         );
         block.set_content(content, mc);
         block.set_first_line(first_line, mc);
+        block.set_baseline_font_description(baseline_font_description, mc);
+        Ok(())
+    }
+}
+
+struct FontDescriptionObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for FontDescriptionObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        FONT_DESCRIPTION_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_font_description_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(
+            FontDescriptionObject::snapshot_shell(mc, self.class).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_font_description_object_edges(
+            &record.payload,
+            &record.strong_refs,
+            &record.weak_refs,
+        ) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: this codec allocates only FontDescriptionObject shells.
+        let font_description = unsafe { FontDescriptionObject(Gc::cast(shell)) };
+        if font_description.instance_class() != self.class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        let name = SnapshotString::from_json_value(&record.payload["font_name"])
+            .and_then(|value| value.to_wstring())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        font_description.set_font_name(AvmString::new(mc, name), mc);
+        font_description.set_font_weight(
+            parse_avm2_enum::<FontWeightValue>(&record.payload["font_weight"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        font_description.set_font_posture(
+            parse_avm2_enum::<FontPostureValue>(&record.payload["font_posture"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        font_description.set_font_lookup(
+            parse_avm2_enum::<FontLookupValue>(&record.payload["font_lookup"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        font_description.set_rendering_mode(
+            parse_avm2_enum::<RenderingModeValue>(&record.payload["rendering_mode"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        font_description.set_cff_hinting(
+            parse_avm2_enum::<CffHintingValue>(&record.payload["cff_hinting"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        font_description.set_locked(
+            record.payload["locked"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        let base = ScriptObjectWrapper(font_description.gc_base());
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != base.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            base.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct ElementFormatObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for ElementFormatObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        ELEMENT_FORMAT_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_element_format_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(
+            ElementFormatObject::snapshot_shell(mc, self.class).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_element_format_object_edges(
+            &record.payload,
+            &record.strong_refs,
+            &record.weak_refs,
+        ) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: this codec allocates only ElementFormatObject shells.
+        let element_format = unsafe { ElementFormatObject(Gc::cast(shell)) };
+        if element_format.instance_class() != self.class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        let font_description_id = record.payload["font_description"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let font_description = Avm2ObjectNodeCodec::object_from_graph(graph, font_description_id)?
+            .as_font_description_object()
+            .ok_or(PlayerStateRestoreError::NodeTypeMismatch)?;
+        element_format.set_font_description(font_description, mc);
+        element_format.set_alignment_baseline(
+            parse_avm2_enum::<TextBaselineValue>(&record.payload["alignment_baseline"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_alpha(
+            record.payload["alpha"]
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_baseline_shift(
+            record.payload["baseline_shift"]
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_break_opportunity(
+            parse_avm2_enum::<BreakOpportunityValue>(&record.payload["break_opportunity"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        let color = record.payload["color"]
+            .as_array()
+            .filter(|color| color.len() == 4)
+            .and_then(|color| {
+                Some(swf::Color {
+                    r: u8::try_from(color[0].as_u64()?).ok()?,
+                    g: u8::try_from(color[1].as_u64()?).ok()?,
+                    b: u8::try_from(color[2].as_u64()?).ok()?,
+                    a: u8::try_from(color[3].as_u64()?).ok()?,
+                })
+            })
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        element_format.set_color(color);
+        element_format.set_digit_case(
+            parse_avm2_enum::<DigitCaseValue>(&record.payload["digit_case"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_digit_width(
+            parse_avm2_enum::<DigitWidthValue>(&record.payload["digit_width"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_dominant_baseline(
+            parse_avm2_enum::<TextBaselineValue>(&record.payload["dominant_baseline"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_font_size(
+            record.payload["font_size"]
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_kerning(
+            parse_avm2_enum::<KerningValue>(&record.payload["kerning"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_ligature_level(
+            parse_avm2_enum::<LigatureLevelValue>(&record.payload["ligature_level"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        let locale = SnapshotString::from_json_value(&record.payload["locale"])
+            .and_then(|value| value.to_wstring())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        element_format.set_locale(AvmString::new(mc, locale), mc);
+        element_format.set_text_rotation(
+            parse_avm2_enum::<TextRotationValue>(&record.payload["text_rotation"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_tracking_left(
+            record.payload["tracking_left"]
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_tracking_right(
+            record.payload["tracking_right"]
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_typographic_case(
+            parse_avm2_enum::<TypographicCaseValue>(&record.payload["typographic_case"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        element_format.set_locked(
+            record.payload["locked"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        let base = ScriptObjectWrapper(element_format.gc_base());
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != base.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = vec![font_description_id];
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            base.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
         Ok(())
     }
 }
@@ -5315,6 +5813,19 @@ impl<'gc> PlayerStateNodeCodec<'gc> for ContentElementObjectNodeCodec<'gc> {
                 .and_then(parse_text_rotation)
                 .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
         );
+        let element_format = record.payload["element_format"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+            .transpose()?
+            .map(|object| {
+                object
+                    .as_element_format_object()
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+            })
+            .transpose()?;
+        element.set_element_format(element_format, mc);
         match record.payload["element_kind"].as_str() {
             Some("text") => {
                 let text = if record.payload["text"].is_null() {
@@ -6373,7 +6884,10 @@ pub(crate) fn player_state_node_codecs<'gc>(
     let has_fte_nodes = archive.nodes.iter().any(|node| {
         matches!(
             node.type_tag.as_str(),
-            TEXT_BLOCK_OBJECT_TYPE_TAG | CONTENT_ELEMENT_OBJECT_TYPE_TAG
+            TEXT_BLOCK_OBJECT_TYPE_TAG
+                | CONTENT_ELEMENT_OBJECT_TYPE_TAG
+                | FONT_DESCRIPTION_OBJECT_TYPE_TAG
+                | ELEMENT_FORMAT_OBJECT_TYPE_TAG
         )
     });
     let mut codecs: Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> = Vec::new();
@@ -6381,12 +6895,20 @@ pub(crate) fn player_state_node_codecs<'gc>(
         let text_block_class = resolve_fte_playerglobal_class(context, "TextBlock")?;
         let text_element_class = resolve_fte_playerglobal_class(context, "TextElement")?;
         let group_element_class = resolve_fte_playerglobal_class(context, "GroupElement")?;
+        let font_description_class = resolve_fte_playerglobal_class(context, "FontDescription")?;
+        let element_format_class = resolve_fte_playerglobal_class(context, "ElementFormat")?;
         codecs.push(Box::new(TextBlockObjectNodeCodec {
             class: text_block_class,
         }));
         codecs.push(Box::new(ContentElementObjectNodeCodec {
             text_class: text_element_class,
             group_class: group_element_class,
+        }));
+        codecs.push(Box::new(FontDescriptionObjectNodeCodec {
+            class: font_description_class,
+        }));
+        codecs.push(Box::new(ElementFormatObjectNodeCodec {
+            class: element_format_class,
         }));
     }
     let base_codecs: Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> = vec![
@@ -6514,6 +7036,12 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::ContentElementObject(content_element) = object {
         return snapshot_content_element_object(content_element, context, graph);
+    }
+    if let Object::ElementFormatObject(element_format) = object {
+        return snapshot_element_format_object(element_format, context, graph);
+    }
+    if let Object::FontDescriptionObject(font_description) = object {
+        return snapshot_font_description_object(font_description, context, graph);
     }
     if let Object::StageObject(loader) = object {
         return match loader.display_object() {
@@ -6678,7 +7206,7 @@ fn snapshot_content_element_object<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
-    if content_element.element_format().is_some() || content_element.event_mirror().is_some() {
+    if content_element.event_mirror().is_some() {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
     let (element_kind, text, children) = match &*content_element.element_data() {
@@ -6714,7 +7242,12 @@ fn snapshot_content_element_object<'gc>(
     if !is_new {
         return Ok(id);
     }
+    let element_format = content_element
+        .element_format()
+        .map(|format| snapshot_object_root(Object::ElementFormatObject(format), context, graph))
+        .transpose()?;
     let mut strong_refs = Vec::new();
+    strong_refs.extend(element_format);
     let mut child_nodes = Vec::with_capacity(children.len());
     for child in children {
         let child = snapshot_object_root(Object::ContentElementObject(child), context, graph)?;
@@ -6728,6 +7261,7 @@ fn snapshot_content_element_object<'gc>(
             "element_kind":element_kind,
             "text":text,
             "children":child_nodes,
+            "element_format":element_format.map(NodeId::get),
             "text_rotation":text_rotation_name(content_element.text_rotation()),
         }),
         strong_refs,
@@ -6741,8 +7275,7 @@ fn snapshot_text_block_object<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
-    if text_block.baseline_font_description().is_some()
-        || text_block.tab_stops().is_some()
+    if text_block.tab_stops().is_some()
         || text_block.text_justifier().is_some()
         || !text_block.baseline_font_size().is_finite()
     {
@@ -6777,6 +7310,16 @@ fn snapshot_text_block_object<'gc>(
                 .and_then(|object| snapshot_object_root(object, context, graph))
         })
         .transpose()?;
+    let baseline_font_description = text_block
+        .baseline_font_description()
+        .map(|font_description| {
+            snapshot_object_root(
+                Object::FontDescriptionObject(font_description),
+                context,
+                graph,
+            )
+        })
+        .transpose()?;
     let creation_result = text_block
         .text_line_creation_result()
         .map(text_line_creation_result_name);
@@ -6792,8 +7335,145 @@ fn snapshot_text_block_object<'gc>(
             "text_line_creation_result":creation_result,
             "content":content.map(NodeId::get),
             "first_line":first_line.map(NodeId::get),
+            "baseline_font_description":baseline_font_description.map(NodeId::get),
         }),
-        content.into_iter().chain(first_line).collect(),
+        content
+            .into_iter()
+            .chain(first_line)
+            .chain(baseline_font_description)
+            .collect(),
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+fn snapshot_avm2_enum<'gc, T: Avm2StrRepresentable>(
+    value: T,
+    context: &mut UpdateContext<'gc>,
+) -> serde_json::Value {
+    SnapshotString::from_wstr(value.as_avm2_str(context).as_wstr()).to_json_value()
+}
+
+fn snapshot_font_description_object<'gc>(
+    font_description: FontDescriptionObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let class = resolve_fte_playerglobal_class(context, "FontDescription")
+        .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let base = ScriptObjectWrapper(font_description.gc_base());
+    if base.instance_class() != class.inner_class_definition()
+        || !base
+            .proto()
+            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || base.values().iter().next().is_some()
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(font_description.0, FONT_DESCRIPTION_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let mut strong_refs = Vec::new();
+    let mut slots = Vec::with_capacity(base.vtable().slot_count());
+    for index in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({"index":index,"value":value.to_json_value()}));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"font_description_object",
+            "font_name":SnapshotString::from_wstr(font_description.font_name().as_wstr()).to_json_value(),
+            "font_weight":snapshot_avm2_enum(font_description.font_weight(), context),
+            "font_posture":snapshot_avm2_enum(font_description.font_posture(), context),
+            "font_lookup":snapshot_avm2_enum(font_description.font_lookup(), context),
+            "rendering_mode":snapshot_avm2_enum(font_description.rendering_mode(), context),
+            "cff_hinting":snapshot_avm2_enum(font_description.cff_hinting(), context),
+            "locked":font_description.locked(),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+fn snapshot_element_format_object<'gc>(
+    element_format: ElementFormatObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let class = resolve_fte_playerglobal_class(context, "ElementFormat")
+        .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let base = ScriptObjectWrapper(element_format.gc_base());
+    if base.instance_class() != class.inner_class_definition()
+        || !base
+            .proto()
+            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || base.values().iter().next().is_some()
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(element_format.0, ELEMENT_FORMAT_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let font_description = snapshot_object_root(
+        Object::FontDescriptionObject(element_format.font_description()),
+        context,
+        graph,
+    )?;
+    if !element_format.alpha().is_finite()
+        || !element_format.baseline_shift().is_finite()
+        || !element_format.font_size().is_finite()
+        || !element_format.tracking_left().is_finite()
+        || !element_format.tracking_right().is_finite()
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let color = element_format.color();
+    let mut strong_refs = vec![font_description];
+    let mut slots = Vec::with_capacity(base.vtable().slot_count());
+    for index in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({"index":index,"value":value.to_json_value()}));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"element_format_object",
+            "font_description":font_description.get(),
+            "alignment_baseline":snapshot_avm2_enum(element_format.alignment_baseline(), context),
+            "alpha":element_format.alpha(),
+            "baseline_shift":element_format.baseline_shift(),
+            "break_opportunity":snapshot_avm2_enum(element_format.break_opportunity(), context),
+            "color":[color.r,color.g,color.b,color.a],
+            "digit_case":snapshot_avm2_enum(element_format.digit_case(), context),
+            "digit_width":snapshot_avm2_enum(element_format.digit_width(), context),
+            "dominant_baseline":snapshot_avm2_enum(element_format.dominant_baseline(), context),
+            "font_size":element_format.font_size(),
+            "kerning":snapshot_avm2_enum(element_format.kerning(), context),
+            "ligature_level":snapshot_avm2_enum(element_format.ligature_level(), context),
+            "locale":SnapshotString::from_wstr(element_format.locale().as_wstr()).to_json_value(),
+            "text_rotation":snapshot_avm2_enum(element_format.text_rotation(), context),
+            "tracking_left":element_format.tracking_left(),
+            "tracking_right":element_format.tracking_right(),
+            "typographic_case":snapshot_avm2_enum(element_format.typographic_case(), context),
+            "locked":element_format.locked(),
+            "slots":slots,
+        }),
+        strong_refs,
         Vec::new(),
     )?;
     Ok(id)
@@ -6837,14 +7517,24 @@ fn snapshot_text_line_stage_object<'gc>(
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
     let default_format = snapshot_text_format(&fallback.new_text_format());
-    let unsupported_spans = fallback.spans().iter_spans().any(|span| {
-        span.3.image.is_some()
-            || !text_format_is_finite(&span.3.get_text_format())
-            || snapshot_text_format(&span.3.get_text_format()) != default_format
-    });
+    let fallback_spans = fallback.spans();
+    let spans = fallback_spans.iter_spans().collect::<Vec<_>>();
+    let unsupported_spans = spans
+        .iter()
+        .any(|span| span.3.image.is_some() || !text_format_is_finite(&span.3.get_text_format()));
     if unsupported_spans {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
+    let fallback_span_formats = spans
+        .into_iter()
+        .map(|(start, end, _, span)| {
+            serde_json::json!({
+                "start":start,
+                "end":end,
+                "format":snapshot_text_format(&span.get_text_format()),
+            })
+        })
+        .collect::<Vec<_>>();
     let base = ScriptObjectWrapper(stage_object.gc_base());
     let class = context.avm2.classes().textline;
     let class_matches = base.instance_class() == class.inner_class_definition();
@@ -6953,6 +7643,7 @@ fn snapshot_text_line_stage_object<'gc>(
             "line_index":text_line.line_index(),
             "fallback_text":SnapshotString::from_wstr(fallback.text().as_wstr()).to_json_value(),
             "fallback_format":default_format,
+            "fallback_span_formats":fallback_span_formats,
             "fallback_width":fallback.width(),
             "fallback_height":fallback.height(),
             "slots":slots,

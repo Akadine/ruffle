@@ -5,7 +5,7 @@ use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::fte::{
     CffHintingValue, FontLookupValue, FontPostureValue, FontWeightValue, RenderingModeValue,
 };
-use crate::string::AvmString;
+use crate::string::{AvmString, WString};
 use core::fmt;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
@@ -65,6 +65,23 @@ pub struct FontDescriptionObjectData<'gc> {
 }
 
 impl<'gc> FontDescriptionObject<'gc> {
+    /// Allocate a FontDescription shell without invoking its AVM2 initializer.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        Self(Gc::new(
+            mc,
+            FontDescriptionObjectData {
+                base: ScriptObjectData::new(class),
+                font_name: Lock::new(AvmString::new(mc, WString::new())),
+                font_weight: Cell::new(FontWeightValue::Normal),
+                font_posture: Cell::new(FontPostureValue::Normal),
+                font_lookup: Cell::new(FontLookupValue::Device),
+                rendering_mode: Cell::new(RenderingModeValue::Cff),
+                cff_hinting: Cell::new(CffHintingValue::HorizontalStem),
+                locked: Cell::new(false),
+            },
+        ))
+    }
+
     pub fn font_name(self) -> AvmString<'gc> {
         self.0.font_name.get()
     }

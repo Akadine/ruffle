@@ -9,7 +9,7 @@ use crate::fte::{
     TypographicCaseValue,
 };
 use crate::html::TextFormat;
-use crate::string::AvmString;
+use crate::string::{AvmString, WString};
 use core::fmt;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
@@ -91,6 +91,34 @@ pub struct ElementFormatObjectData<'gc> {
 }
 
 impl<'gc> ElementFormatObject<'gc> {
+    /// Allocate an ElementFormat shell without invoking its AVM2 initializer.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        Self(Gc::new(
+            mc,
+            ElementFormatObjectData {
+                base: ScriptObjectData::new(class),
+                alignment_baseline: Cell::new(TextBaselineValue::UseDominantBaseline),
+                alpha: Cell::new(1.0),
+                baseline_shift: Cell::new(0.0),
+                break_opportunity: Cell::new(BreakOpportunityValue::Auto),
+                color: Cell::new(swf::Color::BLACK),
+                digit_case: Cell::new(DigitCaseValue::Default),
+                digit_width: Cell::new(DigitWidthValue::Default),
+                dominant_baseline: Cell::new(TextBaselineValue::Roman),
+                font_description: Lock::new(None),
+                font_size: Cell::new(12.0),
+                kerning: Cell::new(KerningValue::On),
+                ligature_level: Cell::new(LigatureLevelValue::Common),
+                locale: Lock::new(AvmString::new(mc, WString::from_utf8("en"))),
+                text_rotation: Cell::new(TextRotationValue::Auto),
+                tracking_left: Cell::new(0.0),
+                tracking_right: Cell::new(0.0),
+                typographic_case: Cell::new(TypographicCaseValue::Default),
+                locked: Cell::new(false),
+            },
+        ))
+    }
+
     pub fn alignment_baseline(self) -> TextBaselineValue {
         self.0.alignment_baseline.get()
     }

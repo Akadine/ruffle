@@ -3086,6 +3086,19 @@ impl Player {
                                 })
                             })
                     });
+                    let baseline_font_description_matches = node
+                        .payload
+                        .get("baseline_font_description")
+                        .is_none_or(|value| {
+                            value.is_null()
+                                || value.as_u64().is_some_and(|id| {
+                                    archive.nodes.iter().any(|candidate| {
+                                        candidate.id.get() as u64 == id
+                                            && candidate.type_tag
+                                                == "ruffle.avm2.font_description_object.v1"
+                                    })
+                                })
+                        });
                     if archive.version < 22
                         || !crate::avm2::player_state::validate_text_block_object_edges(
                             &node.payload,
@@ -3099,23 +3112,74 @@ impl Player {
                             })
                         })
                         || !first_line_matches
+                        || !baseline_font_description_matches
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
                 }
                 "ruffle.avm2.content_element_object.v1" => {
+                    let element_format_matches =
+                        node.payload.get("element_format").is_none_or(|value| {
+                            value.is_null()
+                                || value.as_u64().is_some_and(|id| {
+                                    archive.nodes.iter().any(|candidate| {
+                                        candidate.id.get() as u64 == id
+                                            && candidate.type_tag
+                                                == "ruffle.avm2.element_format_object.v1"
+                                    })
+                                })
+                        });
+                    let children_match =
+                        node.payload["children"].as_array().is_some_and(|children| {
+                            children.iter().all(|child| {
+                                child.as_u64().is_some_and(|id| {
+                                    archive.nodes.iter().any(|candidate| {
+                                        candidate.id.get() as u64 == id
+                                            && candidate.type_tag
+                                                == "ruffle.avm2.content_element_object.v1"
+                                    })
+                                })
+                            })
+                        });
                     if archive.version < 22
                         || !crate::avm2::player_state::validate_content_element_object_edges(
                             &node.payload,
                             &node.strong_refs,
                             &node.weak_refs,
                         )
-                        || node.strong_refs.iter().any(|child_id| {
-                            !archive.nodes.iter().any(|candidate| {
-                                candidate.id == *child_id
-                                    && candidate.type_tag == "ruffle.avm2.content_element_object.v1"
+                        || !element_format_matches
+                        || !children_match
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                "ruffle.avm2.font_description_object.v1" => {
+                    if archive.version < 24
+                        || !crate::avm2::player_state::validate_font_description_object_edges(
+                            &node.payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                "ruffle.avm2.element_format_object.v1" => {
+                    let font_description_matches =
+                        node.payload["font_description"].as_u64().is_some_and(|id| {
+                            archive.nodes.iter().any(|candidate| {
+                                candidate.id.get() as u64 == id
+                                    && candidate.type_tag
+                                        == "ruffle.avm2.font_description_object.v1"
                             })
-                        })
+                        });
+                    if archive.version < 24
+                        || !font_description_matches
+                        || !crate::avm2::player_state::validate_element_format_object_edges(
+                            &node.payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
@@ -6338,6 +6402,58 @@ mod player_state_tests {
             let block_class =
                 crate::avm2::player_state::resolve_fte_playerglobal_class(context, "TextBlock")
                     .unwrap();
+            let font_description_class = crate::avm2::player_state::resolve_fte_playerglobal_class(
+                context,
+                "FontDescription",
+            )
+            .unwrap();
+            let element_format_class =
+                crate::avm2::player_state::resolve_fte_playerglobal_class(context, "ElementFormat")
+                    .unwrap();
+            let font_description = crate::avm2::object::FontDescriptionObject::snapshot_shell(
+                context.gc_context,
+                font_description_class,
+            );
+            font_description.set_font_name(
+                crate::string::AvmString::new_utf8(context.gc_context, "Checkpoint Sans"),
+                context.gc_context,
+            );
+            font_description.set_font_weight(crate::fte::FontWeightValue::Bold);
+            font_description.set_font_posture(crate::fte::FontPostureValue::Italic);
+            font_description.set_font_lookup(crate::fte::FontLookupValue::EmbeddedCFF);
+            font_description.set_rendering_mode(crate::fte::RenderingModeValue::Normal);
+            font_description.set_cff_hinting(crate::fte::CffHintingValue::None);
+            font_description.set_locked(true);
+            let element_format = crate::avm2::object::ElementFormatObject::snapshot_shell(
+                context.gc_context,
+                element_format_class,
+            );
+            element_format.set_font_description(font_description, context.gc_context);
+            element_format.set_alignment_baseline(crate::fte::TextBaselineValue::Ascent);
+            element_format.set_alpha(0.625);
+            element_format.set_baseline_shift(-2.5);
+            element_format.set_break_opportunity(crate::fte::BreakOpportunityValue::Any);
+            element_format.set_color(swf::Color {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+                a: 0x78,
+            });
+            element_format.set_digit_case(crate::fte::DigitCaseValue::OldStyle);
+            element_format.set_digit_width(crate::fte::DigitWidthValue::Tabular);
+            element_format.set_dominant_baseline(crate::fte::TextBaselineValue::IdeographicCenter);
+            element_format.set_font_size(19.5);
+            element_format.set_kerning(crate::fte::KerningValue::Off);
+            element_format.set_ligature_level(crate::fte::LigatureLevelValue::Exotic);
+            element_format.set_locale(
+                crate::string::AvmString::new_utf8(context.gc_context, "fr-CA"),
+                context.gc_context,
+            );
+            element_format.set_text_rotation(crate::fte::TextRotationValue::Rotate180);
+            element_format.set_tracking_left(-0.75);
+            element_format.set_tracking_right(1.25);
+            element_format.set_typographic_case(crate::fte::TypographicCaseValue::Uppercase);
+            element_format.set_locked(true);
             let first = crate::avm2::object::ContentElementObject::snapshot_shell(
                 context.gc_context,
                 text_class,
@@ -6349,6 +6465,7 @@ mod player_state_tests {
                 )),
                 context.gc_context,
             );
+            first.set_element_format(Some(element_format), context.gc_context);
             let second = crate::avm2::object::ContentElementObject::snapshot_shell(
                 context.gc_context,
                 text_class,
@@ -6371,6 +6488,7 @@ mod player_state_tests {
                 block_class,
             );
             block.set_content(Some(group), context.gc_context);
+            block.set_baseline_font_description(Some(font_description), context.gc_context);
             block.set_apply_non_linear_font_scaling(true);
             block.set_baseline_font_size(18.5);
             block.set_bidi_level(1);
@@ -6382,6 +6500,21 @@ mod player_state_tests {
             let first_fallback =
                 crate::display_object::EditText::new_fte(context, movie, 0.0, 0.0, 80.0, 16.0);
             first_fallback.set_text(crate::string::WStr::from_units(b"left"), context);
+            first_fallback.set_text_format(
+                0,
+                4,
+                crate::html::TextFormat {
+                    color: Some(swf::Color {
+                        r: 0xAA,
+                        g: 0xBB,
+                        b: 0xCC,
+                        a: 0xFF,
+                    }),
+                    size: Some(20.0),
+                    ..Default::default()
+                },
+                context,
+            );
             let first_line = crate::display_object::TextLine::new(context, movie, first_fallback);
             let first_stage = crate::avm2::object::StageObject::for_display_object(
                 context.gc_context,
@@ -6427,7 +6560,19 @@ mod player_state_tests {
                 .find(|node| node.id == root_node)
                 .unwrap();
             assert_eq!(block_record.type_tag, "ruffle.avm2.text_block_object.v1");
-            assert_eq!(block_record.strong_refs.len(), 2);
+            assert_eq!(block_record.strong_refs.len(), 3);
+            assert!(
+                archive
+                    .nodes
+                    .iter()
+                    .any(|node| node.type_tag == "ruffle.avm2.element_format_object.v1")
+            );
+            assert!(
+                archive
+                    .nodes
+                    .iter()
+                    .any(|node| node.type_tag == "ruffle.avm2.font_description_object.v1")
+            );
             assert!(archive.nodes.iter().any(|node| {
                 node.type_tag == "ruffle.avm2.content_element_object.v1"
                     && node.payload["element_kind"] == "group"
@@ -6450,6 +6595,23 @@ mod player_state_tests {
                 .unwrap()
                 .as_text_block_object()
                 .unwrap();
+            for record in archive
+                .nodes
+                .iter()
+                .filter(|node| node.type_tag == "ruffle.avm2.text_line_stage_object.v1")
+            {
+                let stage_object =
+                    crate::avm2::player_state::restore_object_root(&graph, record.id)
+                        .unwrap()
+                        .as_stage_object()
+                        .unwrap();
+                crate::avm2::player_state::restore_text_line_stage_object_runtime_state(
+                    context,
+                    stage_object,
+                    &record.payload,
+                )
+                .unwrap();
+            }
             assert!(restored.apply_non_linear_font_scaling());
             assert_eq!(restored.baseline_font_size(), 18.5);
             assert_eq!(restored.bidi_level(), 1);
@@ -6473,9 +6635,78 @@ mod player_state_tests {
             };
             assert_eq!(text(elements[0]), "left");
             assert_eq!(text(elements[1]), "right");
+            let restored_format = elements[0]
+                .element_format()
+                .expect("ElementFormat should restore on TextElement");
+            let restored_font = restored
+                .baseline_font_description()
+                .expect("TextBlock baseline FontDescription should restore");
+            assert!(gc_arena::Gc::ptr_eq(
+                restored_font.0,
+                restored_format.font_description().0,
+            ));
+            assert_eq!(restored_font.font_name().to_utf8_lossy(), "Checkpoint Sans");
+            assert_eq!(
+                restored_font.font_weight(),
+                crate::fte::FontWeightValue::Bold
+            );
+            assert_eq!(
+                restored_font.font_posture(),
+                crate::fte::FontPostureValue::Italic
+            );
+            assert_eq!(
+                restored_font.font_lookup(),
+                crate::fte::FontLookupValue::EmbeddedCFF
+            );
+            assert_eq!(
+                restored_font.rendering_mode(),
+                crate::fte::RenderingModeValue::Normal
+            );
+            assert_eq!(
+                restored_font.cff_hinting(),
+                crate::fte::CffHintingValue::None
+            );
+            assert!(restored_font.locked());
+            assert_eq!(restored_format.alpha(), 0.625);
+            assert_eq!(restored_format.baseline_shift(), -2.5);
+            assert_eq!(
+                restored_format.color(),
+                swf::Color {
+                    r: 0x12,
+                    g: 0x34,
+                    b: 0x56,
+                    a: 0x78,
+                }
+            );
+            assert_eq!(restored_format.font_size(), 19.5);
+            assert_eq!(restored_format.locale().to_utf8_lossy(), "fr-CA");
+            assert_eq!(restored_format.tracking_left(), -0.75);
+            assert_eq!(restored_format.tracking_right(), 1.25);
+            assert_eq!(
+                restored_format.text_rotation(),
+                crate::fte::TextRotationValue::Rotate180
+            );
+            assert!(restored_format.locked());
             let restored_first = restored
                 .first_line()
                 .expect("first TextLine should restore");
+            let restored_fallback = restored_first.fallback();
+            let restored_spans = restored_fallback.spans();
+            let restored_span = restored_spans
+                .iter_spans()
+                .find(|(start, _, _, _)| *start == 0)
+                .expect("first generated line should preserve its explicit style span");
+            let restored_span_format = restored_span.3.get_text_format();
+            assert_eq!(restored_span_format.size, Some(20.0));
+            assert_eq!(
+                restored_span_format.color,
+                Some(swf::Color {
+                    r: 0xAA,
+                    g: 0xBB,
+                    b: 0xCC,
+                    a: 0xFF,
+                })
+            );
             assert_eq!(restored_first.line_index(), 0);
             assert!(gc_arena::Gc::ptr_eq(
                 restored_first.text_block().unwrap().0,
