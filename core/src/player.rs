@@ -2772,12 +2772,54 @@ impl Player {
                         .as_u64()
                         .and_then(|id| usize::try_from(id).ok());
                     let children = payload["children"].as_array();
+                    let character_id = payload["character_id"]
+                        .as_u64()
+                        .and_then(|id| u16::try_from(id).ok());
+                    let class_descriptor_valid = if archive.version < 14 {
+                        payload["class"].is_null()
+                    } else {
+                        match payload["class"]["kind"].as_str() {
+                            Some("builtin") => payload["class"]["node_id"].is_null(),
+                            Some("abc") => {
+                                let class_node = payload["class"]["node_id"]
+                                    .as_u64()
+                                    .and_then(|id| u32::try_from(id).ok())
+                                    .and_then(NodeId::from_u32);
+                                payload["class"]["unit_id"]
+                                    .as_u64()
+                                    .and_then(|id| u32::try_from(id).ok())
+                                    .is_some()
+                                    && payload["class"]["class_index"]
+                                        .as_u64()
+                                        .and_then(|id| u32::try_from(id).ok())
+                                        .is_some()
+                                    && class_node.is_some_and(|class_node| {
+                                        node.strong_refs.first() == Some(&class_node)
+                                            && archive.nodes.iter().any(|candidate| {
+                                                candidate.id == class_node
+                                                    && candidate.type_tag
+                                                        == "ruffle.avm2.class_object.v1"
+                                            })
+                                    })
+                            }
+                            _ => false,
+                        }
+                    };
                     if payload["kind"].as_str() != Some("movie_clip_stage_object")
+                        || !class_descriptor_valid
                         || movie_id.is_none_or(|movie_id| movie_id >= archive.swf_movies.len())
                         || payload["playing"].as_bool().is_none()
                         || payload["properties"].as_array().is_none()
                         || payload["slots"].as_array().is_none()
-                        || children.is_none_or(|children| {
+                        || (archive.version >= 14
+                            && (character_id.is_none()
+                                || payload["current_frame"]
+                                    .as_u64()
+                                    .and_then(|frame| u16::try_from(frame).ok())
+                                    .is_none()
+                                || payload["tag_stream_position"].as_u64().is_none()
+                                || children.is_none()))
+                        || children.is_some_and(|children| {
                             children
                                 .iter()
                                 .any(|child| child["display_kind"].as_str().is_none())
@@ -4980,6 +5022,292 @@ mod player_state_tests {
                 crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
             ))
         ));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn movie_clip_stage_object_cold_restores_timeline_character_and_cursor() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/from_shumway/timeline/timeline_loop/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .expect("timeline test SWF should have a root MovieClip");
+            let movie = root.movie();
+            let template = (1..=u16::MAX)
+                .find_map(|id| {
+                    context
+                        .library
+                        .library_for_movie(movie)
+                        .and_then(|library| library.character_by_id(id))
+                        .and_then(|character| match character {
+                            crate::character::Character::MovieClip(movie_clip) => Some(movie_clip),
+                            _ => None,
+                        })
+                })
+                .expect("timeline test SWF should contain a DefineSprite character");
+            let character_id = template.id();
+            let clip = template.instantiate(context.gc_context);
+            clip.set_current_frame(1);
+            clip.set_tag_stream_position(0);
+            clip.stop(context);
+            let stage_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                clip.into(),
+                context.avm2.classes().movieclip,
+            );
+            clip.set_object2(context, stage_object);
+            let nested = crate::display_object::MovieClip::new(movie, context.gc_context);
+            let nested_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                nested.into(),
+                context.avm2.classes().movieclip,
+            );
+            nested.set_object2(context, nested_object);
+            nested.set_depth(10);
+            nested.stop(context);
+            nested.set_parent(context, Some(clip.into()));
+            nested_object.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "timelineNestedValue"),
+                crate::avm2::Value::Integer(73),
+                context.gc_context,
+            );
+            clip.replace_at_depth(context, nested.into(), 10);
+            stage_object.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "timelineCheckpointValue"),
+                crate::avm2::Value::Integer(991),
+                context.gc_context,
+            );
+
+            let mut builder = PlayerStateGraphBuilder::new("c".repeat(64), header.clone());
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                stage_object.into(),
+                context,
+                &mut builder,
+            )
+            .unwrap();
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            assert_eq!(
+                archive.version,
+                crate::player_state::PLAYER_STATE_ARCHIVE_VERSION
+            );
+            let timeline_node = archive
+                .nodes
+                .iter()
+                .find(|node| node.type_tag == "ruffle.avm2.movie_clip_stage_object.v1")
+                .expect("timeline StageObject should be archived");
+            assert_eq!(
+                timeline_node.payload["character_id"].as_u64(),
+                Some(u64::from(character_id))
+            );
+            assert_eq!(timeline_node.payload["current_frame"].as_u64(), Some(1));
+
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored = crate::avm2::player_state::restore_object_root(&graph, root_node)
+                .unwrap()
+                .as_stage_object()
+                .expect("timeline StageObject should cold-restore");
+            let restored_clip = restored
+                .display_object()
+                .as_movie_clip()
+                .expect("timeline character should restore as a MovieClip");
+            assert_eq!(restored_clip.id(), character_id);
+            assert_eq!(restored_clip.current_frame(), 1);
+            assert_eq!(restored_clip.tag_stream_position(), 0);
+            assert!(!restored_clip.playing());
+            let timeline_record = archive
+                .nodes
+                .iter()
+                .find(|node| node.id == root_node)
+                .expect("timeline node should have a runtime record");
+            let timeline_children = timeline_record.payload["children"]
+                .as_array()
+                .expect("schema-14 timeline children should be recorded");
+            restore_display_child_records(
+                context,
+                restored.display_object(),
+                timeline_children,
+                &graph,
+            )
+            .unwrap();
+            let nested = restored_clip
+                .iter_render_list()
+                .next()
+                .expect("nested MovieClip child should be restored");
+            assert!(matches!(nested, DisplayObject::MovieClip(_)));
+            assert!(matches!(
+                nested
+                    .object2()
+                    .unwrap()
+                    .get_dynamic_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "timelineNestedValue",
+                    )),
+                Some(crate::avm2::Value::Integer(73))
+            ));
+            assert!(matches!(
+                restored.get_dynamic_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "timelineCheckpointValue",
+                )),
+                Some(crate::avm2::Value::Integer(991))
+            ));
+
+            let mut legacy_archive = archive.clone();
+            legacy_archive.version = 13;
+            let legacy_node = legacy_archive
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == root_node)
+                .unwrap();
+            legacy_node.strong_refs.clear();
+            let payload = legacy_node.payload.as_object_mut().unwrap();
+            payload.remove("class");
+            payload.remove("character_id");
+            payload.remove("current_frame");
+            payload.remove("tag_stream_position");
+            payload.remove("children");
+            legacy_archive.validate().unwrap();
+            let legacy_codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &legacy_archive)
+                    .unwrap();
+            let legacy_codec_refs = legacy_codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            restore_shells.clear();
+            let legacy_graph = restore_player_state_graph(
+                &legacy_archive,
+                context.gc_context,
+                &mut restore_shells,
+                &legacy_codec_refs,
+            )
+            .unwrap();
+            let legacy_clip =
+                crate::avm2::player_state::restore_object_root(&legacy_graph, root_node)
+                    .unwrap()
+                    .as_stage_object()
+                    .unwrap()
+                    .display_object()
+                    .as_movie_clip()
+                    .unwrap();
+            assert_eq!(legacy_clip.id(), 0);
+            assert_eq!(legacy_clip.current_frame(), 0);
+        });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn movie_clip_stage_object_cold_restores_custom_symbol_class_without_constructor() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/movieclip_symbol_constr/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .expect("symbol-class test SWF should have a root MovieClip");
+            let template = (1..=u16::MAX)
+                .find_map(|id| {
+                    context
+                        .library
+                        .library_for_movie(root.movie())
+                        .and_then(|library| library.character_by_id(id))
+                        .and_then(|character| match character {
+                            crate::character::Character::MovieClip(movie_clip)
+                                if movie_clip.avm2_class().is_some() =>
+                            {
+                                Some(movie_clip)
+                            }
+                            _ => None,
+                        })
+                })
+                .expect("fixture should bind CustomClip to a MovieClip character");
+            let class = template.avm2_class().unwrap();
+            let clip = template.instantiate(context.gc_context);
+            let stage_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                clip.into(),
+                class,
+            );
+            clip.set_object2(context, stage_object);
+            clip.set_avm2_class(context.gc_context, Some(class));
+            clip.set_current_frame(1);
+            clip.set_tag_stream_position(0);
+            clip.stop(context);
+            let mut builder = PlayerStateGraphBuilder::new("d".repeat(64), header.clone());
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                stage_object.into(),
+                context,
+                &mut builder,
+            )
+            .unwrap();
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            let movie_clip_node = archive
+                .nodes
+                .iter()
+                .find(|node| node.type_tag == "ruffle.avm2.movie_clip_stage_object.v1")
+                .unwrap();
+            assert_eq!(movie_clip_node.payload["class"]["kind"], "abc");
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored = crate::avm2::player_state::restore_object_root(&graph, root_node)
+                .unwrap()
+                .as_stage_object()
+                .expect("custom MovieClip StageObject should cold-restore");
+            let restored_clip = restored.display_object().as_movie_clip().unwrap();
+            assert_eq!(restored_clip.id(), template.id());
+            assert_eq!(
+                restored.base().instance_class(),
+                class.inner_class_definition()
+            );
+            assert_eq!(restored_clip.avm2_class(), Some(class));
+        });
     }
 
     #[cfg(feature = "serde")]

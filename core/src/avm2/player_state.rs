@@ -21,8 +21,9 @@ use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
 use crate::avm2::value::Avm2ValueSnapshot;
 use crate::avm2::vector::VectorStorage;
+use crate::character::Character;
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, LoaderDisplay, TDisplayObject as _};
+use crate::display_object::{DisplayObject, LoaderDisplay, MovieClip, TDisplayObject as _};
 use crate::loader::ContentType;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateHeader,
@@ -1535,7 +1536,10 @@ struct LoaderInfoNodeCodec<'gc> {
 
 struct MovieClipStageObjectNodeCodec<'gc> {
     class: ClassObject<'gc>,
+    classes: HashMap<ClassSnapshotKey, ClassObject<'gc>>,
     movies: Vec<SwfMovie<'gc>>,
+    character_movie_clips: HashMap<(usize, u16), MovieClip<'gc>>,
+    schema_version: u16,
 }
 
 fn snapshot_movie_clip_stage_object<'gc>(
@@ -1546,13 +1550,22 @@ fn snapshot_movie_clip_stage_object<'gc>(
     let DisplayObject::MovieClip(movie_clip) = stage_object.display_object() else {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     };
-    let class = context.avm2.classes().movieclip;
+    let builtin_class = context.avm2.classes().movieclip;
     let base = stage_object.base();
-    if base.instance_class() != class.inner_class_definition()
-        || !base
-            .proto()
-            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
-        || movie_clip.id() != 0
+    let character_id = movie_clip.id();
+    let instance_class = base.instance_class();
+    let is_builtin_class = instance_class == builtin_class.inner_class_definition();
+    if !instance_class.has_class_in_chain(context.avm2.classes().movieclip.inner_class_definition())
+        || !instance_class.class_object().is_some_and(|class_object| {
+            base.proto()
+                .is_some_and(|prototype| Object::ptr_eq(prototype, class_object.prototype()))
+        })
+        || (character_id != 0
+            && !context
+                .library
+                .library_for_movie(movie_clip.movie())
+                .and_then(|library| library.character_by_id(character_id))
+                .is_some_and(|character| matches!(character, Character::MovieClip(_))))
     {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
@@ -1568,6 +1581,31 @@ fn snapshot_movie_clip_stage_object<'gc>(
     }
 
     let mut strong_refs = Vec::new();
+    let class_descriptor = if is_builtin_class {
+        serde_json::json!({"kind":"builtin"})
+    } else {
+        let class_object = instance_class
+            .class_object()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let class_index = instance_class
+            .abc_class_index()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let unit = instance_class
+            .translation_unit()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let unit_id = context
+            .avm2
+            .translation_unit_id(context.gc_context, unit)
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let class_node = snapshot_object_root(class_object.into(), context, graph)?;
+        strong_refs.push(class_node);
+        serde_json::json!({
+            "kind":"abc",
+            "unit_id":unit_id,
+            "class_index":class_index,
+            "node_id":class_node.get(),
+        })
+    };
     let mut properties = Vec::new();
     for (key, property) in ScriptObjectWrapper(stage_object.gc_base()).values().iter() {
         let key = match key {
@@ -1635,7 +1673,11 @@ fn snapshot_movie_clip_stage_object<'gc>(
         id,
         serde_json::json!({
             "kind":"movie_clip_stage_object",
+            "class":class_descriptor,
             "movie_data":movie_data.get(),
+            "character_id":character_id,
+            "current_frame":movie_clip.current_frame(),
+            "tag_stream_position":movie_clip.tag_stream_position(),
             "playing":movie_clip.playing(),
             "properties":properties,
             "slots":slots,
@@ -2172,8 +2214,32 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
             .movies
             .get(movie_id)
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-        let display = crate::display_object::MovieClip::new(movie, mc);
-        let stage_object = StageObject::for_display_object(mc, display.into(), self.class);
+        let class = match payload["class"]["kind"].as_str() {
+            None | Some("builtin") if self.schema_version < 14 => self.class,
+            Some("builtin") => self.class,
+            Some("abc") => *self
+                .classes
+                .get(&class_key_from_json(&payload["class"])?)
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        let character_id = payload["character_id"]
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok())
+            .unwrap_or(0);
+        let display = if character_id == 0 {
+            MovieClip::new(movie, mc)
+        } else {
+            self.character_movie_clips
+                .get(&(movie_id, character_id))
+                .copied()
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?
+                .instantiate(mc)
+        };
+        if class != self.class {
+            display.set_avm2_class(mc, Some(class));
+        }
+        let stage_object = StageObject::for_display_object(mc, display.into(), class);
         Ok(Gc::erase(stage_object.0))
     }
 
@@ -2192,21 +2258,53 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
         }
         // SAFETY: this codec allocates StageObject shells for MovieClip children.
         let stage_object = unsafe { StageObject(Gc::cast(shell)) };
-        if stage_object.base().instance_class() != self.class.inner_class_definition()
-            || !matches!(stage_object.display_object(), DisplayObject::MovieClip(_))
-        {
+        if !matches!(stage_object.display_object(), DisplayObject::MovieClip(_)) {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
         let DisplayObject::MovieClip(movie_clip) = stage_object.display_object() else {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         };
+        let mut expected_refs = Vec::new();
+        let base_class = if self.schema_version >= 14 {
+            match record.payload["class"]["kind"].as_str() {
+                Some("builtin") => self.class,
+                Some("abc") => {
+                    let key = class_key_from_json(&record.payload["class"])?;
+                    let node_id = record.payload["class"]["node_id"]
+                        .as_u64()
+                        .and_then(|id| u32::try_from(id).ok())
+                        .and_then(NodeId::from_u32)
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                    expected_refs.push(node_id);
+                    let class_object = Avm2ObjectNodeCodec::object_from_graph(graph, node_id)?
+                        .as_class_object()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                    if self.classes.get(&key) != Some(&class_object) {
+                        return Err(PlayerStateRestoreError::InvalidNodeData);
+                    }
+                    class_object
+                }
+                _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+            }
+        } else {
+            self.class
+        };
+        if stage_object.base().instance_class() != base_class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
         movie_clip.restore_playing_state(
             record.payload["playing"]
                 .as_bool()
                 .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
         );
+        let current_frame = record.payload["current_frame"]
+            .as_u64()
+            .and_then(|frame| u16::try_from(frame).ok())
+            .unwrap_or(0);
+        let tag_stream_position = record.payload["tag_stream_position"].as_u64().unwrap_or(0);
+        movie_clip.set_current_frame(current_frame);
+        movie_clip.set_tag_stream_position(tag_stream_position);
         let base = stage_object.gc_base();
-        let mut expected_refs = Vec::new();
         restore_script_properties(
             mc,
             base,
@@ -2235,9 +2333,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
                 mc,
             );
         }
-        let children = record.payload["children"]
-            .as_array()
-            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let children = record.payload["children"].as_array();
+        if self.schema_version >= 14 && children.is_none() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let children = children.map_or(&[][..], Vec::as_slice);
         if children
             .iter()
             .any(|child| child["display_kind"].as_str().is_none())
@@ -4082,11 +4182,19 @@ pub(crate) fn player_state_node_codecs<'gc>(
     let object_class = context.avm2.classes().object;
     let array_class = context.avm2.classes().array;
     let function_class = context.avm2.classes().function;
+    let loaded_movies = context.library.known_movies().collect::<Vec<_>>();
     let movies = archive
         .swf_movies
         .iter()
         .cloned()
         .map(|snapshot| {
+            if let Some(movie) = loaded_movies.iter().copied().find(|movie| {
+                movie
+                    .snapshot()
+                    .is_ok_and(|loaded_snapshot| loaded_snapshot == snapshot)
+            }) {
+                return Ok(movie);
+            }
             let data = SwfMovieData::from_snapshot(snapshot)
                 .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
             Ok(SwfMovie::new(context.gc_context, data))
@@ -4175,6 +4283,38 @@ pub(crate) fn player_state_node_codecs<'gc>(
                 .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
             scripts.insert(key, script);
         }
+    }
+
+    let mut character_movie_clips = HashMap::new();
+    for record in archive
+        .nodes
+        .iter()
+        .filter(|node| node.type_tag == MOVIE_CLIP_STAGE_OBJECT_TYPE_TAG)
+    {
+        let movie_id = record.payload["movie_data"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let character_id = record.payload["character_id"]
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok())
+            .unwrap_or(0);
+        if character_id == 0 {
+            continue;
+        }
+        let movie = *movies
+            .get(movie_id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let template = context
+            .library
+            .library_for_movie(movie)
+            .and_then(|library| library.character_by_id(character_id))
+            .and_then(|character| match character {
+                Character::MovieClip(movie_clip) => Some(movie_clip),
+                _ => None,
+            })
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        character_movie_clips.insert((movie_id, character_id), template);
     }
 
     let domain_records = context.avm2.snapshot_domain_registry(context.gc_context);
@@ -4293,7 +4433,10 @@ pub(crate) fn player_state_node_codecs<'gc>(
         }),
         Box::new(MovieClipStageObjectNodeCodec {
             class: context.avm2.classes().movieclip,
+            classes: custom_classes.clone(),
             movies: movies.clone(),
+            character_movie_clips,
+            schema_version: archive.version,
         }),
         Box::new(LoaderInfoNodeCodec {
             class: context.avm2.classes().loaderinfo,
