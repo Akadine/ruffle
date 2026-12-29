@@ -24,7 +24,7 @@ use crate::avm2::vector::VectorStorage;
 use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::{
-    DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _,
+    Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _,
 };
 use crate::html::{TextDisplay, TextFormat};
 use crate::loader::ContentType;
@@ -1554,6 +1554,7 @@ struct MovieClipStageObjectNodeCodec<'gc> {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum CharacterStageKind {
+    Bitmap,
     Graphic,
     MorphShape,
     Text,
@@ -1563,6 +1564,7 @@ enum CharacterStageKind {
 impl CharacterStageKind {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Bitmap => "bitmap",
             Self::Graphic => "graphic",
             Self::MorphShape => "morph_shape",
             Self::Text => "text",
@@ -1572,6 +1574,7 @@ impl CharacterStageKind {
 
     fn from_str(value: &str) -> Option<Self> {
         match value {
+            "bitmap" => Some(Self::Bitmap),
             "graphic" => Some(Self::Graphic),
             "morph_shape" => Some(Self::MorphShape),
             "text" => Some(Self::Text),
@@ -1579,6 +1582,74 @@ impl CharacterStageKind {
             _ => None,
         }
     }
+}
+
+fn bitmap_snapshot_is_supported(
+    bitmap: Bitmap<'_>,
+    character: &crate::character::BitmapCharacter<'_>,
+    renderer: &mut dyn ruffle_render::backend::RenderBackend,
+) -> bool {
+    let bitmap_data = bitmap.bitmap_data();
+    if bitmap_data.disposed() {
+        return false;
+    }
+    let Ok(source_bitmap) = character.compressed().decode() else {
+        return false;
+    };
+    if bitmap_data.width() != source_bitmap.width()
+        || bitmap_data.height() != source_bitmap.height()
+        || bitmap_data.transparency()
+            != matches!(
+                source_bitmap.format(),
+                ruffle_render::bitmap::BitmapFormat::Rgba
+            )
+    {
+        return false;
+    }
+    bitmap_data
+        .read_area(
+            ruffle_render::bitmap::PixelRegion::for_whole_size(
+                bitmap_data.width(),
+                bitmap_data.height(),
+            ),
+            renderer,
+        )
+        .pixels()
+        .iter()
+        .copied()
+        .eq(source_bitmap
+            .as_colors()
+            .map(crate::bitmap::bitmap_data::Color::from))
+}
+
+fn snapshot_bitmap_runtime_state(bitmap: Bitmap<'_>) -> serde_json::Value {
+    let pixel_snapping = match bitmap.pixel_snapping() {
+        ruffle_render::bitmap::PixelSnapping::Always => "always",
+        ruffle_render::bitmap::PixelSnapping::Auto => "auto",
+        ruffle_render::bitmap::PixelSnapping::Never => "never",
+    };
+    serde_json::json!({
+        "smoothing":bitmap.smoothing(),
+        "pixel_snapping":pixel_snapping,
+    })
+}
+
+fn restore_bitmap_runtime_state(
+    value: &serde_json::Value,
+) -> Option<(bool, ruffle_render::bitmap::PixelSnapping)> {
+    Some((
+        value["smoothing"].as_bool()?,
+        match value["pixel_snapping"].as_str()? {
+            "always" => ruffle_render::bitmap::PixelSnapping::Always,
+            "auto" => ruffle_render::bitmap::PixelSnapping::Auto,
+            "never" => ruffle_render::bitmap::PixelSnapping::Never,
+            _ => return None,
+        },
+    ))
+}
+
+pub(crate) fn validate_bitmap_runtime_state(value: &serde_json::Value) -> bool {
+    value.is_object() && restore_bitmap_runtime_state(value).is_some()
 }
 
 fn snapshot_text_format(format: &TextFormat) -> serde_json::Value {
@@ -1908,10 +1979,17 @@ pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> boo
         && format_state_valid
 }
 
+#[derive(Clone, Copy)]
+enum CharacterStageTemplate<'gc> {
+    Display(DisplayObject<'gc>),
+    Bitmap(Gc<'gc, crate::character::BitmapCharacter<'gc>>),
+}
+
 struct CharacterStageObjectNodeCodec<'gc> {
     classes: HashMap<ClassSnapshotKey, ClassObject<'gc>>,
     movies: Vec<SwfMovie<'gc>>,
-    characters: HashMap<(usize, u16, CharacterStageKind), DisplayObject<'gc>>,
+    characters: HashMap<(usize, u16, CharacterStageKind), CharacterStageTemplate<'gc>>,
+    bitmap_class: ClassObject<'gc>,
     shape_class: ClassObject<'gc>,
     morph_shape_class: ClassObject<'gc>,
     textfield_class: ClassObject<'gc>,
@@ -2024,6 +2102,7 @@ fn snapshot_movie_clip_stage_object<'gc>(
         let display_kind = match child {
             DisplayObject::LoaderDisplay(_) => "loader_display",
             DisplayObject::MovieClip(_) => "movie_clip",
+            DisplayObject::Bitmap(_) => "bitmap",
             DisplayObject::Graphic(_) => "graphic",
             DisplayObject::MorphShape(_) => "morph_shape",
             DisplayObject::Text(_) => "text",
@@ -2075,6 +2154,12 @@ fn snapshot_character_stage_object<'gc>(
 ) -> Result<NodeId, PlayerStateGraphError> {
     let display = stage_object.display_object();
     let (kind, character_id, builtin_class, is_supported_character) = match display {
+        DisplayObject::Bitmap(bitmap) => (
+            CharacterStageKind::Bitmap,
+            bitmap.id(),
+            context.avm2.classes().bitmap,
+            true,
+        ),
         DisplayObject::Graphic(graphic) => (
             CharacterStageKind::Graphic,
             graphic.id(),
@@ -2109,17 +2194,28 @@ fn snapshot_character_stage_object<'gc>(
         .library_for_movie(display.movie())
         .and_then(|library| library.character_by_id(character_id))
         .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
-    let edit_text_state = match (kind, display, character) {
+    let (edit_text_state, bitmap_state) = match (kind, display, character) {
         (CharacterStageKind::Graphic, _, Character::Graphic(_))
         | (CharacterStageKind::MorphShape, _, Character::MorphShape(_))
-        | (CharacterStageKind::Text, _, Character::Text(_)) => serde_json::Value::Null,
+        | (CharacterStageKind::Text, _, Character::Text(_)) => {
+            (serde_json::Value::Null, serde_json::Value::Null)
+        }
+        (
+            CharacterStageKind::Bitmap,
+            DisplayObject::Bitmap(bitmap),
+            Character::Bitmap(bitmap_character),
+        ) if bitmap_snapshot_is_supported(bitmap, &bitmap_character, context.renderer) => (
+            serde_json::Value::Null,
+            snapshot_bitmap_runtime_state(bitmap),
+        ),
         (
             CharacterStageKind::EditText,
             DisplayObject::EditText(edit_text),
             Character::EditText(_),
-        ) if edit_text_snapshot_is_supported(edit_text) => {
-            snapshot_edit_text_runtime_state(edit_text)
-        }
+        ) if edit_text_snapshot_is_supported(edit_text) => (
+            snapshot_edit_text_runtime_state(edit_text),
+            serde_json::Value::Null,
+        ),
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
     let base = stage_object.base();
@@ -2216,6 +2312,7 @@ fn snapshot_character_stage_object<'gc>(
             "character_id":character_id,
             "class":class_descriptor,
             "edit_text_state":edit_text_state,
+            "bitmap_state":bitmap_state,
             "properties":properties,
             "slots":slots,
         }),
@@ -2230,9 +2327,20 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
     stage_object: StageObject<'gc>,
     payload: &serde_json::Value,
 ) -> Result<(), PlayerStateRestoreError> {
-    if payload["kind"].as_str() != Some("character_stage_object")
-        || payload["display_kind"].as_str() != Some("edit_text")
-    {
+    if payload["kind"].as_str() != Some("character_stage_object") {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    if payload["display_kind"].as_str() == Some("bitmap") {
+        let DisplayObject::Bitmap(bitmap) = stage_object.display_object() else {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        };
+        let (smoothing, pixel_snapping) = restore_bitmap_runtime_state(&payload["bitmap_state"])
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        bitmap.set_smoothing(smoothing);
+        bitmap.set_pixel_snapping(pixel_snapping);
+        return Ok(());
+    }
+    if payload["display_kind"].as_str() != Some("edit_text") {
         return Err(PlayerStateRestoreError::InvalidNodeData);
     }
     let DisplayObject::EditText(edit_text) = stage_object.display_object() else {
@@ -2460,6 +2568,7 @@ pub(crate) fn validate_display_child_records(
                 Some(
                     "loader_display"
                         | "movie_clip"
+                        | "bitmap"
                         | "graphic"
                         | "morph_shape"
                         | "text"
@@ -2601,6 +2710,7 @@ fn snapshot_loader_stage_object<'gc>(
             let display_kind = match child {
                 DisplayObject::LoaderDisplay(_) => "loader_display",
                 DisplayObject::MovieClip(_) => "movie_clip",
+                DisplayObject::Bitmap(_) => "bitmap",
                 _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
             };
             let child_stage_object = child
@@ -2866,6 +2976,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderStageObjectNodeCodec<'gc> {
                     Some("movie_clip") => {
                         matches!(child.display_object(), DisplayObject::MovieClip(_))
                     }
+                    Some("bitmap") => {
+                        matches!(child.display_object(), DisplayObject::Bitmap(_))
+                    }
                     _ => false,
                 };
                 if !kind_matches {
@@ -3056,6 +3169,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
                 Some("movie_clip") => {
                     matches!(child_stage.display_object(), DisplayObject::MovieClip(_))
                 }
+                Some("bitmap") => {
+                    matches!(child_stage.display_object(), DisplayObject::Bitmap(_))
+                }
                 Some("graphic") => {
                     matches!(child_stage.display_object(), DisplayObject::Graphic(_))
                 }
@@ -3104,6 +3220,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
         if (kind == CharacterStageKind::EditText
             && !validate_edit_text_runtime_state(&payload["edit_text_state"]))
             || (kind != CharacterStageKind::EditText && !payload["edit_text_state"].is_null())
+            || (kind == CharacterStageKind::Bitmap
+                && !validate_bitmap_runtime_state(&payload["bitmap_state"]))
+            || (kind != CharacterStageKind::Bitmap && !payload["bitmap_state"].is_null())
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -3117,6 +3236,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             .filter(|id| *id != 0)
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         let builtin_class = match kind {
+            CharacterStageKind::Bitmap => self.bitmap_class,
             CharacterStageKind::Graphic => self.shape_class,
             CharacterStageKind::MorphShape => self.morph_shape_class,
             CharacterStageKind::Text | CharacterStageKind::EditText => self.textfield_class,
@@ -3129,15 +3249,36 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
                 .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
-        let display = *self
+        let template = *self
             .characters
             .get(&(movie_id, character_id, kind))
             .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-        let display = match display {
-            DisplayObject::Graphic(graphic) => graphic.instantiate(mc).into(),
-            DisplayObject::MorphShape(morph_shape) => morph_shape.instantiate(mc).into(),
-            DisplayObject::Text(text) => text.instantiate(mc).into(),
-            DisplayObject::EditText(edit_text) => edit_text.instantiate(mc).into(),
+        let display = match template {
+            CharacterStageTemplate::Bitmap(bitmap_character) => {
+                let movie = *self
+                    .movies
+                    .get(movie_id)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let decoded = bitmap_character
+                    .compressed()
+                    .decode()
+                    .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                let bitmap = Bitmap::new(mc, character_id, decoded, movie);
+                bitmap.set_avm2_bitmapdata_class(mc, bitmap_character.avm2_class());
+                DisplayObject::Bitmap(bitmap)
+            }
+            CharacterStageTemplate::Display(DisplayObject::Graphic(graphic)) => {
+                graphic.instantiate(mc).into()
+            }
+            CharacterStageTemplate::Display(DisplayObject::MorphShape(morph_shape)) => {
+                morph_shape.instantiate(mc).into()
+            }
+            CharacterStageTemplate::Display(DisplayObject::Text(text)) => {
+                text.instantiate(mc).into()
+            }
+            CharacterStageTemplate::Display(DisplayObject::EditText(edit_text)) => {
+                edit_text.instantiate(mc).into()
+            }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         if let DisplayObject::Graphic(graphic) = display {
@@ -3171,7 +3312,8 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
         let stage_object = unsafe { StageObject(Gc::cast(shell)) };
         let display_matches = matches!(
             (kind, stage_object.display_object()),
-            (CharacterStageKind::Graphic, DisplayObject::Graphic(_))
+            (CharacterStageKind::Bitmap, DisplayObject::Bitmap(_))
+                | (CharacterStageKind::Graphic, DisplayObject::Graphic(_))
                 | (CharacterStageKind::MorphShape, DisplayObject::MorphShape(_))
                 | (CharacterStageKind::Text, DisplayObject::Text(_))
                 | (CharacterStageKind::EditText, DisplayObject::EditText(_))
@@ -3180,6 +3322,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
         let builtin_class = match kind {
+            CharacterStageKind::Bitmap => self.bitmap_class,
             CharacterStageKind::Graphic => self.shape_class,
             CharacterStageKind::MorphShape => self.morph_shape_class,
             CharacterStageKind::Text | CharacterStageKind::EditText => self.textfield_class,
@@ -5212,13 +5355,20 @@ pub(crate) fn player_state_node_codecs<'gc>(
             .library_for_movie(movie)
             .and_then(|library| library.character_by_id(character_id))
             .and_then(|character| match (kind, character) {
-                (CharacterStageKind::Graphic, Character::Graphic(graphic)) => Some(graphic.into()),
-                (CharacterStageKind::MorphShape, Character::MorphShape(morph_shape)) => {
-                    Some(morph_shape.into())
+                (CharacterStageKind::Bitmap, Character::Bitmap(bitmap)) => {
+                    Some(CharacterStageTemplate::Bitmap(bitmap))
                 }
-                (CharacterStageKind::Text, Character::Text(text)) => Some(text.into()),
+                (CharacterStageKind::Graphic, Character::Graphic(graphic)) => {
+                    Some(CharacterStageTemplate::Display(graphic.into()))
+                }
+                (CharacterStageKind::MorphShape, Character::MorphShape(morph_shape)) => {
+                    Some(CharacterStageTemplate::Display(morph_shape.into()))
+                }
+                (CharacterStageKind::Text, Character::Text(text)) => {
+                    Some(CharacterStageTemplate::Display(text.into()))
+                }
                 (CharacterStageKind::EditText, Character::EditText(edit_text)) => {
-                    Some(edit_text.into())
+                    Some(CharacterStageTemplate::Display(edit_text.into()))
                 }
                 _ => None,
             })
@@ -5351,6 +5501,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
             classes: custom_classes.clone(),
             movies: movies.clone(),
             characters: character_stage_objects,
+            bitmap_class: context.avm2.classes().bitmap,
             shape_class: context.avm2.classes().shape,
             morph_shape_class: context.avm2.classes().morphshape,
             textfield_class: context.avm2.classes().textfield,
@@ -5400,7 +5551,8 @@ pub(crate) fn snapshot_object_root<'gc>(
         return match loader.display_object() {
             DisplayObject::LoaderDisplay(_) => snapshot_loader_stage_object(loader, context, graph),
             DisplayObject::MovieClip(_) => snapshot_movie_clip_stage_object(loader, context, graph),
-            DisplayObject::Graphic(_)
+            DisplayObject::Bitmap(_)
+            | DisplayObject::Graphic(_)
             | DisplayObject::MorphShape(_)
             | DisplayObject::Text(_)
             | DisplayObject::EditText(_) => snapshot_character_stage_object(loader, context, graph),
