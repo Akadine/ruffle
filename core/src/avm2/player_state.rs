@@ -1553,7 +1553,6 @@ fn snapshot_movie_clip_stage_object<'gc>(
             .proto()
             .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
         || movie_clip.id() != 0
-        || movie_clip.iter_render_list().next().is_some()
     {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
@@ -1607,6 +1606,31 @@ fn snapshot_movie_clip_stage_object<'gc>(
         }));
     }
 
+    let mut children = Vec::new();
+    for child in movie_clip.iter_render_list() {
+        let display_kind = match child {
+            DisplayObject::LoaderDisplay(_) => "loader_display",
+            DisplayObject::MovieClip(_) => "movie_clip",
+            _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let child_stage = child
+            .object2()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let child_node = snapshot_object_root(child_stage.into(), context, graph)?;
+        strong_refs.push(child_node);
+        let matrix = child.base().matrix();
+        let color = child.base().color_transform();
+        children.push(serde_json::json!({
+            "node_id":child_node.get(),
+            "display_kind":display_kind,
+            "depth":child.depth(),
+            "name":child.name().map(|name| SnapshotString::from_wstr(name.as_wstr()).to_json_value()),
+            "visible":child.visible(),
+            "matrix":[matrix.a,matrix.b,matrix.c,matrix.d,matrix.tx.get(),matrix.ty.get()],
+            "color_transform":[color.r_multiply.get(),color.g_multiply.get(),color.b_multiply.get(),color.a_multiply.get(),color.r_add,color.g_add,color.b_add,color.a_add],
+        }));
+    }
+
     graph.complete_node(
         id,
         serde_json::json!({
@@ -1615,6 +1639,7 @@ fn snapshot_movie_clip_stage_object<'gc>(
             "playing":movie_clip.playing(),
             "properties":properties,
             "slots":slots,
+            "children":children,
         }),
         strong_refs,
         Vec::new(),
@@ -1687,46 +1712,53 @@ pub(crate) fn validate_loader_content_root_payload(
         }
     }
     if let Some(children) = child_records {
-        for child in children {
-            let node_id = child["node_id"]
-                .as_u64()
-                .and_then(|id| u32::try_from(id).ok())
-                .and_then(NodeId::from_u32);
-            let matrix = child["matrix"].as_array();
-            let color = child["color_transform"].as_array();
-            if node_id.is_none()
-                || !matches!(
-                    child["display_kind"].as_str().or(Some("loader_display")),
-                    Some("loader_display" | "movie_clip")
-                )
-                || child["depth"]
-                    .as_i64()
-                    .is_none_or(|depth| i32::try_from(depth).is_err())
-                || child["visible"].as_bool().is_none()
-                || (!child["name"].is_null()
-                    && SnapshotString::from_json_value(&child["name"]).is_none())
-                || matrix.is_none_or(|matrix| {
-                    matrix.len() != 6
-                        || matrix[..4]
-                            .iter()
-                            .any(|value| value.as_f64().is_none_or(|value| !value.is_finite()))
-                        || matrix[4..].iter().any(|value| {
-                            value
-                                .as_i64()
-                                .is_none_or(|value| i32::try_from(value).is_err())
-                        })
-                })
-                || color.is_none_or(|color| {
-                    color.len() != 8
-                        || color.iter().any(|value| {
-                            value
-                                .as_i64()
-                                .is_none_or(|value| i16::try_from(value).is_err())
-                        })
-                })
-            {
-                return Err(PlayerStateRestoreError::InvalidNodeData);
-            }
+        validate_display_child_records(children)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_display_child_records(
+    children: &[serde_json::Value],
+) -> Result<(), PlayerStateRestoreError> {
+    for child in children {
+        let node_id = child["node_id"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32);
+        let matrix = child["matrix"].as_array();
+        let color = child["color_transform"].as_array();
+        if node_id.is_none()
+            || !matches!(
+                child["display_kind"].as_str().or(Some("loader_display")),
+                Some("loader_display" | "movie_clip")
+            )
+            || child["depth"]
+                .as_i64()
+                .is_none_or(|depth| i32::try_from(depth).is_err())
+            || child["visible"].as_bool().is_none()
+            || (!child["name"].is_null()
+                && SnapshotString::from_json_value(&child["name"]).is_none())
+            || matrix.is_none_or(|matrix| {
+                matrix.len() != 6
+                    || matrix[..4]
+                        .iter()
+                        .any(|value| value.as_f64().is_none_or(|value| !value.is_finite()))
+                    || matrix[4..].iter().any(|value| {
+                        value
+                            .as_i64()
+                            .is_none_or(|value| i32::try_from(value).is_err())
+                    })
+            })
+            || color.is_none_or(|color| {
+                color.len() != 8
+                    || color.iter().any(|value| {
+                        value
+                            .as_i64()
+                            .is_none_or(|value| i16::try_from(value).is_err())
+                    })
+            })
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
         }
     }
     Ok(())
@@ -2202,6 +2234,42 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
                 value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
                 mc,
             );
+        }
+        let children = record.payload["children"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if children
+            .iter()
+            .any(|child| child["display_kind"].as_str().is_none())
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        validate_display_child_records(children)?;
+        for child in children {
+            let child_id = child["node_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let child_stage = Avm2ObjectNodeCodec::object_from_graph(graph, child_id)?
+                .as_stage_object()
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            let kind_matches = match child["display_kind"].as_str().or(Some("loader_display")) {
+                Some("loader_display") => {
+                    matches!(
+                        child_stage.display_object(),
+                        DisplayObject::LoaderDisplay(_)
+                    )
+                }
+                Some("movie_clip") => {
+                    matches!(child_stage.display_object(), DisplayObject::MovieClip(_))
+                }
+                _ => false,
+            };
+            if !kind_matches {
+                return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+            }
+            expected_refs.push(child_id);
         }
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
