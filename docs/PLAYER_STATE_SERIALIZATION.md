@@ -1,12 +1,15 @@
 # Player runtime archive: Loader restore scope
 
-The full-runtime `PlayerStateArchive` is schema 19. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 20. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 Schema 13 archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
-Schema 18 archives remain accepted with static Bitmap state; schema 17 archives remain accepted with their default/per-range EditText format state, and schema 16 archives retain their earlier single-format EditText payloads.
+Schema 19 archives remain accepted with SWF-defined EditText variable paths;
+schema 18 archives retain static Bitmap state, schema 17 archives retain their
+default/per-range EditText format state, and schema 16 archives retain their
+earlier single-format EditText payloads.
 
 Completed LoadBytes roots support an empty current child tree or direct
 graph-backed AVM2 `LoaderDisplay`, character-backed Shape/MorphShape and static
@@ -21,9 +24,10 @@ and child display state are restored. Child records preserve node identity,
 depth, name, visibility, matrix, and color transform. Static character nodes
 resolve against target movie-library characters. Editable TextFields preserve
 plain/simple HTML text, common flags, colors, dimensions, scroll offsets,
-selection, default TextFormat, ordered per-range formatting, and SWF-defined
-variable paths. Restored variable-backed fields rebind after archived AVM1
-properties are restored. Runtime-reassigned variable paths, stylesheets, FTE,
+selection, default TextFormat, ordered per-range formatting, SWF-defined
+variable paths, and AVM2 StyleSheet rule state with graph identity. Restored
+variable-backed fields rebind after archived AVM1 properties are restored.
+Runtime-reassigned variable paths, AVM1/custom/dynamic StyleSheet objects, FTE,
 image spans, and dynamic Shape drawing remain fail-closed.
 LoaderDisplay nodes also carry a structural path so stage-anchored Loader
 instances can be reattached before AVM1 display-tree
@@ -32,8 +36,9 @@ rather than old-process display-object IDs.
 
 Missing script `ClassObject`s are rebuilt from their ABC definitions with
 traits/prototypes but without running class initializers; archived object and
-static properties are restored by the graph codec. Stylesheet/FTE TextFields,
-runtime-reassigned variable paths, dynamic Shape drawings, other unsupported
+static properties are restored by the graph codec. AVM1/custom/dynamic
+StyleSheet objects, FTE TextFields, runtime-reassigned variable paths, dynamic
+Shape drawings, other unsupported
 display classes, and late
 target-dependent failures remain fail-closed. The remaining work is broader display child coverage followed by transactional
 rollback for target-dependent graph or bootstrap failures.
@@ -54,8 +59,8 @@ The Bitmap cold test checks SWF-backed pixel data, smoothing, pixel snapping,
 visibility/name, and malformed pixel-snapping rejection.
 The EditText cold tests round-trip HTML mode, independently formatted ranges,
 default format, flags, dimensions, colors, selection, SWF-defined variable paths,
-and reject malformed format/binding data; schema-16 and schema-18 records remain
-readable.
+and linked AVM2 StyleSheet rules; malformed format/binding/StyleSheet payloads
+are rejected, and schema-16, schema-18, and schema-19 records remain readable.
 
 Focused validation:
 
@@ -68,5 +73,6 @@ cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_static_bitmap_character
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_edit_text_value
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_swf_bound_edit_text_variable
+cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font stylesheet_object_cold_restores_rule_state
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_empty_completed_load_bytes_root
 ```

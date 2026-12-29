@@ -2972,9 +2972,34 @@ impl Player {
                     };
                     let display_state_valid = match payload["display_kind"].as_str() {
                         Some("edit_text") if archive.version >= 16 => {
+                            let style_sheet_edge_valid = if archive.version < 20 {
+                                true
+                            } else {
+                                payload["edit_text_state"].get("style_sheet").is_some_and(
+                                    |style_sheet| {
+                                        if style_sheet.is_null() {
+                                            return true;
+                                        }
+                                        let Some(style_sheet_id) = style_sheet
+                                            .as_u64()
+                                            .and_then(|id| u32::try_from(id).ok())
+                                            .and_then(NodeId::from_u32)
+                                        else {
+                                            return false;
+                                        };
+                                        node.strong_refs.contains(&style_sheet_id)
+                                            && archive.nodes.iter().any(|candidate| {
+                                                candidate.id == style_sheet_id
+                                                    && candidate.type_tag
+                                                        == "ruffle.avm2.stylesheet_object.v1"
+                                            })
+                                    },
+                                )
+                            };
                             crate::avm2::player_state::validate_edit_text_runtime_state(
                                 &payload["edit_text_state"],
                             ) && payload["bitmap_state"].is_null()
+                                && style_sheet_edge_valid
                                 && (archive.version < 19
                                     || payload["edit_text_state"].get("variable").is_some())
                                 && (archive.version < 17
@@ -3003,6 +3028,17 @@ impl Player {
                         || payload["properties"].as_array().is_none()
                         || payload["slots"].as_array().is_none()
                         || !node.weak_refs.is_empty()
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                "ruffle.avm2.stylesheet_object.v1" => {
+                    if archive.version < 20
+                        || !crate::avm2::player_state::validate_style_sheet_object_edges(
+                            &node.payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
@@ -3377,6 +3413,7 @@ impl Player {
                         context,
                         stage_object,
                         &node.payload,
+                        &graph,
                     )?;
                 }
                 let mut pending_root_children = Vec::new();
@@ -5702,6 +5739,7 @@ mod player_state_tests {
                 context,
                 bitmap_stage,
                 &bitmap_node.payload,
+                &graph,
             )
             .unwrap();
             let restored_bitmap = match bitmap_stage.display_object() {
@@ -5926,6 +5964,7 @@ mod player_state_tests {
                 context,
                 restored_edit_text,
                 &edit_text_node.payload,
+                &graph,
             )
             .unwrap();
             let DisplayObject::EditText(restored_edit_text) = restored_edit_text.display_object()
@@ -5954,6 +5993,128 @@ mod player_state_tests {
             let selection = restored_edit_text.selection().unwrap();
             assert_eq!((selection.from(), selection.to()), (2, 5));
         });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn stylesheet_object_cold_restores_rule_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/edittext_stylesheet/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let cold_movie = movie.clone();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip().unwrap();
+            let root_object = root
+                .object2()
+                .expect("AVM2 stylesheet fixture should have a root StageObject");
+            let base = root_object.base();
+            let style_sheet = (0..base.vtable().slot_count())
+                .find_map(|slot| match base.get_slot(slot) {
+                    crate::avm2::Value::Object(object) => object.as_style_sheet(),
+                    _ => None,
+                })
+                .expect("fixture root should keep its StyleSheet in a class slot");
+            let selector = crate::string::WStr::from_units(b".classRed");
+            let mut format = crate::html::TextFormat::empty();
+            format.color = Some(swf::Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255,
+            });
+            style_sheet
+                .style_sheet()
+                .set_style(selector.to_owned(), format);
+            assert!(style_sheet.style_sheet().get_style(selector).is_some());
+
+            let mut builder = PlayerStateGraphBuilder::new("e".repeat(64), header);
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                style_sheet.into(),
+                context,
+                &mut builder,
+            )
+            .expect("StyleSheet runtime state should be serializable");
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            let sheet_record = archive
+                .nodes
+                .iter()
+                .find(|record| record.id == root_node)
+                .unwrap();
+            assert_eq!(sheet_record.type_tag, "ruffle.avm2.stylesheet_object.v1");
+            let mut malformed_sheet = sheet_record.payload.clone();
+            malformed_sheet["rules"][0]["selector"] =
+                serde_json::Value::Number(serde_json::Number::from(7));
+            assert!(
+                !crate::avm2::player_state::validate_style_sheet_object_state(&malformed_sheet)
+            );
+            assert!(
+                crate::avm2::player_state::validate_style_sheet_object_edges(
+                    &sheet_record.payload,
+                    &sheet_record.strong_refs,
+                    &sheet_record.weak_refs,
+                )
+            );
+            let mut malformed_edges = sheet_record.strong_refs.clone();
+            malformed_edges.push(NodeId::from_u32(u32::MAX).unwrap());
+            assert!(
+                !crate::avm2::player_state::validate_style_sheet_object_edges(
+                    &sheet_record.payload,
+                    &malformed_edges,
+                    &sheet_record.weak_refs,
+                )
+            );
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored = crate::avm2::player_state::restore_object_root(&graph, root_node)
+                .unwrap()
+                .as_style_sheet()
+                .expect("restored object should retain its StyleSheet class");
+            assert!(
+                restored
+                    .style_sheet()
+                    .get_style(crate::string::WStr::from_units(b".classRed"))
+                    .is_some()
+            );
+        });
+
+        let swf_hash = "e".repeat(64);
+        let archive = player
+            .snapshot_runtime_archive(&swf_hash)
+            .expect("full Player archive should include the root StyleSheet");
+        let cold_player = PlayerBuilder::new()
+            .with_movie(cold_movie)
+            .with_autoplay(false)
+            .build();
+        let mut cold_player = cold_player.lock().unwrap();
+        while !cold_player.preload(&mut ExecutionLimit::none()) {}
+        cold_player.set_is_playing(true);
+        cold_player.run_frame();
+        cold_player.set_is_playing(false);
+        cold_player
+            .restore_runtime_archive(&archive, &swf_hash)
+            .expect("full Player restore should validate StyleSheet graph edges");
     }
 
     #[cfg(feature = "serde")]
@@ -6038,6 +6199,22 @@ mod player_state_tests {
                 crate::string::WStr::from_units(b"checkpoint bound value"),
                 context,
             );
+            let style_sheet = crate::avm2::object::StyleSheetObject::snapshot_shell(
+                context.gc_context,
+                context.avm2.classes().stylesheet,
+            );
+            let mut style = crate::html::TextFormat::empty();
+            style.color = Some(swf::Color {
+                r: 20,
+                g: 40,
+                b: 60,
+                a: 255,
+            });
+            style_sheet.set_style(
+                crate::string::WStr::from_units(b".checkpoint").to_owned(),
+                style,
+            );
+            edit_text.set_style_sheet_avm2(context, Some(style_sheet));
             let edit_text_object = crate::avm2::object::StageObject::for_display_object(
                 context.gc_context,
                 edit_text.into(),
@@ -6128,6 +6305,7 @@ mod player_state_tests {
                     context,
                     restored_edit_text,
                     &mismatched_variable_payload,
+                    &graph,
                 ),
                 Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData)
             ));
@@ -6135,6 +6313,7 @@ mod player_state_tests {
                 context,
                 restored_edit_text,
                 &edit_text_node.payload,
+                &graph,
             )
             .unwrap();
             let DisplayObject::EditText(restored_edit_text) = restored_edit_text.display_object()
@@ -6145,9 +6324,25 @@ mod player_state_tests {
                 restored_edit_text.variable().unwrap().as_wstr(),
                 template.variable().unwrap().as_wstr()
             );
+            assert!(
+                restored_edit_text
+                    .style_sheet_avm2()
+                    .and_then(|style_sheet| style_sheet
+                        .style_sheet()
+                        .get_style(crate::string::WStr::from_units(b".checkpoint")))
+                    .is_some_and(|format| {
+                        format.color
+                            == Some(swf::Color {
+                                r: 20,
+                                g: 40,
+                                b: 60,
+                                a: 255,
+                            })
+                    })
+            );
             assert_eq!(
                 restored_edit_text.text().as_wstr(),
-                crate::string::WStr::from_units(b"checkpoint bound value")
+                crate::string::WStr::from_units(b"checkpoint bound value\r")
             );
         });
     }
