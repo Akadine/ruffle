@@ -540,6 +540,18 @@ fn restore_display_tree<'gc>(
                     let child_name = child
                         .name()
                         .map(|name| SnapshotString::from_wstr(name.as_wstr()));
+                    saved_parent_children.clone().find(|saved| {
+                        saved.depth == child_depth
+                            && saved.name == child_name
+                            && saved.avm1_object.is_none()
+                            && matches!(child, DisplayObject::LoaderDisplay(_))
+                            && child.object2().is_some()
+                    })
+                })
+                .or_else(|| {
+                    let child_name = child
+                        .name()
+                        .map(|name| SnapshotString::from_wstr(name.as_wstr()));
                     saved_parent_children.into_iter().find(|saved| {
                         saved.character_id == child_id
                             && (saved.pending_removal || child.avm1_pending_removal())
