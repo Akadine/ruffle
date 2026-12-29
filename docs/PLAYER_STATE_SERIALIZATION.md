@@ -1,12 +1,12 @@
 # Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 22. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 23. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
-Schema 21 archives remain accepted; schema 13 archives remain accepted; older MovieClip records default missing
+Schema 22 and earlier archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
-Schema 22 adds TextBlock and ContentElement graph nodes. TextBlock scalar state and its content edge restore in the allocation-then-link passes; TextElement text/null state, rotation, and ordered GroupElement children retain graph identity and cycles. These nodes use preloaded FTE playerglobal classes without running their initializers. TextBlock baseline-font descriptions, tab stops, justifiers, generated first lines, ContentElement formats/event mirrors, GraphicElement data, and dynamic own/slot state remain fail-closed.
+Schema 22 added TextBlock and ContentElement graph nodes. Schema 23 adds two-phase edges for TextBlock.firstLine and TextLine.textBlock/previousLine/nextLine, preserving connected sibling chains and graph identity across cold restore. TextBlock scalar state and its content edge restore in the allocation-then-link passes; TextElement text/null state, rotation, and ordered GroupElement children retain graph identity and cycles. These nodes use preloaded FTE playerglobal classes without running their initializers. TextBlock baseline-font descriptions, tab stops, justifiers, ElementFormat state, ContentElement event mirrors, GraphicElement data, dynamic own/slot state, and generated TextLine span formatting remain fail-closed.
 Schema 20 archives remain accepted with AVM2 StyleSheet rules/slots and EditText graph edges; schema 19 archives retain SWF-defined variable paths, schema 18 archives retain static Bitmap state, schema 17 archives retain default/per-range EditText formats, and schema 16 archives retain the earlier single-format payloads.
 
 Completed LoadBytes roots support an empty current child tree or direct
@@ -25,7 +25,7 @@ plain/simple HTML text, common flags, colors, dimensions, scroll offsets,
 selection, default TextFormat, ordered per-range formatting, SWF-defined and
 runtime-reassigned variable paths, and AVM2 StyleSheet rule state with graph identity. Restored
 variable-backed fields rebind after archived AVM1 properties are restored.
-AVM1/custom/dynamic StyleSheet objects, image spans, and dynamic Shape drawing remain fail-closed. Unparented detached default-transform TextLines with uniform fallback formatting use a dedicated two-phase node codec. Schema 22 adds TextBlock scalar state and ordered identity-preserving TextElement/GroupElement content graphs; baseline-font descriptions, tab stops, justifiers, generated first lines, ElementFormat/event-mirror state, GraphicElement data, dynamic own/slot state, and connected/sibling-linked or otherwise transformed FTE lines remain fail-closed.
+AVM1/custom/dynamic StyleSheet objects, image spans, and dynamic Shape drawing remain fail-closed. FTE TextLines use a dedicated two-phase node codec; detached lines and connected block/sibling links are supported when the fallback display/text state remains within the supported subset. Schema 22 adds TextBlock scalar state and ordered identity-preserving TextElement/GroupElement content graphs; baseline-font descriptions, tab stops, justifiers, ElementFormat/event-mirror state, GraphicElement data, dynamic own/slot state, generated TextLine span formatting, and otherwise transformed FTE lines remain fail-closed.
 LoaderDisplay nodes also carry a structural path so stage-anchored Loader
 instances can be reattached before AVM1 display-tree
 rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name
@@ -55,7 +55,7 @@ The Bitmap cold test checks SWF-backed pixel data, smoothing, pixel snapping,
 visibility/name, and malformed pixel-snapping rejection.
 The EditText cold tests round-trip HTML mode, independently formatted ranges,
 default format, flags, dimensions, colors, selection, SWF-defined variable paths,
-runtime-reassigned variable paths, linked AVM2 StyleSheet rules, detached FTE TextLine fallback state, and TextBlock → GroupElement → TextElement content trees; malformed format/binding/StyleSheet/TextLine/FTE payloads are rejected, and schema-16, schema-18, schema-19, schema-20, and schema-21 records remain readable.
+runtime-reassigned variable paths, linked AVM2 StyleSheet rules, detached FTE TextLine fallback state, TextBlock → GroupElement → TextElement content trees, and connected two-line TextBlock/TextLine sibling graphs; malformed format/binding/StyleSheet/TextLine/FTE payloads are rejected, and schema-16, schema-18, schema-19, schema-20, schema-21, and schema-22 records remain readable.
 
 Saving has a fast two-phase boundary. Capture walks the GC arena and builds
 portable typed-node records with stable IDs while the Player is paused at an

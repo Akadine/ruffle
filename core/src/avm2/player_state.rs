@@ -2071,6 +2071,11 @@ pub(crate) fn validate_style_sheet_object_edges(
 }
 
 pub(crate) fn validate_text_line_stage_object_state(payload: &serde_json::Value) -> bool {
+    let optional_node_id_is_valid = |key: &str| {
+        payload.get(key).is_none_or(|value| {
+            value.is_null() || value.as_u64().is_some_and(|id| u32::try_from(id).is_ok())
+        })
+    };
     let validity = match payload["validity"]["kind"].as_str() {
         Some("valid" | "invalid" | "static" | "possibly_invalid") => true,
         Some("user_invalid") => {
@@ -2080,6 +2085,9 @@ pub(crate) fn validate_text_line_stage_object_state(payload: &serde_json::Value)
     };
     payload["kind"].as_str() == Some("text_line_stage_object")
         && payload["movie_data"].as_u64().is_some()
+        && ["text_block", "previous_line", "next_line"]
+            .iter()
+            .all(|key| optional_node_id_is_valid(key))
         && validity
         && payload["hide_block_from_script"].as_bool().is_some()
         && payload["specified_width"]
@@ -2117,16 +2125,27 @@ pub(crate) fn validate_text_line_stage_object_edges(
     if !weak_refs.is_empty() || !validate_text_line_stage_object_state(payload) {
         return false;
     }
-    let expected_refs = payload["slots"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|slot| Avm2ValueSnapshot::from_json_value(&slot["value"]).ok())
-        .filter_map(|value| match value {
-            Avm2ValueSnapshot::Object(id) => Some(id),
-            _ => None,
+    let mut expected_refs = ["text_block", "previous_line", "next_line"]
+        .iter()
+        .filter_map(|key| {
+            payload[*key]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
         })
         .collect::<Vec<_>>();
+    expected_refs.extend(
+        payload["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|slot| Avm2ValueSnapshot::from_json_value(&slot["value"]).ok())
+            .filter_map(|value| match value {
+                Avm2ValueSnapshot::Object(id) => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+    );
     expected_refs == strong_refs
 }
 
@@ -2181,6 +2200,12 @@ pub(crate) fn validate_text_block_object_state(payload: &serde_json::Value) -> b
             .as_str()
             .and_then(parse_text_line_creation_result)
             .is_some();
+    let first_line_valid = payload.get("first_line").is_none_or(|first_line| {
+        first_line.is_null()
+            || first_line
+                .as_u64()
+                .is_some_and(|id| u32::try_from(id).is_ok())
+    });
     payload["kind"].as_str() == Some("text_block_object")
         && [
             "apply_non_linear_font_scaling",
@@ -2209,6 +2234,7 @@ pub(crate) fn validate_text_block_object_state(payload: &serde_json::Value) -> b
             .and_then(parse_text_rotation)
             .is_some()
         && content_valid
+        && first_line_valid
         && creation_result_valid
 }
 
@@ -2220,12 +2246,18 @@ pub(crate) fn validate_text_block_object_edges(
     if !weak_refs.is_empty() || !validate_text_block_object_state(payload) {
         return false;
     }
-    let expected_refs = payload["content"]
+    let mut expected_refs = payload["content"]
         .as_u64()
         .and_then(|id| u32::try_from(id).ok())
         .and_then(NodeId::from_u32)
         .into_iter()
         .collect::<Vec<_>>();
+    expected_refs.extend(
+        payload["first_line"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32),
+    );
     expected_refs == strong_refs
 }
 
@@ -5021,7 +5053,15 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextLineStageObjectNodeCodec<'gc> {
         if slots.len() != base.vtable().slot_count() {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
-        let mut expected_refs = Vec::new();
+        let mut expected_refs = ["text_block", "previous_line", "next_line"]
+            .iter()
+            .filter_map(|key| {
+                record.payload[*key]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+            })
+            .collect::<Vec<_>>();
         for (index, slot) in slots.iter().enumerate() {
             if slot["index"].as_u64() != Some(index as u64) {
                 return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -5039,6 +5079,37 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextLineStageObjectNodeCodec<'gc> {
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
+        let restore_optional_object = |key: &str| {
+            record.payload[key]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+                .transpose()
+        };
+        let text_block = restore_optional_object("text_block")?
+            .map(|object| {
+                object
+                    .as_text_block_object()
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+            })
+            .transpose()?;
+        let previous_line = restore_optional_object("previous_line")?
+            .map(|object| {
+                object
+                    .as_stage_object()
+                    .and_then(|stage| stage.display_object().as_text_line())
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+            })
+            .transpose()?;
+        let next_line = restore_optional_object("next_line")?
+            .map(|object| {
+                object
+                    .as_stage_object()
+                    .and_then(|stage| stage.display_object().as_text_line())
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+            })
+            .transpose()?;
         let validity = match record.payload["validity"]["kind"].as_str() {
             Some("valid") => TextLineValidity::Valid,
             Some("invalid") => TextLineValidity::Invalid,
@@ -5052,6 +5123,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextLineStageObjectNodeCodec<'gc> {
             ),
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
+        text_line.set_text_block(text_block, mc);
+        text_line.set_previous_line(previous_line, mc);
+        text_line.set_next_line(next_line, mc);
         text_line.set_validity(validity, mc);
         text_line.set_hide_block_from_script(
             record.payload["hide_block_from_script"]
@@ -5129,6 +5203,22 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextBlockObjectNodeCodec<'gc> {
                     .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
             })
             .transpose()?;
+        let first_line = record.payload["first_line"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+            .transpose()?
+            .map(|object| {
+                let stage = object
+                    .as_stage_object()
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)?;
+                stage
+                    .display_object()
+                    .as_text_line()
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+            })
+            .transpose()?;
         block.set_apply_non_linear_font_scaling(
             record.payload["apply_non_linear_font_scaling"]
                 .as_bool()
@@ -5164,6 +5254,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextBlockObjectNodeCodec<'gc> {
                 .and_then(parse_text_line_creation_result),
         );
         block.set_content(content, mc);
+        block.set_first_line(first_line, mc);
         Ok(())
     }
 }
@@ -6653,7 +6744,6 @@ fn snapshot_text_block_object<'gc>(
     if text_block.baseline_font_description().is_some()
         || text_block.tab_stops().is_some()
         || text_block.text_justifier().is_some()
-        || text_block.first_line().is_some()
         || !text_block.baseline_font_size().is_finite()
     {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
@@ -6678,6 +6768,15 @@ fn snapshot_text_block_object<'gc>(
         .content()
         .map(|content| snapshot_object_root(Object::ContentElementObject(content), context, graph))
         .transpose()?;
+    let first_line = text_block
+        .first_line()
+        .map(|line| {
+            line.object2()
+                .map(Object::StageObject)
+                .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)
+                .and_then(|object| snapshot_object_root(object, context, graph))
+        })
+        .transpose()?;
     let creation_result = text_block
         .text_line_creation_result()
         .map(text_line_creation_result_name);
@@ -6692,8 +6791,9 @@ fn snapshot_text_block_object<'gc>(
             "line_rotation":text_rotation_name(text_block.line_rotation()),
             "text_line_creation_result":creation_result,
             "content":content.map(NodeId::get),
+            "first_line":first_line.map(NodeId::get),
         }),
-        content.into_iter().collect(),
+        content.into_iter().chain(first_line).collect(),
         Vec::new(),
     )?;
     Ok(id)
@@ -6710,10 +6810,7 @@ fn snapshot_text_line_stage_object<'gc>(
     let fallback = text_line.fallback();
     let fallback_matrix = fallback.base().matrix();
     let fallback_color = fallback.base().color_transform();
-    let unsupported_links = text_line.text_block().is_some()
-        || text_line.previous_line().is_some()
-        || text_line.next_line().is_some()
-        || text_line.parent().is_some();
+    let unsupported_links = text_line.parent().is_some();
     let unsupported_fallback = !fallback.is_fte()
         || fallback.variable().is_some()
         || fallback.style_sheet_avm1().is_some()
@@ -6801,6 +6898,31 @@ fn snapshot_text_line_stage_object<'gc>(
         }),
     };
     let mut strong_refs = Vec::new();
+    let text_block = text_line
+        .text_block()
+        .map(|block| snapshot_object_root(Object::TextBlockObject(block), context, graph))
+        .transpose()?;
+    let previous_line = text_line
+        .previous_line()
+        .map(|line| {
+            line.object2()
+                .map(Object::StageObject)
+                .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)
+                .and_then(|object| snapshot_object_root(object, context, graph))
+        })
+        .transpose()?;
+    let next_line = text_line
+        .next_line()
+        .map(|line| {
+            line.object2()
+                .map(Object::StageObject)
+                .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)
+                .and_then(|object| snapshot_object_root(object, context, graph))
+        })
+        .transpose()?;
+    strong_refs.extend(text_block);
+    strong_refs.extend(previous_line);
+    strong_refs.extend(next_line);
     let mut slots = Vec::with_capacity(base.vtable().slot_count());
     for index in 0..base.vtable().slot_count() {
         let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
@@ -6819,6 +6941,9 @@ fn snapshot_text_line_stage_object<'gc>(
         serde_json::json!({
             "kind":"text_line_stage_object",
             "movie_data":movie_data.get(),
+            "text_block":text_block.map(NodeId::get),
+            "previous_line":previous_line.map(NodeId::get),
+            "next_line":next_line.map(NodeId::get),
             "validity":validity,
             "hide_block_from_script":text_line.hide_block_from_script(),
             "specified_width":text_line.specified_width(),

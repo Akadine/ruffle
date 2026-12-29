@@ -28,3 +28,6 @@ RECOVER_*.fla
 
 # Local debug scratch
 debug-tmp/
+
+# Local draft PR description
+/docs/PULL_REQUEST_SAVE_STATES.md

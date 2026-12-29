@@ -3046,8 +3046,22 @@ impl Player {
                     let movie_id = node.payload["movie_data"]
                         .as_u64()
                         .and_then(|id| usize::try_from(id).ok());
+                    let link_matches = |field: &str, expected_type: &str| {
+                        node.payload.get(field).is_none_or(|value| {
+                            value.is_null()
+                                || value.as_u64().is_some_and(|id| {
+                                    archive.nodes.iter().any(|candidate| {
+                                        candidate.id.get() as u64 == id
+                                            && candidate.type_tag == expected_type
+                                    })
+                                })
+                        })
+                    };
                     if archive.version < 21
                         || movie_id.is_none_or(|id| id >= archive.swf_movies.len())
+                        || !link_matches("text_block", "ruffle.avm2.text_block_object.v1")
+                        || !link_matches("previous_line", "ruffle.avm2.text_line_stage_object.v1")
+                        || !link_matches("next_line", "ruffle.avm2.text_line_stage_object.v1")
                         || !crate::avm2::player_state::validate_text_line_stage_object_edges(
                             &node.payload,
                             &node.strong_refs,
@@ -3062,6 +3076,16 @@ impl Player {
                         .as_u64()
                         .and_then(|id| u32::try_from(id).ok())
                         .and_then(NodeId::from_u32);
+                    let first_line_matches = node.payload.get("first_line").is_none_or(|value| {
+                        value.is_null()
+                            || value.as_u64().is_some_and(|id| {
+                                archive.nodes.iter().any(|candidate| {
+                                    candidate.id.get() as u64 == id
+                                        && candidate.type_tag
+                                            == "ruffle.avm2.text_line_stage_object.v1"
+                                })
+                            })
+                    });
                     if archive.version < 22
                         || !crate::avm2::player_state::validate_text_block_object_edges(
                             &node.payload,
@@ -3074,6 +3098,7 @@ impl Player {
                                     && candidate.type_tag == "ruffle.avm2.content_element_object.v1"
                             })
                         })
+                        || !first_line_matches
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
@@ -6353,6 +6378,39 @@ mod player_state_tests {
             block.set_text_line_creation_result(Some(
                 crate::fte::TextLineCreationResultValue::Emergency,
             ));
+            let movie = context.stage.root_clip().unwrap().movie();
+            let first_fallback =
+                crate::display_object::EditText::new_fte(context, movie, 0.0, 0.0, 80.0, 16.0);
+            first_fallback.set_text(crate::string::WStr::from_units(b"left"), context);
+            let first_line = crate::display_object::TextLine::new(context, movie, first_fallback);
+            let first_stage = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                first_line.into(),
+                context.avm2.classes().textline,
+            );
+            first_line.set_object2(context, first_stage);
+            first_line.set_text_block(Some(block), context.gc_context);
+            first_line.set_begin_index(0);
+            first_line.set_end_index(4);
+            first_line.set_line_index(0);
+
+            let second_fallback =
+                crate::display_object::EditText::new_fte(context, movie, 0.0, 0.0, 80.0, 16.0);
+            second_fallback.set_text(crate::string::WStr::from_units(b"right"), context);
+            let second_line = crate::display_object::TextLine::new(context, movie, second_fallback);
+            let second_stage = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                second_line.into(),
+                context.avm2.classes().textline,
+            );
+            second_line.set_object2(context, second_stage);
+            second_line.set_text_block(Some(block), context.gc_context);
+            second_line.set_previous_line(Some(first_line), context.gc_context);
+            second_line.set_begin_index(4);
+            second_line.set_end_index(9);
+            second_line.set_line_index(1);
+            first_line.set_next_line(Some(second_line), context.gc_context);
+            block.set_first_line(Some(first_line), context.gc_context);
 
             let mut builder = PlayerStateGraphBuilder::new("b".repeat(64), header.clone());
             let root_node = crate::avm2::player_state::snapshot_object_root(
@@ -6369,7 +6427,7 @@ mod player_state_tests {
                 .find(|node| node.id == root_node)
                 .unwrap();
             assert_eq!(block_record.type_tag, "ruffle.avm2.text_block_object.v1");
-            assert_eq!(block_record.strong_refs.len(), 1);
+            assert_eq!(block_record.strong_refs.len(), 2);
             assert!(archive.nodes.iter().any(|node| {
                 node.type_tag == "ruffle.avm2.content_element_object.v1"
                     && node.payload["element_kind"] == "group"
@@ -6415,6 +6473,27 @@ mod player_state_tests {
             };
             assert_eq!(text(elements[0]), "left");
             assert_eq!(text(elements[1]), "right");
+            let restored_first = restored
+                .first_line()
+                .expect("first TextLine should restore");
+            assert_eq!(restored_first.line_index(), 0);
+            assert!(gc_arena::Gc::ptr_eq(
+                restored_first.text_block().unwrap().0,
+                restored.0,
+            ));
+            let restored_second = restored_first
+                .next_line()
+                .expect("next TextLine should restore");
+            assert_eq!(restored_second.line_index(), 1);
+            assert!(crate::display_object::DisplayObject::ptr_eq::<
+                crate::display_object::TextLine<'_>,
+            >(
+                restored_second.previous_line().unwrap(), restored_first,
+            ));
+            assert!(gc_arena::Gc::ptr_eq(
+                restored_second.text_block().unwrap().0,
+                restored.0,
+            ));
         });
     }
 
