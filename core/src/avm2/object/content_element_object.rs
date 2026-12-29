@@ -87,8 +87,12 @@ pub enum ElementData<'gc> {
         elements: Vec<ContentElementObject<'gc>>,
     },
 
-    /// Such as for the `GraphicElement` class. TODO
-    Graphic,
+    /// Such as for the `GraphicElement` class.
+    Graphic {
+        graphic: Option<Object<'gc>>,
+        element_width: f64,
+        element_height: f64,
+    },
 
     /// Such as for a user-defined class extending `ContentElement`.
     Invalid,
@@ -119,6 +123,59 @@ impl<'gc> ContentElementObject<'gc> {
         mc: &Mutation<'gc>,
     ) {
         *self.element_data_mut(mc) = ElementData::Group { elements };
+    }
+
+    pub(crate) fn restore_graphic(
+        self,
+        graphic: Option<Object<'gc>>,
+        element_width: f64,
+        element_height: f64,
+        mc: &Mutation<'gc>,
+    ) {
+        *self.element_data_mut(mc) = ElementData::Graphic {
+            graphic,
+            element_width,
+            element_height,
+        };
+    }
+
+    pub fn graphic(self) -> Option<Object<'gc>> {
+        match &*self.element_data() {
+            ElementData::Graphic { graphic, .. } => *graphic,
+            _ => None,
+        }
+    }
+
+    pub fn set_graphic(self, value: Option<Object<'gc>>, mc: &Mutation<'gc>) {
+        if let ElementData::Graphic { graphic, .. } = &mut *self.element_data_mut(mc) {
+            *graphic = value;
+        }
+    }
+
+    pub fn element_width(self) -> Option<f64> {
+        match &*self.element_data() {
+            ElementData::Graphic { element_width, .. } => Some(*element_width),
+            _ => None,
+        }
+    }
+
+    pub fn set_element_width(self, value: f64, mc: &Mutation<'gc>) {
+        if let ElementData::Graphic { element_width, .. } = &mut *self.element_data_mut(mc) {
+            *element_width = value;
+        }
+    }
+
+    pub fn element_height(self) -> Option<f64> {
+        match &*self.element_data() {
+            ElementData::Graphic { element_height, .. } => Some(*element_height),
+            _ => None,
+        }
+    }
+
+    pub fn set_element_height(self, value: f64, mc: &Mutation<'gc>) {
+        if let ElementData::Graphic { element_height, .. } = &mut *self.element_data_mut(mc) {
+            *element_height = value;
+        }
     }
 
     pub fn element_format(self) -> Option<ElementFormatObject<'gc>> {
@@ -197,7 +254,7 @@ impl<'gc> ContentElementObject<'gc> {
 
                 result
             }
-            ElementData::Graphic => Some(istr!("")),
+            ElementData::Graphic { .. } => Some(istr!("")),
             ElementData::Invalid => None,
         }
     }

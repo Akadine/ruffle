@@ -3166,7 +3166,28 @@ impl Player {
                                 })
                             })
                         });
+                    let graphic_matches = node.payload.get("graphic").is_none_or(|value| {
+                        value.is_null()
+                            || value.as_u64().is_some_and(|id| {
+                                archive.nodes.iter().any(|candidate| {
+                                    candidate.id.get() as u64 == id
+                                        && matches!(
+                                            candidate.type_tag.as_str(),
+                                            "ruffle.avm2.loader_stage_object.v1"
+                                                | "ruffle.avm2.movie_clip_stage_object.v1"
+                                                | "ruffle.avm2.character_stage_object.v1"
+                                                | "ruffle.avm2.text_line_stage_object.v1"
+                                        )
+                                })
+                            })
+                    });
                     if archive.version < 22
+                        || (archive.version < 26
+                            && (node.payload["element_kind"].as_str() == Some("graphic")
+                                || node.payload.get("graphic").is_some()
+                                || node.payload.get("element_width").is_some()
+                                || node.payload.get("element_height").is_some()
+                                || node.payload.get("slots").is_some()))
                         || !crate::avm2::player_state::validate_content_element_object_edges(
                             &node.payload,
                             &node.strong_refs,
@@ -3174,6 +3195,7 @@ impl Player {
                         )
                         || !element_format_matches
                         || !children_match
+                        || !graphic_matches
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
@@ -6472,6 +6494,12 @@ mod player_state_tests {
                     "EastAsianJustifier",
                 )
                 .unwrap();
+            let graphic_element_class =
+                crate::avm2::player_state::resolve_fte_playerglobal_class(
+                    context,
+                    "GraphicElement",
+                )
+                .unwrap();
             let tab_stop = crate::avm2::object::TabStopObject::snapshot_shell(
                 context.gc_context,
                 tab_stop_class,
@@ -6531,6 +6559,22 @@ mod player_state_tests {
             let source_east_asian_slots = (0..source_east_asian.base().vtable().slot_count())
                 .map(|index| source_east_asian.base().get_slot(index))
                 .collect::<Vec<_>>();
+            let graphic_element = graphic_element_class
+                .construct(
+                    &mut activation,
+                    &[
+                        crate::avm2::Value::Null,
+                        crate::avm2::Value::Number(23.5),
+                        crate::avm2::Value::Number(11.25),
+                    ],
+                )
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .as_content_element_object()
+                .unwrap();
+            assert_eq!(graphic_element.element_width(), Some(23.5));
+            assert_eq!(graphic_element.element_height(), Some(11.25));
             drop(activation);
             let east_asian_block = crate::avm2::object::TextBlockObject::snapshot_shell(
                 context.gc_context,
@@ -6655,6 +6699,8 @@ mod player_state_tests {
             first_line.set_begin_index(0);
             first_line.set_end_index(4);
             first_line.set_line_index(0);
+            graphic_element.set_graphic(Some(crate::avm2::Object::StageObject(first_stage)), context.gc_context);
+            group.restore_group(vec![first, second, graphic_element], context.gc_context);
 
             let second_fallback =
                 crate::display_object::EditText::new_fte(context, movie, 0.0, 0.0, 80.0, 16.0);
@@ -6727,6 +6773,38 @@ mod player_state_tests {
                 node.type_tag == "ruffle.avm2.content_element_object.v1"
                     && node.payload["element_kind"] == "group"
             }));
+            assert!(archive.nodes.iter().any(|node| {
+                node.type_tag == "ruffle.avm2.content_element_object.v1"
+                    && node.payload["element_kind"] == "graphic"
+                    && node.payload["graphic"].is_u64()
+                    && node.payload["element_width"] == 23.5
+                    && node.payload["element_height"] == 11.25
+            }));
+            for record in archive
+                .nodes
+                .iter()
+                .filter(|node| node.type_tag == "ruffle.avm2.content_element_object.v1")
+            {
+                assert!(
+                    crate::avm2::player_state::validate_content_element_object_state(
+                        &record.payload,
+                    ),
+                    "invalid content-element state {}: {}",
+                    record.id.get(),
+                    record.payload,
+                );
+                assert!(
+                    crate::avm2::player_state::validate_content_element_object_edges(
+                        &record.payload,
+                        &record.strong_refs,
+                        &record.weak_refs,
+                    ),
+                    "invalid content-element record {}: {} refs={:?}",
+                    record.id.get(),
+                    record.payload,
+                    record.strong_refs,
+                );
+            }
             let codecs =
                 crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
             let codec_refs = codecs
@@ -6840,7 +6918,7 @@ mod player_state_tests {
                 crate::avm2::object::ElementData::Group { elements } => elements.clone(),
                 _ => panic!("restored content should remain a GroupElement"),
             };
-            assert_eq!(elements.len(), 2);
+            assert_eq!(elements.len(), 3);
             let text = |element: crate::avm2::object::ContentElementObject<'_>| match &*element
                 .element_data()
             {
@@ -6906,6 +6984,25 @@ mod player_state_tests {
             let restored_first = restored
                 .first_line()
                 .expect("first TextLine should restore");
+            let restored_graphic_stage = match &*elements[2].element_data() {
+                crate::avm2::object::ElementData::Graphic {
+                    graphic: Some(crate::avm2::Object::StageObject(stage)),
+                    element_width,
+                    element_height,
+                } => {
+                    assert_eq!(*element_width, 23.5);
+                    assert_eq!(*element_height, 11.25);
+                    *stage
+                }
+                _ => panic!("restored GraphicElement should retain its graphic and dimensions"),
+            };
+            let restored_first_stage = restored_first
+                .object2()
+                .expect("the GraphicElement target TextLine should retain its wrapper");
+            assert!(gc_arena::Gc::ptr_eq(
+                restored_graphic_stage.0,
+                restored_first_stage.0,
+            ));
             let restored_fallback = restored_first.fallback();
             let restored_spans = restored_fallback.spans();
             let restored_span = restored_spans

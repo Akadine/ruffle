@@ -606,7 +606,7 @@ fn handle_content_element(
                 handle_content_element(*element, all_text, all_spans)?;
             }
         }
-        ElementData::Graphic => {
+        ElementData::Graphic { .. } => {
             // TODO
         }
         ElementData::Invalid => {

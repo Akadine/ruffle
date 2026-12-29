@@ -88,7 +88,7 @@ pub(crate) fn resolve_fte_playerglobal_class<'gc>(
         "TextElement" => activation.avm2().class_defs().textelement,
         "GroupElement" => activation.avm2().class_defs().groupelement,
         "FontDescription" | "ElementFormat" | "TabStop" | "SpaceJustifier"
-        | "EastAsianJustifier" => {
+        | "EastAsianJustifier" | "GraphicElement" => {
             let package = activation
                 .strings()
                 .intern_static(WStr::from_units(b"flash.text.engine"));
@@ -98,6 +98,7 @@ pub(crate) fn resolve_fte_playerglobal_class<'gc>(
                 "TabStop" => b"TabStop" as &'static [u8],
                 "SpaceJustifier" => b"SpaceJustifier" as &'static [u8],
                 "EastAsianJustifier" => b"EastAsianJustifier" as &'static [u8],
+                "GraphicElement" => b"GraphicElement" as &'static [u8],
                 _ => unreachable!(),
             };
             let name = activation
@@ -2215,23 +2216,51 @@ pub(crate) fn validate_content_element_object_state(payload: &serde_json::Value)
     });
     let text_valid =
         payload["text"].is_null() || SnapshotString::from_json_value(&payload["text"]).is_some();
+    let graphic_valid = payload.get("graphic").is_none_or(|graphic| {
+        graphic.is_null() || graphic.as_u64().is_some_and(|id| u32::try_from(id).is_ok())
+    });
+    let dimensions_valid = if payload["element_kind"].as_str() == Some("graphic") {
+        ["element_width", "element_height"]
+            .iter()
+            .all(|key| payload[*key].as_f64().is_some_and(f64::is_finite))
+    } else {
+        ["element_width", "element_height"]
+            .iter()
+            .all(|key| payload.get(*key).is_none_or(serde_json::Value::is_null))
+    };
     let children_valid = payload["children"].as_array().is_some_and(|children| {
         children
             .iter()
             .all(|child| child.as_u64().is_some_and(|id| id <= u32::MAX as u64))
     });
-    payload["kind"].as_str() == Some("content_element_object")
+    let valid = payload["kind"].as_str() == Some("content_element_object")
         && ["element_kind", "text", "children", "text_rotation"]
             .iter()
             .all(|key| payload.get(*key).is_some())
-        && matches!(payload["element_kind"].as_str(), Some("text" | "group"))
+        && payload
+            .get("slots")
+            .is_none_or(|_| validate_avm2_slots(payload))
+        && matches!(
+            payload["element_kind"].as_str(),
+            Some("text" | "group" | "graphic")
+        )
         && text_valid
+        && graphic_valid
+        && dimensions_valid
         && element_format_valid
         && children_valid
         && parse_text_rotation(payload["text_rotation"].as_str().unwrap_or_default()).is_some()
         && (payload["element_kind"].as_str() != Some("text")
             || payload["children"].as_array().is_some_and(Vec::is_empty))
         && (payload["element_kind"].as_str() != Some("group") || payload["text"].is_null())
+        && (payload["element_kind"].as_str() != Some("graphic")
+            || (payload["text"].is_null()
+                && payload["children"].as_array().is_some_and(Vec::is_empty)))
+        && (payload["element_kind"].as_str() == Some("graphic")
+            || payload
+                .get("graphic")
+                .is_none_or(serde_json::Value::is_null));
+    valid
 }
 
 pub(crate) fn validate_content_element_object_edges(
@@ -2249,6 +2278,12 @@ pub(crate) fn validate_content_element_object_edges(
         .into_iter()
         .collect::<Vec<_>>();
     expected_refs.extend(
+        payload["graphic"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32),
+    );
+    expected_refs.extend(
         payload["children"]
             .as_array()
             .into_iter()
@@ -2257,6 +2292,7 @@ pub(crate) fn validate_content_element_object_edges(
             .filter_map(NodeId::from_u32)
             .collect::<Vec<_>>(),
     );
+    expected_refs.extend(slots_strong_refs(payload).unwrap_or_default());
     expected_refs == strong_refs
 }
 
@@ -4144,9 +4180,12 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             graph,
             &mut expected_refs,
         )?;
-        let slots = record.payload["slots"]
-            .as_array()
-            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let slots = record
+            .payload
+            .get("slots")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let object = ScriptObjectWrapper(base);
         if slots.len() != object.vtable().slot_count() {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -6029,6 +6068,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for ElementFormatObjectNodeCodec<'gc> {
 struct ContentElementObjectNodeCodec<'gc> {
     text_class: ClassObject<'gc>,
     group_class: ClassObject<'gc>,
+    graphic_class: ClassObject<'gc>,
 }
 
 impl<'gc> PlayerStateNodeCodec<'gc> for ContentElementObjectNodeCodec<'gc> {
@@ -6047,6 +6087,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for ContentElementObjectNodeCodec<'gc> {
         let class = match payload["element_kind"].as_str() {
             Some("text") => self.text_class,
             Some("group") => self.group_class,
+            Some("graphic") => self.graphic_class,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         Ok(Gc::erase(ContentElementObject::snapshot_shell(mc, class).0))
@@ -6071,6 +6112,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for ContentElementObjectNodeCodec<'gc> {
         let class = match record.payload["element_kind"].as_str() {
             Some("text") => self.text_class,
             Some("group") => self.group_class,
+            Some("graphic") => self.graphic_class,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         if element.instance_class() != class.inner_class_definition() {
@@ -6127,7 +6169,52 @@ impl<'gc> PlayerStateNodeCodec<'gc> for ContentElementObjectNodeCodec<'gc> {
                     .collect::<Result<Vec<_>, PlayerStateRestoreError>>()?;
                 element.restore_group(children, mc);
             }
+            Some("graphic") => {
+                let graphic = record.payload["graphic"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+                    .transpose()?
+                    .map(|object| {
+                        object
+                            .as_stage_object()
+                            .map(Object::StageObject)
+                            .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+                    })
+                    .transpose()?;
+                let element_width = record.payload["element_width"]
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let element_height = record.payload["element_height"]
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                element.restore_graphic(graphic, element_width, element_height, mc);
+            }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        }
+        let base = ScriptObjectWrapper(element.gc_base());
+        let slots = record
+            .payload
+            .get("slots")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if slots.len() != base.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            base.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
         }
         Ok(())
     }
@@ -7215,6 +7302,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
         let text_block_class = resolve_fte_playerglobal_class(context, "TextBlock")?;
         let text_element_class = resolve_fte_playerglobal_class(context, "TextElement")?;
         let group_element_class = resolve_fte_playerglobal_class(context, "GroupElement")?;
+        let graphic_element_class = resolve_fte_playerglobal_class(context, "GraphicElement")?;
         let font_description_class = resolve_fte_playerglobal_class(context, "FontDescription")?;
         let element_format_class = resolve_fte_playerglobal_class(context, "ElementFormat")?;
         codecs.push(Box::new(TextBlockObjectNodeCodec {
@@ -7223,6 +7311,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
         codecs.push(Box::new(ContentElementObjectNodeCodec {
             text_class: text_element_class,
             group_class: group_element_class,
+            graphic_class: graphic_element_class,
         }));
         codecs.push(Box::new(FontDescriptionObjectNodeCodec {
             class: font_description_class,
@@ -7551,22 +7640,44 @@ fn snapshot_content_element_object<'gc>(
     if content_element.event_mirror().is_some() {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
-    let (element_kind, text, children) = match &*content_element.element_data() {
-        ElementData::Text { text } => (
-            "text",
-            text.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value())
-                .unwrap_or(serde_json::Value::Null),
-            Vec::new(),
-        ),
-        ElementData::Group { elements } => ("group", serde_json::Value::Null, elements.clone()),
-        ElementData::Graphic | ElementData::Invalid => {
-            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-        }
-    };
-    let class_name = if element_kind == "text" {
-        "TextElement"
-    } else {
-        "GroupElement"
+    let (element_kind, text, children, graphic, element_width, element_height) =
+        match &*content_element.element_data() {
+            ElementData::Text { text } => (
+                "text",
+                text.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value())
+                    .unwrap_or(serde_json::Value::Null),
+                Vec::new(),
+                None,
+                None,
+                None,
+            ),
+            ElementData::Group { elements } => (
+                "group",
+                serde_json::Value::Null,
+                elements.clone(),
+                None,
+                None,
+                None,
+            ),
+            ElementData::Graphic {
+                graphic,
+                element_width,
+                element_height,
+            } => (
+                "graphic",
+                serde_json::Value::Null,
+                Vec::new(),
+                *graphic,
+                Some(*element_width),
+                Some(*element_height),
+            ),
+            ElementData::Invalid => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+    let class_name = match element_kind {
+        "text" => "TextElement",
+        "group" => "GroupElement",
+        "graphic" => "GraphicElement",
+        _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
     let class = resolve_fte_playerglobal_class(context, class_name)
         .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
@@ -7576,7 +7687,6 @@ fn snapshot_content_element_object<'gc>(
             .proto()
             .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
         || base.values().iter().next().is_some()
-        || base.vtable().slot_count() != 0
     {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
@@ -7588,13 +7698,35 @@ fn snapshot_content_element_object<'gc>(
         .element_format()
         .map(|format| snapshot_object_root(Object::ElementFormatObject(format), context, graph))
         .transpose()?;
+    let graphic = graphic
+        .map(|graphic| {
+            if graphic.as_stage_object().is_none() {
+                return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+            }
+            snapshot_object_root(graphic, context, graph)
+        })
+        .transpose()?;
     let mut strong_refs = Vec::new();
     strong_refs.extend(element_format);
+    strong_refs.extend(graphic);
     let mut child_nodes = Vec::with_capacity(children.len());
     for child in children {
         let child = snapshot_object_root(Object::ContentElementObject(child), context, graph)?;
         strong_refs.push(child);
         child_nodes.push(child.get());
+    }
+    let mut slots = Vec::with_capacity(base.vtable().slot_count());
+    for index in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":index,
+            "value":value.to_json_value(),
+        }));
     }
     graph.complete_node(
         id,
@@ -7604,6 +7736,10 @@ fn snapshot_content_element_object<'gc>(
             "text":text,
             "children":child_nodes,
             "element_format":element_format.map(NodeId::get),
+            "graphic":graphic.map(NodeId::get),
+            "element_width":element_width,
+            "element_height":element_height,
+            "slots":slots,
             "text_rotation":text_rotation_name(content_element.text_rotation()),
         }),
         strong_refs,
