@@ -2381,11 +2381,17 @@ impl Player {
         let header = self.snapshot_state_header()?;
         self.mutate_with_update_context(|context| {
             // Frame-script cleanup work is scoped to UpdateContext and drained
-            // before a frame returns to Idle. Post-frame callback kinds are stable,
-            // but their LoadManager entries and display-object roots are not archived.
-            if !context.frame_script_cleanup_queue.is_empty()
-                || !context.post_frame_callbacks.is_empty()
-                || !context.load_manager.is_empty()
+            // before a frame returns to Idle. AVM1 MovieLoader state remains
+            // unsupported; AVM2 LoaderInfo roots are captured as typed graph roots.
+            if !context.frame_script_cleanup_queue.is_empty() {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
+            let loader_handles = context.load_manager.loader_handles();
+            if loader_handles
+                .iter()
+                .any(|handle| context.load_manager.avm2_loader_info(*handle).is_none())
             {
                 return Err(
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
@@ -2411,10 +2417,45 @@ impl Player {
             for timer_root in timers.root_node_ids() {
                 graph.add_root(timer_root);
             }
+            for handle in &loader_handles {
+                let loader_info = context
+                    .load_manager
+                    .avm2_loader_info(*handle)
+                    .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                let loader_info_node = crate::avm2::player_state::snapshot_object_root(
+                    loader_info.into(),
+                    context,
+                    &mut graph,
+                )?;
+                graph.add_root(loader_info_node);
+            }
+            for callback in context.post_frame_callbacks.iter() {
+                let handle = match callback.kind {
+                    PostFrameCallbackKind::LoaderMovieComplete { handle, .. }
+                    | PostFrameCallbackKind::LoaderImageCompletionDelay { handle, .. }
+                    | PostFrameCallbackKind::LoaderImageComplete { handle, .. } => handle,
+                };
+                if !loader_handles.contains(&handle) {
+                    return Err(
+                        crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                    );
+                }
+            }
             avm1_runtime.refresh_native_callable_aliases(&graph)?;
             graph.set_avm1_runtime(avm1_runtime);
             let mut archive = graph.finish()?;
             archive.timers = Some(timers);
+            context.load_manager.append_snapshot_records(
+                context.avm2,
+                context.gc_context,
+                &loader_handles,
+                &mut archive,
+            )?;
+            for callback in context.post_frame_callbacks.iter() {
+                let display_path = crate::loader::snapshot_display_object_path(callback.data);
+                archive
+                    .add_loader_callback(callback.kind.archive_record(None, Some(display_path)))?;
+            }
             archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
             archive.avm2_translation_units = context
                 .avm2
@@ -2548,7 +2589,6 @@ impl Player {
         if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
-
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
             let result = (|| {
@@ -2591,19 +2631,84 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
-        if !archive.movie_loaders.is_empty()
+        let has_loader_state = !archive.movie_loaders.is_empty()
             || !archive.loader_infos.is_empty()
-            || !archive.loader_callbacks.is_empty()
-        {
-            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+            || !archive.loader_callbacks.is_empty();
+        if has_loader_state {
+            if archive.movie_loaders.is_empty()
+                || archive.loader_infos.len() != archive.movie_loaders.len()
+                || archive.loader_callbacks.len() != archive.movie_loaders.len()
+                || archive.movie_loaders.iter().any(|loader| {
+                    loader.vm_kind != crate::player_state::MovieLoaderVmKind::Avm2
+                        || loader.status != crate::player_state::MovieLoaderArchiveStatus::Parsing
+                        || loader.movie_data.is_none()
+                        || loader.default_domain_id.is_none()
+                        || loader.movie_domain_id.is_none()
+                })
+            {
+                return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+            }
+            for loader in &archive.movie_loaders {
+                let info = archive
+                    .loader_infos
+                    .iter()
+                    .find(|info| info.handle == loader.handle)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let callback = archive
+                    .loader_callbacks
+                    .iter()
+                    .find(|callback| callback.handle == loader.handle)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                if info.stream_kind != crate::player_state::LoaderInfoStreamKind::NotYetLoaded
+                    || !info.has_loader
+                    || !info.has_display_root
+                    || callback.kind
+                        != crate::player_state::LoaderCallbackArchiveKind::MovieComplete
+                    || callback.display_path.as_ref().is_none_or(|path| {
+                        path.anchor != crate::player_state::DisplayObjectPathAnchor::DetachedRoot
+                    })
+                {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
+                let movie_id = loader
+                    .movie_data
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let movie = archive.restore_swf_movie_data(movie_id)?;
+                if !movie.is_movie() {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
+                if !movie.is_from_bytes() {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
+                if !archive.nodes.iter().any(|node| {
+                    node.type_tag == "ruffle.avm2.loader_info_object.v1"
+                        && serde_json::from_value::<Option<crate::loader::LoaderHandle>>(
+                            node.payload["owner_loader_handle"].clone(),
+                        )
+                        .ok()
+                        .flatten()
+                            == Some(loader.handle)
+                }) {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
+            }
         }
         if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
+        let mut archive_for_restore = archive.clone();
 
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
             let result = (|| {
+                let _restored_domains = if archive.avm2_domains.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::avm2::Avm2::restore_domain_registry(context, &archive.avm2_domains)
+                        .map_err(|_| {
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData
+                        })?
+                };
                 if context
                     .avm2
                     .snapshot_translation_unit_registry(context.gc_context)
@@ -2614,23 +2719,115 @@ impl Player {
                         .root_clip()
                         .and_then(DisplayObject::as_movie_clip)
                         .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let root_domain = context.avm2.stage_domain();
+                    context
+                        .library
+                        .library_for_movie_mut(root.movie())
+                        .set_avm2_domain(root_domain);
                     root.register_eager_abc_for_restore(context, root.current_frame())
                         .map_err(|_| {
                             crate::player_state::PlayerStateRestoreError::InvalidNodeData
                         })?;
                 }
+                let mut load_bytes_roots = Vec::new();
+                for loader in &archive_for_restore.movie_loaders {
+                    let movie_id = loader
+                        .movie_data
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let movie = SwfMovie::new(
+                        context.gc(),
+                        archive_for_restore.restore_swf_movie_data(movie_id)?,
+                    );
+                    let default_domain = context
+                        .avm2
+                        .domain_by_id(
+                            context.gc_context,
+                            loader.default_domain_id.ok_or(
+                                crate::player_state::PlayerStateRestoreError::InvalidNodeData,
+                            )?,
+                        )
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let movie_domain = context
+                        .avm2
+                        .domain_by_id(
+                            context.gc_context,
+                            loader.movie_domain_id.ok_or(
+                                crate::player_state::PlayerStateRestoreError::InvalidNodeData,
+                            )?,
+                        )
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let mut activation = Avm2Activation::from_nothing(context);
+                    let bootstrap_info = crate::avm2::object::LoaderInfoObject::not_yet_loaded(
+                        &mut activation,
+                        movie,
+                        None,
+                        None,
+                        false,
+                    )
+                    .map_err(|_| crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let root = crate::loader::bootstrap_loader_movie_for_restore(
+                        activation.context,
+                        movie,
+                        movie_domain,
+                        bootstrap_info,
+                    )
+                    .map_err(|_| crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let root_handle =
+                        crate::display_object::MovieClipHandle::stash(activation.context, root);
+                    load_bytes_roots.push((
+                        loader.handle,
+                        root_handle,
+                        movie,
+                        default_domain,
+                        movie_domain,
+                    ));
+                }
+                let registered_units = context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context);
+                if archive_for_restore.avm2_translation_units.len() > registered_units.len()
+                    || !archive_for_restore
+                        .avm2_translation_units
+                        .iter()
+                        .zip(&registered_units)
+                        .all(|(expected, actual)| expected == actual)
+                {
+                    return Err(
+                        crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                    );
+                }
+                let loader_domain_ids = archive_for_restore
+                    .movie_loaders
+                    .iter()
+                    .filter_map(|loader| loader.movie_domain_id)
+                    .collect::<FnvHashSet<_>>();
+                if registered_units[archive_for_restore.avm2_translation_units.len()..]
+                    .iter()
+                    .any(|unit| {
+                        unit.domain_id
+                            .is_none_or(|id| !loader_domain_ids.contains(&id))
+                    })
+                {
+                    return Err(
+                        crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                    );
+                }
+                archive_for_restore.avm2_translation_units = registered_units;
                 if context.avm2.snapshot_domain_registry(context.gc_context) != archive.avm2_domains
                     || context
                         .avm2
                         .snapshot_translation_unit_registry(context.gc_context)
-                        != archive.avm2_translation_units
-                    || archive.avm2_translation_units.iter().any(|unit| {
-                        unit.live
-                            && context
-                                .avm2
-                                .translation_unit_by_id(context.gc_context, unit.id)
-                                .is_none()
-                    })
+                        != archive_for_restore.avm2_translation_units
+                    || archive_for_restore
+                        .avm2_translation_units
+                        .iter()
+                        .any(|unit| {
+                            unit.live
+                                && context
+                                    .avm2
+                                    .translation_unit_by_id(context.gc_context, unit.id)
+                                    .is_none()
+                        })
                 {
                     return Err(
                         crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
@@ -2638,24 +2835,115 @@ impl Player {
                 }
                 let mut codecs = crate::avm1::player_state_node_codecs();
                 codecs.extend(crate::avm2::player_state::player_state_node_codecs(
-                    context, archive,
+                    context,
+                    &archive_for_restore,
                 )?);
                 let codec_refs = codecs
                     .iter()
                     .map(|codec| codec.as_ref())
                     .collect::<Vec<_>>();
                 let graph = restore_player_state_graph(
-                    archive,
+                    &archive_for_restore,
                     context.gc_context,
                     restore_shells,
                     &codec_refs,
                 )?;
-                archive
+                archive_for_restore
                     .avm1_runtime
                     .as_ref()
                     .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
                     .restore_into(context, &graph)?;
-                if let Some(timers) = &archive.timers {
+                for (archived_handle, root_handle, movie, default_domain, movie_domain) in
+                    load_bytes_roots
+                {
+                    let info_node = archive_for_restore
+                        .nodes
+                        .iter()
+                        .find(|node| {
+                            node.type_tag == "ruffle.avm2.loader_info_object.v1"
+                                && serde_json::from_value::<Option<crate::loader::LoaderHandle>>(
+                                    node.payload["owner_loader_handle"].clone(),
+                                )
+                                .ok()
+                                .flatten()
+                                    == Some(archived_handle)
+                        })
+                        .and_then(|node| NodeId::from_u32(node.id.get()))
+                        .ok_or(crate::player_state::PlayerStateRestoreError::MissingNode)?;
+                    let loader_info =
+                        crate::avm2::player_state::restore_object_root(&graph, info_node)?
+                            .as_loader_info_object()
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let root = root_handle.fetch(context);
+                    root.set_loader_info_for_restore(context.gc_context, loader_info);
+                    loader_info.set_loader_stream(
+                        crate::avm2::object::LoaderStream::NotYetLoaded(
+                            movie,
+                            Some(root.into()),
+                            false,
+                        ),
+                        context.gc_context,
+                    );
+                    loader_info
+                        .loader()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let runtime_handle = context
+                        .load_manager
+                        .restore_load_bytes_entry(
+                            root.into(),
+                            loader_info,
+                            movie,
+                            default_domain,
+                            movie_domain,
+                        )
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let has_saved_loader_content = archive_for_restore.nodes.iter().any(|node| {
+                        node.type_tag == "ruffle.avm2.loader_stage_object.v1"
+                            && node.payload["loader_info"].as_u64()
+                                == Some(u64::from(info_node.get()))
+                            && node.payload["has_load_bytes_content"].as_bool() == Some(true)
+                    });
+                    if has_saved_loader_content
+                        && !crate::loader::attach_load_bytes_target(
+                            context,
+                            loader_info,
+                            root.into(),
+                        )
+                    {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    }
+                    let callback = archive_for_restore
+                        .loader_callbacks
+                        .iter()
+                        .find(|callback| callback.handle == archived_handle)
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let path = callback
+                        .display_path
+                        .as_ref()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let callback_data = crate::loader::resolve_display_object_path(
+                        path,
+                        DisplayObject::Stage(context.stage),
+                        Some(root.into()),
+                    )
+                    .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    if !DisplayObject::ptr_eq(callback_data, root.into()) {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    }
+                    context.post_frame_callbacks.push(PostFrameCallback {
+                        kind: PostFrameCallbackKind::LoaderMovieComplete {
+                            handle: runtime_handle,
+                            status: callback.status,
+                            redirected: callback.redirected,
+                        },
+                        data: callback_data,
+                    });
+                }
+                if let Some(timers) = &archive_for_restore.timers {
                     crate::timer::restore_timers(context, timers, &graph)?;
                 } else {
                     // Schema-5 archives predate timer snapshots.
@@ -3290,7 +3578,7 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn runtime_archive_rejects_pending_load_bytes_movie_completion() {
+    fn loader_info_loaded_swf_stream_round_trips_stage_root_path() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/large_preload_from_bytes/test.swf");
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
@@ -3302,6 +3590,121 @@ mod player_state_tests {
         player.set_is_playing(true);
         player.run_frame();
         player.set_is_playing(false);
+        let header = player.snapshot_state_header().unwrap();
+
+        player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("preloaded SWF should have a root MovieClip");
+            let root_display: DisplayObject = root.into();
+            let mut activation = Avm2Activation::from_nothing(context);
+            let loader_info = crate::avm2::object::LoaderInfoObject::not_yet_loaded(
+                &mut activation,
+                root.movie(),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            let gc = activation.gc();
+            loader_info.set_loader_stream(
+                crate::avm2::object::LoaderStream::Swf(root.movie(), root_display),
+                gc,
+            );
+
+            let mut graph = PlayerStateGraphBuilder::new("b".repeat(64), header.clone());
+            let info_node = crate::avm2::player_state::snapshot_object_root(
+                loader_info.into(),
+                activation.context,
+                &mut graph,
+            )
+            .unwrap();
+            graph.add_root(info_node);
+            let archive = graph.finish().unwrap();
+            let encoded = archive.to_json().unwrap();
+            let archive = crate::player_state::PlayerStateArchive::from_json(&encoded).unwrap();
+            assert_eq!(archive.nodes[0].payload["stream_kind"], "swf");
+
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(activation.context, &archive)
+                    .unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let gc = activation.gc();
+            let restored_graph = crate::player_state::restore_player_state_graph(
+                &archive,
+                gc,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored_info =
+                crate::avm2::player_state::restore_object_root(&restored_graph, info_node)
+                    .unwrap()
+                    .as_loader_info_object()
+                    .expect("LoaderInfo node should restore");
+            match restored_info.loader_stream() {
+                crate::avm2::object::LoaderStream::Swf(_, restored_root) => {
+                    assert!(DisplayObject::ptr_eq(restored_root, root_display));
+                }
+                crate::avm2::object::LoaderStream::NotYetLoaded(..) => {
+                    panic!("loaded LoaderInfo stream should remain loaded")
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn runtime_archive_captures_pending_load_bytes_state_and_rebinds_helpers() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/large_preload_from_bytes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let captured = player
+            .snapshot_runtime_archive(&"b".repeat(64))
+            .expect("supported AVM2 LoadBytes roots should snapshot");
+        assert_eq!(captured.movie_loaders.len(), 2);
+        assert_eq!(captured.loader_infos.len(), 2);
+        assert_eq!(captured.loader_callbacks.len(), 1);
+        assert!(captured.movie_loaders.iter().any(|loader| {
+            loader.status == crate::player_state::MovieLoaderArchiveStatus::Succeeded
+        }));
+        assert!(captured.movie_loaders.iter().any(|loader| {
+            loader.status == crate::player_state::MovieLoaderArchiveStatus::Parsing
+        }));
+        assert!(
+            captured
+                .nodes
+                .iter()
+                .any(|node| node.type_tag == "ruffle.avm2.loader_stage_object.v1")
+        );
+        let cold_player = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_autoplay(false)
+            .build();
+        let mut cold_player = cold_player.lock().unwrap();
+        while !cold_player.preload(&mut ExecutionLimit::none()) {}
+        let cold_restore = cold_player.restore_runtime_archive(&captured, &"b".repeat(64));
+        assert!(matches!(
+            cold_restore,
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(cold_player.mutate_with_update_context(|context| context.load_manager.is_empty()));
         let header = player.snapshot_state_header().unwrap();
         let mut archive = crate::player_state::PlayerStateArchive::new("b".repeat(64), header);
         let root = crate::player_state::NodeId::from_u32(1).unwrap();
@@ -3327,6 +3730,10 @@ mod player_state_tests {
                 context.load_manager.handle_for_loader_info(loader_info),
                 Some(handle)
             );
+            archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
+            archive.avm2_translation_units = context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context);
             context
                 .load_manager
                 .append_snapshot_records(context.avm2, context.gc_context, &[handle], &mut archive)
@@ -3338,6 +3745,41 @@ mod player_state_tests {
                 .find(|loader| loader.handle == handle)
                 .and_then(|loader| loader.movie_data)
                 .expect("pending LoadBytes manager record retains its SWF movie");
+            let loader_record = archive
+                .movie_loaders
+                .iter()
+                .find(|loader| loader.handle == handle)
+                .expect("pending LoadBytes manager record should be present");
+            let movie_domain_id = loader_record
+                .movie_domain_id
+                .expect("parsed LoadBytes SWF retains its actual AVM2 domain");
+            assert_eq!(
+                archive.avm2_domains[movie_domain_id as usize].parent_id,
+                loader_record.default_domain_id,
+                "LoadBytes movie domain should retain its source parent identity"
+            );
+            let round_tripped = crate::player_state::PlayerStateArchive::from_json(
+                &archive
+                    .to_json()
+                    .expect("schema-11 archive should serialize"),
+            )
+            .expect("schema-11 movie-domain identity should deserialize");
+            assert_eq!(
+                round_tripped.movie_loaders[0].movie_domain_id,
+                Some(movie_domain_id)
+            );
+            let mut schema_9_json: serde_json::Value =
+                serde_json::from_slice(&archive.to_json().unwrap()).unwrap();
+            schema_9_json["version"] = serde_json::json!(9);
+            schema_9_json["movie_loaders"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("movie_domain_id");
+            let schema_9 = crate::player_state::PlayerStateArchive::from_json(
+                &serde_json::to_vec(&schema_9_json).unwrap(),
+            )
+            .expect("schema-9 archives without movie-domain IDs remain readable");
+            assert_eq!(schema_9.movie_loaders[0].movie_domain_id, None);
             let movie_data = archive.restore_swf_movie_data(movie_id).unwrap();
             let movie = crate::tag_utils::SwfMovie::new(context.gc(), movie_data);
             let mut activation = Avm2Activation::from_nothing(context);
@@ -3390,6 +3832,19 @@ mod player_state_tests {
             .unwrap();
             loader_graph.add_root(loader_node);
             let loader_archive = loader_graph.finish().unwrap();
+            let mut legacy_loader_archive_json = serde_json::to_value(&loader_archive).unwrap();
+            for node in legacy_loader_archive_json["nodes"].as_array_mut().unwrap() {
+                if node["type_tag"] == "ruffle.avm2.loader_stage_object.v1" {
+                    node["payload"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("has_load_bytes_content");
+                }
+            }
+            let loader_archive = crate::player_state::PlayerStateArchive::from_json(
+                &serde_json::to_vec(&legacy_loader_archive_json).unwrap(),
+            )
+            .expect("schema-11 childless Loader nodes remain readable without the content marker");
             let loader_codecs =
                 crate::avm2::player_state::player_state_node_codecs(context, &loader_archive)
                     .unwrap();
@@ -3549,16 +4004,185 @@ mod player_state_tests {
         let restored_movie = archive.restore_swf_movie_data(movie_id).unwrap();
         assert!(restored_movie.is_movie());
         assert!(restored_movie.is_from_bytes());
+        let cold_root_movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let cold_root_player = PlayerBuilder::new()
+            .with_movie(cold_root_movie)
+            .with_autoplay(false)
+            .build();
+        let mut cold_root_player = cold_root_player.lock().unwrap();
+        while !cold_root_player.preload(&mut ExecutionLimit::none()) {}
+        let (dynamic_units, bootstrap_was_inert, restored_handle, callback_rebound) =
+            cold_root_player.mutate_with_update_context(|context| {
+                let _domain_roots =
+                    crate::avm2::Avm2::restore_domain_registry(context, &archive.avm2_domains)
+                        .unwrap();
+                let root = context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .expect("cold root movie should be a MovieClip");
+                let root_domain = context.avm2.stage_domain();
+                context
+                    .library
+                    .library_for_movie_mut(root.movie())
+                    .set_avm2_domain(root_domain);
+                root.register_eager_abc_for_restore(context, root.current_frame())
+                    .unwrap();
+                let units_before_dynamic = context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context);
+
+                let movie = crate::tag_utils::SwfMovie::new(
+                    context.gc(),
+                    archive.restore_swf_movie_data(movie_id).unwrap(),
+                );
+                let domain = context
+                    .avm2
+                    .domain_by_id(
+                        context.gc_context,
+                        loader
+                            .movie_domain_id
+                            .expect("dynamic movie domain was archived"),
+                    )
+                    .expect("archived dynamic movie domain should be reconstructed");
+                let default_domain = context
+                    .avm2
+                    .domain_by_id(
+                        context.gc_context,
+                        loader
+                            .default_domain_id
+                            .expect("LoadBytes record has a caller domain"),
+                    )
+                    .expect("caller domain should be present in restored topology");
+                let mut activation = Avm2Activation::from_nothing(context);
+                let loader_info = crate::avm2::object::LoaderInfoObject::not_yet_loaded(
+                    &mut activation,
+                    movie,
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap();
+                let dynamic_root = crate::loader::bootstrap_loader_movie_for_restore(
+                    activation.context,
+                    movie,
+                    domain,
+                    loader_info,
+                )
+                .unwrap();
+                let gc = activation.gc();
+                let dynamic_units = activation
+                    .context
+                    .avm2
+                    .snapshot_translation_unit_registry(gc);
+                let dynamic_units = (units_before_dynamic, dynamic_units);
+                let bootstrap_was_inert = dynamic_root.current_frame() == 0
+                    && activation.context.load_manager.is_empty()
+                    && activation.context.post_frame_callbacks.is_empty();
+                let loader_display =
+                    crate::display_object::LoaderDisplay::empty(&mut activation, movie);
+                let loader_stage_object = crate::avm2::object::StageObject::for_display_object(
+                    activation.gc(),
+                    loader_display.into(),
+                    activation.avm2().classes().loader,
+                );
+                crate::display_object::TDisplayObject::set_object2(
+                    loader_display,
+                    activation.context,
+                    loader_stage_object,
+                );
+                crate::avm2::object::TObject::set_slot(
+                    loader_stage_object,
+                    crate::avm2::globals::slots::flash_display_loader::_CONTENT_LOADER_INFO,
+                    loader_info.into(),
+                    &mut activation,
+                )
+                .unwrap();
+                let stale_handle = activation
+                    .context
+                    .load_manager
+                    .restore_load_bytes_entry(
+                        loader_display.into(),
+                        loader_info,
+                        movie,
+                        default_domain,
+                        domain,
+                    )
+                    .unwrap();
+                activation.context.load_manager.remove_loader(stale_handle);
+                let restored_handle = activation
+                    .context
+                    .load_manager
+                    .restore_load_bytes_entry(
+                        loader_display.into(),
+                        loader_info,
+                        movie,
+                        default_domain,
+                        domain,
+                    )
+                    .expect("parsed LoadBytes movie should restore into LoadManager");
+                assert!(loader_info.bind_owner_loader(
+                    restored_handle,
+                    loader_stage_object,
+                    activation.gc(),
+                ));
+                activation
+                    .context
+                    .post_frame_callbacks
+                    .push(PostFrameCallback {
+                        kind: PostFrameCallbackKind::LoaderMovieComplete {
+                            handle: restored_handle,
+                            status: 0,
+                            redirected: false,
+                        },
+                        data: dynamic_root.into(),
+                    });
+                let callback_rebound = activation
+                    .context
+                    .load_manager
+                    .handle_for_loader_info(loader_info)
+                    == Some(restored_handle)
+                    && loader_info
+                        .loader()
+                        .is_some_and(|loader| Gc::ptr_eq(loader.0, loader_stage_object.0))
+                    && matches!(
+                        activation
+                            .context
+                            .post_frame_callbacks
+                            .first()
+                            .map(|callback| callback.kind),
+                        Some(PostFrameCallbackKind::LoaderMovieComplete { handle, .. })
+                            if handle == restored_handle
+                    );
+                (
+                    dynamic_units,
+                    bootstrap_was_inert,
+                    restored_handle,
+                    callback_rebound,
+                )
+            });
+        let (units_before_dynamic, dynamic_units) = dynamic_units;
+        let added = dynamic_units
+            .iter()
+            .filter(|unit| {
+                !units_before_dynamic
+                    .iter()
+                    .any(|previous| previous.id == unit.id)
+            })
+            .collect::<Vec<_>>();
+        assert!(!added.is_empty(), "dynamic SWF should register its ABC");
+        assert!(
+            added
+                .iter()
+                .all(|unit| unit.domain_id == loader.movie_domain_id)
+        );
+        assert!(bootstrap_was_inert);
+        assert!(callback_rebound);
+        assert_ne!(restored_handle, loader.handle);
         assert!(matches!(
             player.restore_runtime_archive(&archive, &"b".repeat(64)),
             Err(crate::player_state::PlayerStateOperationError::Restore(
                 crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
-            ))
-        ));
-        assert!(matches!(
-            player.snapshot_runtime_archive(&"b".repeat(64)),
-            Err(crate::player_state::PlayerStateOperationError::Graph(
-                crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode
             ))
         ));
     }
@@ -5158,26 +5782,6 @@ mod player_state_tests {
 
     #[test]
     fn avm2_domain_registry_assigns_stable_parent_aware_ids() {
-        fn domain_topology(player: &mut Player) -> Vec<(Option<u32>, Option<u32>)> {
-            player.mutate_with_update_context(|context| {
-                let playerglobals = context.avm2.playerglobals_domain();
-                let stage = context.avm2.stage_domain();
-                let first = crate::avm2::Domain::movie_domain(context, stage);
-                let second = crate::avm2::Domain::movie_domain(context, first);
-                [playerglobals, stage, first, second]
-                    .into_iter()
-                    .map(|domain| {
-                        (
-                            context.avm2.domain_id(context.gc_context, domain),
-                            domain.parent_domain().and_then(|parent| {
-                                context.avm2.domain_id(context.gc_context, parent)
-                            }),
-                        )
-                    })
-                    .collect()
-            })
-        }
-
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/array_holes/test.swf");
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
@@ -5189,16 +5793,14 @@ mod player_state_tests {
         player.set_is_playing(true);
         player.run_frame();
         player.set_is_playing(false);
-        let source_topology = domain_topology(&mut player);
-        assert_eq!(
-            source_topology,
-            vec![
-                (Some(0), None),
-                (Some(1), Some(0)),
-                (Some(2), Some(1)),
-                (Some(3), Some(2)),
-            ]
-        );
+        let source_domains = player.mutate_with_update_context(|context| {
+            let first = crate::avm2::Domain::movie_domain(context, context.avm2.stage_domain());
+            let _second = crate::avm2::Domain::movie_domain(context, first);
+            context.avm2.snapshot_domain_registry(context.gc_context)
+        });
+        assert_eq!(source_domains.len(), 4);
+        assert_eq!(source_domains[2].parent_id, Some(1));
+        assert_eq!(source_domains[3].parent_id, Some(2));
 
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
         let player = PlayerBuilder::new()
@@ -5206,22 +5808,12 @@ mod player_state_tests {
             .with_autoplay(false)
             .build();
         let mut restored_player = player.lock().unwrap();
-        restored_player.set_is_playing(true);
-        restored_player.run_frame();
-        restored_player.set_is_playing(false);
-        assert_eq!(domain_topology(&mut restored_player), source_topology);
-
-        let parent_chain_matches = restored_player.mutate_with_update_context(|context| {
-            let Some(first) = context.avm2.domain_by_id(context.gc_context, 2) else {
-                return false;
-            };
-            let Some(second) = context.avm2.domain_by_id(context.gc_context, 3) else {
-                return false;
-            };
-            first.parent_domain() == Some(context.avm2.stage_domain())
-                && second.parent_domain() == Some(first)
+        let restored_domains = restored_player.mutate_with_update_context(|context| {
+            let _domain_roots =
+                crate::avm2::Avm2::restore_domain_registry(context, &source_domains).unwrap();
+            context.avm2.snapshot_domain_registry(context.gc_context)
         });
-        assert!(parent_chain_matches);
+        assert_eq!(restored_domains, source_domains);
     }
 
     #[test]

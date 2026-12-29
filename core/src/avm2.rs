@@ -20,7 +20,7 @@ use crate::avm2::stack::Stack;
 use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
-use crate::player_state::{Avm2DomainRecord, Avm2TranslationUnitRecord};
+use crate::player_state::{Avm2DomainRecord, Avm2TranslationUnitRecord, PlayerStateArchiveError};
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfMovie;
 use crate::{PlayerMode, PlayerRuntime};
@@ -362,6 +362,44 @@ impl<'gc> Avm2<'gc> {
                 }
             })
             .collect()
+    }
+
+    /// Recreate archived live domain IDs in parent-before-child order.
+    /// Existing domains must already match; dead registry slots cannot be
+    /// synthesized because their original weak handles have been discarded.
+    pub(crate) fn restore_domain_registry(
+        context: &mut UpdateContext<'gc>,
+        records: &[Avm2DomainRecord],
+    ) -> Result<Vec<Domain<'gc>>, PlayerStateArchiveError> {
+        let mut restored_domains = Vec::new();
+        for (index, record) in records.iter().enumerate() {
+            if record.id != index as u32 {
+                return Err(PlayerStateArchiveError::InvalidDomainRegistry);
+            }
+            let current = context.avm2.snapshot_domain_registry(context.gc_context);
+            if current.get(index) == Some(record) {
+                continue;
+            }
+            if current.len() != index || !record.live {
+                return Err(PlayerStateArchiveError::InvalidDomainRegistry);
+            }
+            let parent_id = record
+                .parent_id
+                .ok_or(PlayerStateArchiveError::InvalidDomainRegistry)?;
+            let parent = context
+                .avm2
+                .domain_by_id(context.gc_context, parent_id)
+                .ok_or(PlayerStateArchiveError::InvalidDomainRegistry)?;
+            let domain = Domain::movie_domain(context, parent);
+            if context.avm2.domain_id(context.gc_context, domain) != Some(record.id) {
+                return Err(PlayerStateArchiveError::InvalidDomainRegistry);
+            }
+            restored_domains.push(domain);
+        }
+        if context.avm2.snapshot_domain_registry(context.gc_context) != records {
+            return Err(PlayerStateArchiveError::InvalidDomainRegistry);
+        }
+        Ok(restored_domains)
     }
 
     /// Snapshot stable TranslationUnit IDs and their owning domains.

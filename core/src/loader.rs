@@ -385,6 +385,27 @@ pub fn reconstruct_load_bytes_target<'gc>(
     target
 }
 
+/// Rebuild a dynamic Loader movie in its archived AVM2 domain and register its
+/// current-frame ABC without running SymbolClass or eager script handlers.
+/// The returned root retains eager Script handles for normal first-frame work.
+#[allow(dead_code)] // Wired into full Player restore with LoaderManager rebinding.
+pub(crate) fn bootstrap_loader_movie_for_restore<'gc>(
+    context: &mut UpdateContext<'gc>,
+    movie: SwfMovie<'gc>,
+    domain: Avm2Domain<'gc>,
+    loader_info: LoaderInfoObject<'gc>,
+) -> Result<MovieClip<'gc>, crate::tag_utils::Error> {
+    context
+        .library
+        .library_for_movie_mut(movie)
+        .set_avm2_domain(domain);
+    let target = reconstruct_load_bytes_target(context, movie, loader_info);
+    let mut execution_limit = ExecutionLimit::none();
+    while !target.preload(context, &mut execution_limit) {}
+    target.register_eager_abc_for_restore(context, target.current_frame())?;
+    Ok(target)
+}
+
 /// Attach the pending LoadBytes root to its restored Loader display container,
 /// leaving LoaderInfo in the pre-completion state for the queued callback.
 pub fn attach_load_bytes_target<'gc>(
@@ -412,6 +433,11 @@ impl<'gc> LoadManager<'gc> {
     /// Whether any asynchronous or deferred load state is retained by this Player.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Enumerate current manager keys in deterministic SlotMap iteration order.
+    pub fn loader_handles(&self) -> Vec<LoaderHandle> {
+        self.0.keys().collect()
     }
 
     /// Find the stable manager key which owns an AVM2 LoaderInfo object.
@@ -468,12 +494,23 @@ impl<'gc> LoadManager<'gc> {
                         .ok_or(PlayerStateArchiveError::InvalidDomainRegistry)?,
                 ),
             };
+            let movie_domain_id = match (loader.vm_data, loader.movie, loader.movie_domain) {
+                (MovieLoaderVMData::Avm2 { .. }, Some(_), Some(domain)) => Some(
+                    avm2.domain_id(mc, domain)
+                        .ok_or(PlayerStateArchiveError::InvalidDomainRegistry)?,
+                ),
+                (MovieLoaderVMData::Avm2 { .. }, Some(_), None) => {
+                    return Err(PlayerStateArchiveError::InvalidDomainRegistry);
+                }
+                _ => None,
+            };
             archive.add_movie_loader(MovieLoaderArchiveRecord {
                 handle,
                 movie_data,
                 status,
                 vm_kind,
                 default_domain_id,
+                movie_domain_id,
             })?;
             if let MovieLoaderVMData::Avm2 { loader_info, .. } = loader.vm_data {
                 let stream = loader_info.loader_stream();
@@ -539,6 +576,41 @@ impl<'gc> LoadManager<'gc> {
         let loader = self.get_loader_mut(handle).unwrap();
         loader.self_handle = Some(handle);
         handle
+    }
+
+    /// Restore a parsed AVM2 `loadBytes` entry and return its new runtime key.
+    /// The archive key is intentionally not forced into the SlotMap: callers
+    /// must rebind LoaderInfo and deferred callbacks to the returned handle.
+    #[allow(dead_code)] // Used when full Player restore accepts active LoadBytes records.
+    pub(crate) fn restore_load_bytes_entry(
+        &mut self,
+        target_clip: DisplayObject<'gc>,
+        loader_info: LoaderInfoObject<'gc>,
+        movie: SwfMovie<'gc>,
+        default_domain: Avm2Domain<'gc>,
+        movie_domain: Avm2Domain<'gc>,
+    ) -> Option<LoaderHandle> {
+        if !movie.is_from_bytes() {
+            return None;
+        }
+        let loader = MovieLoader {
+            self_handle: None,
+            target_clip,
+            vm_data: MovieLoaderVMData::Avm2 {
+                loader_info,
+                context: None,
+                default_domain,
+                load_bytes_info: Some(LoadBytesInfo {
+                    loader_sandbox_type: movie.sandbox_type(),
+                }),
+            },
+            loader_status: LoaderStatus::Parsing,
+            movie: Some(movie),
+            movie_domain: Some(movie_domain),
+        };
+        let handle = self.add_loader(loader);
+        loader_info.rebind_owner_loader_handle(handle);
+        Some(handle)
     }
 
     /// Remove a completed loader.
@@ -618,6 +690,7 @@ impl<'gc> LoadManager<'gc> {
             vm_data,
             loader_status: LoaderStatus::Pending,
             movie: None,
+            movie_domain: None,
         };
         let handle = self.add_loader(loader);
         let loader = self.get_loader_mut(handle).unwrap();
@@ -718,6 +791,7 @@ impl<'gc> LoadManager<'gc> {
             vm_data,
             loader_status: LoaderStatus::Pending,
             movie: None,
+            movie_domain: None,
         };
         let handle = context.load_manager.add_loader(loader);
         MovieLoader::movie_loader_bytes(handle, context, loader_url, bytes)
@@ -903,6 +977,9 @@ pub struct MovieLoader<'gc> {
     /// completed and we expect the Player to periodically tick preload
     /// until loading completes.
     movie: Option<SwfMovie<'gc>>,
+
+    /// The actual AVM2 domain assigned once SWF data is parsed.
+    movie_domain: Option<Avm2Domain<'gc>>,
 }
 
 impl<'gc> MovieLoader<'gc> {
@@ -2039,10 +2116,12 @@ impl<'gc> MovieLoader<'gc> {
             Some(Self {
                 movie: old,
                 loader_status,
+                movie_domain,
                 ..
             }) => {
                 *loader_status = LoaderStatus::Parsing;
-                *old = Some(movie)
+                *old = Some(movie);
+                *movie_domain = matches!(vm_data, MovieLoaderVMData::Avm2 { .. }).then_some(domain);
             }
             _ => unreachable!(),
         };

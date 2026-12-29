@@ -1523,6 +1523,7 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
 struct LoaderInfoNodeCodec<'gc> {
     class: ClassObject<'gc>,
     movies: Vec<SwfMovie<'gc>>,
+    stage: DisplayObject<'gc>,
 }
 
 struct LoaderStageObjectNodeCodec<'gc> {
@@ -1568,16 +1569,17 @@ fn snapshot_loader_stage_object<'gc>(
             .proto()
             .is_some_and(|proto| Object::ptr_eq(proto, loader_class.prototype()))
     {
+        eprintln!(
+            "Loader StageObject rejected class/values/prototype: class={} values={}",
+            loader.base().instance_class() == loader_class.inner_class_definition(),
+            loader.base().values().len()
+        );
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
     let loader_display = match loader.display_object() {
         DisplayObject::LoaderDisplay(loader_display) => loader_display,
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
-    if loader_display.iter_render_list().next().is_some() {
-        // Child display objects need their own portable display-tree codec.
-        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-    }
     let loader_info = loader
         .get_slot(crate::avm2::globals::slots::flash_display_loader::_CONTENT_LOADER_INFO)
         .as_object()
@@ -1589,6 +1591,16 @@ fn snapshot_loader_stage_object<'gc>(
     {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
+    let children = loader_display.iter_render_list().collect::<Vec<_>>();
+    let content_root = match loader_info.loader_stream() {
+        LoaderStream::NotYetLoaded(_, root, _) => root,
+        LoaderStream::Swf(_, root) => Some(root),
+    };
+    let has_load_bytes_content = match children.as_slice() {
+        [] => false,
+        [child] if content_root.is_some_and(|root| DisplayObject::ptr_eq(*child, root)) => true,
+        _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+    };
 
     let (id, is_new) = graph.begin_node(loader.0, LOADER_STAGE_OBJECT_TYPE_TAG)?;
     if !is_new {
@@ -1607,6 +1619,7 @@ fn snapshot_loader_stage_object<'gc>(
             "kind":"loader_stage_object",
             "movie_data":movie_data.get(),
             "loader_info":loader_info_id.get(),
+            "has_load_bytes_content":has_load_bytes_content,
         }),
         vec![loader_info_id],
         Vec::new(),
@@ -1626,9 +1639,11 @@ fn snapshot_loader_info<'gc>(
     if info.loader().is_some() && owner_loader_handle.is_none() {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
-    let (movie, root, is_stage) = match info.loader_stream() {
-        LoaderStream::NotYetLoaded(movie, root, is_stage) => (movie, root, is_stage),
-        _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+    let (movie, root, is_stage, stream_kind) = match info.loader_stream() {
+        LoaderStream::NotYetLoaded(movie, root, is_stage) => {
+            (movie, root, is_stage, "not_yet_loaded")
+        }
+        LoaderStream::Swf(movie, root) => (movie, Some(root), false, "swf"),
     };
     #[cfg(feature = "serde")]
     let target_display_path: Option<crate::player_state::DisplayObjectPathSnapshot> =
@@ -1707,7 +1722,7 @@ fn snapshot_loader_info<'gc>(
             "movie_data":movie_data.get(),
             "is_stage":is_stage,
             "owner_loader_handle":owner_loader_handle,
-            "stream_kind":"not_yet_loaded",
+            "stream_kind":stream_kind,
             "has_display_root":target_display_path.is_some(),
             "target_display_path":target_display_path_json,
             "has_loader":loader_node.is_some(),
@@ -1741,6 +1756,8 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderStageObjectNodeCodec<'gc> {
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
         if payload["kind"].as_str() != Some("loader_stage_object")
             || payload["loader_info"].as_u64().is_none()
+            || (!payload["has_load_bytes_content"].is_null()
+                && payload["has_load_bytes_content"].as_bool().is_none())
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -1767,6 +1784,8 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderStageObjectNodeCodec<'gc> {
     ) -> Result<(), PlayerStateRestoreError> {
         if !record.weak_refs.is_empty()
             || record.payload["kind"].as_str() != Some("loader_stage_object")
+            || (!record.payload["has_load_bytes_content"].is_null()
+                && record.payload["has_load_bytes_content"].as_bool().is_none())
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -1844,10 +1863,14 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
         let has_display_root = payload["has_display_root"]
             .as_bool()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let stream_kind = payload["stream_kind"]
+            .as_str()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         validate_loader_info_display_path(payload, has_display_root)?;
         if payload["kind"].as_str() != Some("loader_info")
-            || payload["stream_kind"].as_str() != Some("not_yet_loaded")
+            || !matches!(stream_kind, "not_yet_loaded" | "swf")
             || (has_loader && payload["loader_node"].as_u64().is_none())
+            || (stream_kind == "swf" && !has_display_root)
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
         }
@@ -1879,11 +1902,15 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
         let has_display_root = record.payload["has_display_root"]
             .as_bool()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let stream_kind = record.payload["stream_kind"]
+            .as_str()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         validate_loader_info_display_path(&record.payload, has_display_root)?;
         if !record.weak_refs.is_empty()
             || record.payload["kind"].as_str() != Some("loader_info")
-            || record.payload["stream_kind"].as_str() != Some("not_yet_loaded")
+            || !matches!(stream_kind, "not_yet_loaded" | "swf")
             || (has_loader && record.payload["loader_node"].as_u64().is_none())
+            || (stream_kind == "swf" && !has_display_root)
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -1977,6 +2004,29 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
             .as_bool()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         let content_type = restore_loader_info_content_type(&record.payload["content_type"])?;
+        let stream = match stream_kind {
+            "not_yet_loaded" => LoaderStream::NotYetLoaded(movie, None, is_stage),
+            "swf" => {
+                if is_stage {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                }
+                #[cfg(feature = "serde")]
+                {
+                    let path = serde_json::from_value::<
+                        crate::player_state::DisplayObjectPathSnapshot,
+                    >(record.payload["target_display_path"].clone())
+                    .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                    let root = crate::loader::resolve_display_object_path(&path, self.stage, None)
+                        .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                    LoaderStream::Swf(movie, root)
+                }
+                #[cfg(not(feature = "serde"))]
+                {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+                }
+            }
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
         let expose_content = record.payload["expose_content"]
             .as_bool()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
@@ -1985,7 +2035,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderInfoNodeCodec<'gc> {
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         info.restore_snapshot_state(
             mc,
-            LoaderStream::NotYetLoaded(movie, None, is_stage),
+            stream,
             owner_loader,
             shared_events,
             uncaught_error_events,
@@ -3606,7 +3656,10 @@ pub(crate) fn player_state_node_codecs<'gc>(
             let class_key = class_key_from_json(&record.payload["bound_superclass"])?;
             superclasses.insert(
                 record.id.get(),
-                resolve_class_snapshot_key(context, class_key)?,
+                resolve_class_snapshot_key(context, class_key).map_err(|error| {
+                    eprintln!("function superclass lookup failed: {error:?}");
+                    error
+                })?,
             );
         }
     }
@@ -3770,6 +3823,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
         Box::new(LoaderInfoNodeCodec {
             class: context.avm2.classes().loaderinfo,
             movies,
+            stage: DisplayObject::Stage(context.stage),
         }),
         Box::new(Avm2ClassObjectNodeCodec {
             classes: custom_classes.clone(),

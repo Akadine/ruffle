@@ -340,7 +340,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 9;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 11;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -384,6 +384,9 @@ pub struct MovieLoaderArchiveRecord {
     /// AVM2 parent domain used to compile/preload a loaded SWF.
     #[cfg_attr(feature = "serde", serde(default))]
     pub default_domain_id: Option<u32>,
+    /// AVM2 domain actually assigned to the loaded movie, when it is a SWF.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub movie_domain_id: Option<u32>,
 }
 
 /// Stable archive representation of a Loader completion phase.
@@ -564,7 +567,10 @@ impl PlayerStateArchive {
     /// Validate format metadata and ensure every serialized edge is resolvable.
     pub fn validate(&self) -> Result<(), PlayerStateArchiveError> {
         if self.format != PLAYER_STATE_ARCHIVE_FORMAT
-            || !matches!(self.version, 5 | 6 | 7 | 8 | PLAYER_STATE_ARCHIVE_VERSION)
+            || !matches!(
+                self.version,
+                5 | 6 | 7 | 8 | 9 | 10 | PLAYER_STATE_ARCHIVE_VERSION
+            )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
         {
             return Err(PlayerStateArchiveError::UnsupportedFormat);
@@ -647,6 +653,12 @@ impl PlayerStateArchive {
                 || loader
                     .movie_data
                     .is_some_and(|id| id.0 as usize >= self.swf_movies.len())
+                || loader.movie_domain_id.is_some_and(|domain_id| {
+                    !self
+                        .avm2_domains
+                        .get(domain_id as usize)
+                        .is_some_and(|domain| domain.live)
+                })
         }) {
             return Err(PlayerStateArchiveError::InvalidSwfMovieData);
         }
@@ -1266,6 +1278,12 @@ mod tests {
         assert_eq!(restored.loader_url(), movie.loader_url());
         assert_eq!(restored.is_from_bytes(), movie.is_from_bytes());
         assert_eq!(restored.sandbox_type(), movie.sandbox_type());
+
+        let mut schema_10_json = serde_json::to_value(&cold_archive).unwrap();
+        schema_10_json["version"] = serde_json::json!(10);
+        let schema_10 =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&schema_10_json).unwrap()).unwrap();
+        assert_eq!(schema_10.swf_movies.len(), cold_archive.swf_movies.len());
 
         let mut legacy_json = serde_json::to_value(&cold_archive).unwrap();
         let legacy_object = legacy_json.as_object_mut().unwrap();

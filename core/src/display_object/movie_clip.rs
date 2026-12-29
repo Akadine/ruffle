@@ -302,6 +302,20 @@ impl<'gc> MovieClipData<'gc> {
 }
 
 impl<'gc> MovieClip<'gc> {
+    /// Rebind a cold-bootstrap root to its restored LoaderInfo shell.
+    pub(crate) fn set_loader_info_for_restore(
+        self,
+        mc: &Mutation<'gc>,
+        loader_info: LoaderInfoObject<'gc>,
+    ) {
+        unlock!(
+            Gc::write(mc, self.0.shared.get()),
+            MovieClipShared,
+            loader_info
+        )
+        .set(Some(loader_info));
+    }
+
     pub fn downgrade(self) -> MovieClipWeak<'gc> {
         MovieClipWeak(Gc::downgrade(self.0))
     }
@@ -410,7 +424,7 @@ impl<'gc> MovieClip<'gc> {
         });
 
         assert!(
-            write.shared.get().loader_info.is_none(),
+            write.shared.get().loader_info.get().is_none(),
             "Called replace_movie on a clip with LoaderInfo set"
         );
 
@@ -2957,7 +2971,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn loader_info(self) -> Option<LoaderInfoObject<'gc>> {
-        self.0.shared.get().loader_info
+        self.0.shared.get().loader_info.get()
     }
 
     fn allow_as_mask(self) -> bool {
@@ -4930,7 +4944,7 @@ struct MovieClipShared<'gc> {
     /// This is always `None` for the AVM1 root movie.
     /// However, it will be set for an AVM1 movie loaded from AVM2
     /// via `Loader`
-    loader_info: Option<LoaderInfoObject<'gc>>,
+    loader_info: Lock<Option<LoaderInfoObject<'gc>>>,
 
     /// Eager scripts whose TranslationUnits were registered by cold restore;
     /// initializers still run in their normal first-frame order.
@@ -5007,7 +5021,7 @@ impl<'gc> MovieClipShared<'gc> {
             preload_progress: Default::default(),
             exported_name: Lock::new(None),
             avm2_class: Lock::new(None),
-            loader_info,
+            loader_info: Lock::new(loader_info),
             loaded_eager_scripts: RefLock::new(HashMap::new()),
             importer_movie,
         }

@@ -235,6 +235,11 @@ impl<'gc> LoaderInfoObject<'gc> {
         self.0.owner_loader_handle.get()
     }
 
+    /// Replace the archive-time handle with the newly allocated runtime key.
+    pub(crate) fn rebind_owner_loader_handle(self, handle: crate::loader::LoaderHandle) {
+        self.0.owner_loader_handle.set(Some(handle));
+    }
+
     /// Rebind the StageObject edge only when the restored manager identity
     /// matches the stable key retained by the LoaderInfo shell.
     pub fn bind_owner_loader(
