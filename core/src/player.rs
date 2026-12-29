@@ -4605,6 +4605,14 @@ mod player_state_tests {
             archive.movie_loaders[0].status,
             crate::player_state::MovieLoaderArchiveStatus::Succeeded
         );
+        let expected_tag_stream_position = archive
+            .nodes
+            .iter()
+            .find(|node| node.type_tag == "ruffle.avm2.loader_stage_object.v1")
+            .unwrap()
+            .payload["content_root_state"]["tag_stream_position"]
+            .as_u64()
+            .unwrap();
 
         let cold = PlayerBuilder::new()
             .with_movie(host_movie)
@@ -4626,6 +4634,7 @@ mod player_state_tests {
             };
             let root = root.as_movie_clip().unwrap();
             assert_eq!(root.current_frame(), 1);
+            assert_eq!(root.tag_stream_position(), expected_tag_stream_position);
             assert!(root.playing());
             assert_eq!(root.iter_render_list().count(), 0);
             assert_eq!(context.post_frame_callbacks.len(), 0);
