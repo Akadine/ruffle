@@ -130,6 +130,9 @@ fn restore_display_child_records<'gc>(
             (Some("text"), DisplayObject::Text(text)) => {
                 text.set_object2(context, child_stage);
             }
+            (Some("edit_text"), DisplayObject::EditText(edit_text)) => {
+                edit_text.set_object2(context, child_stage);
+            }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
         }
         let matrix = child["matrix"]
@@ -2890,7 +2893,7 @@ impl Player {
                             match child["display_kind"].as_str().or(Some("loader_display")) {
                                 Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
                                 Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
-                                Some("graphic" | "morph_shape" | "text") => {
+                                Some("graphic" | "morph_shape" | "text" | "edit_text") => {
                                     "ruffle.avm2.character_stage_object.v1"
                                 }
                                 _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
@@ -2937,14 +2940,26 @@ impl Player {
                         }
                         _ => false,
                     };
+                    let edit_text_state_valid = match payload["display_kind"].as_str() {
+                        Some("edit_text") if archive.version >= 16 => {
+                            crate::avm2::player_state::validate_edit_text_runtime_state(
+                                &payload["edit_text_state"],
+                            )
+                        }
+                        Some("graphic" | "morph_shape" | "text") => {
+                            payload["edit_text_state"].is_null()
+                        }
+                        _ => false,
+                    };
                     if payload["kind"].as_str() != Some("character_stage_object")
                         || !matches!(
                             payload["display_kind"].as_str(),
-                            Some("graphic" | "morph_shape" | "text")
+                            Some("graphic" | "morph_shape" | "text" | "edit_text")
                         )
                         || movie_id.is_none_or(|id| id >= archive.swf_movies.len())
                         || character_id.is_none()
                         || !class_descriptor_valid
+                        || !edit_text_state_valid
                         || payload["properties"].as_array().is_none()
                         || payload["slots"].as_array().is_none()
                         || !node.weak_refs.is_empty()
@@ -3019,7 +3034,7 @@ impl Player {
                                 match child["display_kind"].as_str().or(Some("loader_display")) {
                                     Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
                                     Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
-                                    Some("graphic" | "morph_shape" | "text") => {
+                                    Some("graphic" | "morph_shape" | "text" | "edit_text") => {
                                         "ruffle.avm2.character_stage_object.v1"
                                     }
                                     _ => {
@@ -3304,6 +3319,23 @@ impl Player {
                     restore_shells,
                     &codec_refs,
                 )?;
+                for node in archive_for_restore.nodes.iter().filter(|node| {
+                    node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                        && node.payload["display_kind"].as_str() == Some("edit_text")
+                }) {
+                    let stage_object = crate::avm2::player_state::restore_object_root(
+                        &graph,
+                        NodeId::from_u32(node.id.get())
+                            .ok_or(crate::player_state::PlayerStateRestoreError::MissingNode)?,
+                    )?
+                    .as_stage_object()
+                    .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    crate::avm2::player_state::restore_character_stage_object_runtime_state(
+                        context,
+                        stage_object,
+                        &node.payload,
+                    )?;
+                }
                 let mut pending_root_children = Vec::new();
                 for (
                     archived_handle,
@@ -5487,6 +5519,139 @@ mod player_state_tests {
                 Some("checkpointText")
             );
             assert!(restored_text.object2().is_some());
+        });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn movie_clip_child_cold_restores_edit_text_value() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/edittext_width_height/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let movie = context
+                .stage
+                .root_clip()
+                .expect("edit-text fixture should have a root MovieClip")
+                .movie();
+            let template = (1..=u16::MAX)
+                .find_map(|id| {
+                    context
+                        .library
+                        .library_for_movie(movie)
+                        .and_then(|library| library.character_by_id(id))
+                        .and_then(|character| match character {
+                            crate::character::Character::EditText(edit_text) => Some(edit_text),
+                            _ => None,
+                        })
+                })
+                .expect("edit-text fixture should contain an EditText character");
+            let parent = crate::display_object::MovieClip::new(movie, context.gc_context);
+            let parent_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                parent.into(),
+                context.avm2.classes().movieclip,
+            );
+            parent.set_object2(context, parent_object);
+            let edit_text = template.instantiate(context.gc_context);
+            edit_text.set_text(
+                crate::string::WStr::from_units(b"checkpoint value"),
+                context,
+            );
+            edit_text.set_editable(false);
+            edit_text.set_multiline(true, context);
+            edit_text.set_has_background(true);
+            edit_text.set_background_color(swf::Color::RED);
+            edit_text.set_max_chars(128);
+            edit_text.set_width(context, 240.0);
+            edit_text.set_height(context, 48.0);
+            edit_text.set_selection(Some(crate::display_object::TextSelection::for_range(2, 5)));
+            let edit_text_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                edit_text.into(),
+                context.avm2.classes().textfield,
+            );
+            edit_text.set_object2(context, edit_text_object);
+            edit_text.set_depth(9);
+            edit_text.set_parent(context, Some(parent.into()));
+            parent.replace_at_depth(context, edit_text.into(), 9);
+
+            let mut builder = PlayerStateGraphBuilder::new("e".repeat(64), header.clone());
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                parent_object.into(),
+                context,
+                &mut builder,
+            )
+            .unwrap();
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            let edit_text_node = archive
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                        && node.payload["display_kind"] == "edit_text"
+                })
+                .expect("EditText node should be present in the runtime graph");
+            assert!(crate::avm2::player_state::validate_edit_text_runtime_state(
+                &edit_text_node.payload["edit_text_state"]
+            ));
+            let mut malformed_edit_state = edit_text_node.payload["edit_text_state"].clone();
+            malformed_edit_state["width"] = serde_json::Value::Null;
+            assert!(
+                !crate::avm2::player_state::validate_edit_text_runtime_state(&malformed_edit_state)
+            );
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored_edit_text = crate::avm2::player_state::restore_object_root(
+                &graph,
+                NodeId::from_u32(edit_text_node.id.get()).unwrap(),
+            )
+            .unwrap()
+            .as_stage_object()
+            .unwrap();
+            crate::avm2::player_state::restore_character_stage_object_runtime_state(
+                context,
+                restored_edit_text,
+                &edit_text_node.payload,
+            )
+            .unwrap();
+            let DisplayObject::EditText(restored_edit_text) = restored_edit_text.display_object()
+            else {
+                panic!("restored node should be an EditText");
+            };
+            assert_eq!(
+                restored_edit_text.text().as_wstr(),
+                crate::string::WStr::from_units(b"checkpoint value")
+            );
+            assert!(!restored_edit_text.is_editable());
+            assert!(restored_edit_text.is_multiline());
+            assert!(restored_edit_text.has_background());
+            assert_eq!(restored_edit_text.background_color(), swf::Color::RED);
+            assert_eq!(restored_edit_text.max_chars(), 128);
+            assert_eq!(restored_edit_text.width(), 240.0);
+            assert_eq!(restored_edit_text.height(), 48.0);
+            let selection = restored_edit_text.selection().unwrap();
+            assert_eq!((selection.from(), selection.to()), (2, 5));
         });
     }
 
