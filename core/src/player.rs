@@ -91,6 +91,100 @@ use web_time::Instant;
 #[cfg(feature = "default_font")]
 pub const FALLBACK_DEVICE_FONT: &[u8] = include_bytes!("../assets/notosans.subset.ttf.gz");
 
+fn restore_display_child_records<'gc>(
+    context: &mut UpdateContext<'gc>,
+    parent: DisplayObject<'gc>,
+    children: &[serde_json::Value],
+    graph: &crate::player_state::RestoredPlayerGraph<'gc>,
+) -> Result<(), PlayerStateOperationError> {
+    let container = parent
+        .as_container()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    for child in children {
+        let child_node = child["node_id"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let child_stage = restore_object_root(graph, child_node)?
+            .as_stage_object()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let child_display = child_stage.display_object();
+        match (
+            child["display_kind"].as_str().or(Some("loader_display")),
+            child_display,
+        ) {
+            (Some("loader_display"), DisplayObject::LoaderDisplay(_)) => {}
+            (Some("movie_clip"), DisplayObject::MovieClip(movie_clip)) => {
+                movie_clip.set_object2(context, child_stage);
+            }
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
+        }
+        let matrix = child["matrix"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let translation = |index: usize| {
+            matrix[index]
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)
+        };
+        child_display.set_matrix(Matrix {
+            a: matrix[0]
+                .as_f64()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)? as f32,
+            b: matrix[1]
+                .as_f64()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)? as f32,
+            c: matrix[2]
+                .as_f64()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)? as f32,
+            d: matrix[3]
+                .as_f64()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)? as f32,
+            tx: swf::Twips::new(translation(4)?),
+            ty: swf::Twips::new(translation(5)?),
+        });
+        let color = child["color_transform"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let color_value = |index: usize| {
+            color[index]
+                .as_i64()
+                .and_then(|value| i16::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)
+        };
+        child_display.set_color_transform(swf::ColorTransform {
+            r_multiply: swf::Fixed8::from_bits(color_value(0)?),
+            g_multiply: swf::Fixed8::from_bits(color_value(1)?),
+            b_multiply: swf::Fixed8::from_bits(color_value(2)?),
+            a_multiply: swf::Fixed8::from_bits(color_value(3)?),
+            r_add: color_value(4)?,
+            g_add: color_value(5)?,
+            b_add: color_value(6)?,
+            a_add: color_value(7)?,
+        });
+        child_display.set_visible(
+            context,
+            child["visible"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        if !child["name"].is_null() {
+            let name = crate::player_state::SnapshotString::from_json_value(&child["name"])
+                .and_then(|name| name.to_wstring())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            child_display.set_name(context.gc_context, AvmString::new(context.gc_context, name));
+        }
+        let depth = child["depth"]
+            .as_i64()
+            .and_then(|depth| i32::try_from(depth).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        container.replace_at_depth(context, child_display, depth);
+    }
+    Ok(())
+}
+
 #[derive(Collect)]
 #[collect(no_drop)]
 struct GcRoot<'gc> {
@@ -2677,14 +2771,42 @@ impl Player {
                     let movie_id = payload["movie_data"]
                         .as_u64()
                         .and_then(|id| usize::try_from(id).ok());
+                    let children = payload["children"].as_array();
                     if payload["kind"].as_str() != Some("movie_clip_stage_object")
                         || movie_id.is_none_or(|movie_id| movie_id >= archive.swf_movies.len())
                         || payload["playing"].as_bool().is_none()
                         || payload["properties"].as_array().is_none()
                         || payload["slots"].as_array().is_none()
+                        || children.is_none_or(|children| {
+                            children
+                                .iter()
+                                .any(|child| child["display_kind"].as_str().is_none())
+                                || crate::avm2::player_state::validate_display_child_records(
+                                    children,
+                                )
+                                .is_err()
+                        })
                         || !node.weak_refs.is_empty()
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                    for child in children.into_iter().flatten() {
+                        let child_id = child["node_id"]
+                            .as_u64()
+                            .and_then(|id| u32::try_from(id).ok())
+                            .and_then(NodeId::from_u32)
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                        let expected_type =
+                            match child["display_kind"].as_str().or(Some("loader_display")) {
+                                Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
+                                Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
+                                _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
+                            };
+                        if !archive.nodes.iter().any(|candidate| {
+                            candidate.id == child_id && candidate.type_tag == expected_type
+                        }) {
+                            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                        }
                     }
                 }
                 "ruffle.avm2.loader_stage_object.v1" => {
@@ -3279,6 +3401,20 @@ impl Player {
                             .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
                         container.replace_at_depth(context, child_display, depth);
                     }
+                }
+                for node in archive_for_restore
+                    .nodes
+                    .iter()
+                    .filter(|node| node.type_tag == "ruffle.avm2.movie_clip_stage_object.v1")
+                {
+                    let children = node.payload["children"]
+                        .as_array()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                    let parent = restore_object_root(&graph, node.id)?
+                        .as_stage_object()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                        .display_object();
+                    restore_display_child_records(context, parent, children, &graph)?;
                 }
                 let mut loader_display_paths = archive_for_restore
                     .nodes
@@ -4155,6 +4291,26 @@ mod player_state_tests {
                 crate::avm2::Value::Object(child_object.into()),
                 context.gc_context,
             );
+            let nested = crate::display_object::MovieClip::new(root.movie(), context.gc_context);
+            let nested_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                nested.into(),
+                context.avm2.classes().movieclip,
+            );
+            nested.set_object2(context, nested_object);
+            nested.set_depth(200);
+            nested.stop(context);
+            nested.set_name(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "nestedCheckpointChild"),
+            );
+            nested.set_parent(context, Some(child.into()));
+            nested_object.set_dynamic_property(
+                AvmString::new_utf8(context.gc_context, "nestedState"),
+                crate::avm2::Value::Integer(177),
+                context.gc_context,
+            );
+            child.replace_at_depth(context, nested.into(), 200);
             root.replace_at_depth(context, child.into(), 100);
         });
         let captured = player
@@ -4181,6 +4337,13 @@ mod player_state_tests {
             .find(|node| node.type_tag == "ruffle.avm2.movie_clip_stage_object.v1")
             .expect("script-created MovieClip child state should be present");
         assert_eq!(movie_clip_child.payload["playing"].as_bool(), Some(false));
+        assert_eq!(
+            movie_clip_child.payload["children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         let completed_loader_root = captured
             .nodes
             .iter()
@@ -4286,6 +4449,24 @@ mod player_state_tests {
                     "selfReference",
                 )),
                 Some(crate::avm2::Value::Object(back)) if Avm2Object::ptr_eq(back, child_object.into())
+            ));
+            let nested_child = restored_child
+                .as_movie_clip()
+                .unwrap()
+                .iter_render_list()
+                .next()
+                .expect("nested runtime-created MovieClip child should be restored");
+            assert!(matches!(nested_child, DisplayObject::MovieClip(_)));
+            assert!(!nested_child.as_movie_clip().unwrap().playing());
+            let nested_object = nested_child
+                .object2()
+                .expect("nested MovieClip should have its AVM2 StageObject");
+            assert!(matches!(
+                nested_object.get_dynamic_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "nestedState",
+                )),
+                Some(crate::avm2::Value::Integer(177))
             ));
         });
         let header = player.snapshot_state_header().unwrap();
