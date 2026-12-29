@@ -837,6 +837,18 @@ impl<'gc> EditText<'gc> {
         self.0.variable.get()
     }
 
+    /// Restore a saved variable path without resetting text or binding early.
+    ///
+    /// Full Player restore rebinds variable-backed fields after the AVM1 graph
+    /// and their parent display objects have been restored.
+    pub(crate) fn restore_variable_path(
+        self,
+        variable: Option<AvmString<'gc>>,
+        mc: &Mutation<'gc>,
+    ) {
+        unlock!(Gc::write(mc, self.0), EditTextData, variable).set(variable);
+    }
+
     pub fn set_variable(
         self,
         variable: Option<AvmString<'gc>>,

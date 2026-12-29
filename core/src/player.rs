@@ -6073,7 +6073,7 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn movie_clip_child_cold_restores_swf_bound_edit_text_variable() {
+    fn movie_clip_child_cold_restores_runtime_edit_text_state() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/textfield_variable/test.swf");
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
@@ -6169,6 +6169,13 @@ mod player_state_tests {
                 style,
             );
             edit_text.set_style_sheet_avm2(context, Some(style_sheet));
+            edit_text.restore_variable_path(
+                Some(crate::string::AvmString::new(
+                    context.gc_context,
+                    crate::string::WStr::from_units(b"runtimeVariable").to_owned(),
+                )),
+                context.gc_context,
+            );
             let edit_text_object = crate::avm2::object::StageObject::for_display_object(
                 context.gc_context,
                 edit_text.into(),
@@ -6209,9 +6216,9 @@ mod player_state_tests {
             );
             assert_eq!(
                 edit_text_node.payload["edit_text_state"]["variable"],
-                crate::player_state::SnapshotString::from_wstr(
-                    template.variable().unwrap().as_wstr()
-                )
+                crate::player_state::SnapshotString::from_wstr(crate::string::WStr::from_units(
+                    b"runtimeVariable"
+                ))
                 .to_json_value()
             );
             let codecs =
@@ -6251,18 +6258,24 @@ mod player_state_tests {
             let mut mismatched_variable_payload = edit_text_node.payload.clone();
             mismatched_variable_payload["edit_text_state"]["variable"] =
                 crate::player_state::SnapshotString::from_wstr(crate::string::WStr::from_units(
-                    b"otherVariable",
+                    b"otherRuntimeVariable",
                 ))
                 .to_json_value();
-            assert!(matches!(
-                crate::avm2::player_state::restore_character_stage_object_runtime_state(
-                    context,
-                    restored_edit_text,
-                    &mismatched_variable_payload,
-                    &graph,
-                ),
-                Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData)
-            ));
+            crate::avm2::player_state::restore_character_stage_object_runtime_state(
+                context,
+                restored_edit_text,
+                &mismatched_variable_payload,
+                &graph,
+            )
+            .unwrap();
+            let DisplayObject::EditText(mismatched_edit_text) = restored_edit_text.display_object()
+            else {
+                panic!("restored node should be an EditText");
+            };
+            assert_eq!(
+                mismatched_edit_text.variable().unwrap().as_wstr(),
+                crate::string::WStr::from_units(b"otherRuntimeVariable")
+            );
             crate::avm2::player_state::restore_character_stage_object_runtime_state(
                 context,
                 restored_edit_text,
@@ -6276,7 +6289,7 @@ mod player_state_tests {
             };
             assert_eq!(
                 restored_edit_text.variable().unwrap().as_wstr(),
-                template.variable().unwrap().as_wstr()
+                crate::string::WStr::from_units(b"runtimeVariable")
             );
             assert!(
                 restored_edit_text
