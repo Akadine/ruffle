@@ -3043,6 +3043,21 @@ impl Player {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
                 }
+                "ruffle.avm2.text_line_stage_object.v1" => {
+                    let movie_id = node.payload["movie_data"]
+                        .as_u64()
+                        .and_then(|id| usize::try_from(id).ok());
+                    if archive.version < 21
+                        || movie_id.is_none_or(|id| id >= archive.swf_movies.len())
+                        || !crate::avm2::player_state::validate_text_line_stage_object_edges(
+                            &node.payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
                 "ruffle.avm2.loader_stage_object.v1" => {
                     let payload = &node.payload;
                     let loader_info_id = payload["loader_info"]
@@ -3396,11 +3411,12 @@ impl Player {
                     &codec_refs,
                 )?;
                 for node in archive_for_restore.nodes.iter().filter(|node| {
-                    node.type_tag == "ruffle.avm2.character_stage_object.v1"
-                        && matches!(
-                            node.payload["display_kind"].as_str(),
-                            Some("edit_text" | "bitmap")
-                        )
+                    node.type_tag == "ruffle.avm2.text_line_stage_object.v1"
+                        || (node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                            && matches!(
+                                node.payload["display_kind"].as_str(),
+                                Some("edit_text" | "bitmap")
+                            ))
                 }) {
                     let stage_object = crate::avm2::player_state::restore_object_root(
                         &graph,
@@ -3409,12 +3425,20 @@ impl Player {
                     )?
                     .as_stage_object()
                     .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
-                    crate::avm2::player_state::restore_character_stage_object_runtime_state(
-                        context,
-                        stage_object,
-                        &node.payload,
-                        &graph,
-                    )?;
+                    if node.type_tag == "ruffle.avm2.text_line_stage_object.v1" {
+                        crate::avm2::player_state::restore_text_line_stage_object_runtime_state(
+                            context,
+                            stage_object,
+                            &node.payload,
+                        )?;
+                    } else {
+                        crate::avm2::player_state::restore_character_stage_object_runtime_state(
+                            context,
+                            stage_object,
+                            &node.payload,
+                            &graph,
+                        )?;
+                    }
                 }
                 let mut pending_root_children = Vec::new();
                 for (
@@ -6115,6 +6139,114 @@ mod player_state_tests {
         cold_player
             .restore_runtime_archive(&archive, &swf_hash)
             .expect("full Player restore should validate StyleSheet graph edges");
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn detached_text_line_stage_object_cold_restores_fte_fallback() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/textblock_releaselines/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let movie = context.stage.root_clip().unwrap().movie();
+            let fallback =
+                crate::display_object::EditText::new_fte(context, movie, 0.0, 0.0, 80.0, 16.0);
+            fallback.set_text(crate::string::WStr::from_units(b"checkpoint"), context);
+            let text_line = crate::display_object::TextLine::new(context, movie, fallback);
+            text_line.set_specified_width(80.0);
+            text_line.set_raw_text_length(10);
+            text_line.set_begin_index(0);
+            text_line.set_end_index(10);
+            text_line.set_line_index(2);
+            text_line.set_validity(
+                crate::fte::TextLineValidity::UserInvalid(crate::string::AvmString::new_utf8(
+                    context.gc_context,
+                    "checkpoint state",
+                )),
+                context.gc_context,
+            );
+            let stage_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                text_line.into(),
+                context.avm2.classes().textline,
+            );
+            text_line.set_object2(context, stage_object);
+
+            let mut builder = PlayerStateGraphBuilder::new("f".repeat(64), header.clone());
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                stage_object.into(),
+                context,
+                &mut builder,
+            )
+            .expect("detached FTE TextLine should have a typed snapshot");
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            let record = archive
+                .nodes
+                .iter()
+                .find(|node| node.id == root_node)
+                .unwrap();
+            assert_eq!(record.type_tag, "ruffle.avm2.text_line_stage_object.v1");
+            assert!(
+                crate::avm2::player_state::validate_text_line_stage_object_edges(
+                    &record.payload,
+                    &record.strong_refs,
+                    &record.weak_refs,
+                )
+            );
+            let mut malformed = record.payload.clone();
+            malformed["fallback_format"]["size"] = serde_json::Value::String("bad".into());
+            assert!(!crate::avm2::player_state::validate_text_line_stage_object_state(&malformed));
+
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored_stage = crate::avm2::player_state::restore_object_root(&graph, root_node)
+                .unwrap()
+                .as_stage_object()
+                .unwrap();
+            crate::avm2::player_state::restore_text_line_stage_object_runtime_state(
+                context,
+                restored_stage,
+                &record.payload,
+            )
+            .unwrap();
+            let DisplayObject::TextLine(restored_line) = restored_stage.display_object() else {
+                panic!("restored StageObject should be a TextLine");
+            };
+            assert!(restored_line.fallback().is_fte());
+            assert_eq!(
+                restored_line.fallback().text().as_wstr(),
+                crate::string::WStr::from_units(b"checkpoint")
+            );
+            assert_eq!(restored_line.fallback().width(), 80.0);
+            assert_eq!(restored_line.fallback().height(), 16.0);
+            assert_eq!(restored_line.specified_width(), 80.0);
+            assert_eq!(restored_line.line_index(), 2);
+            assert!(matches!(
+                restored_line.validity(),
+                crate::fte::TextLineValidity::UserInvalid(value)
+                    if value.as_wstr() == crate::string::WStr::from_units(b"checkpoint state")
+            ));
+        });
     }
 
     #[cfg(feature = "serde")]
