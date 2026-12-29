@@ -5600,6 +5600,18 @@ mod player_state_tests {
             assert!(crate::avm2::player_state::validate_edit_text_runtime_state(
                 &schema16_edit_state
             ));
+            let mut non_finite_text_format = crate::html::TextFormat::empty();
+            non_finite_text_format.size = Some(f64::NAN);
+            edit_text.set_new_text_format(non_finite_text_format);
+            let mut rejected_builder = PlayerStateGraphBuilder::new("f".repeat(64), header.clone());
+            assert!(matches!(
+                crate::avm2::player_state::snapshot_object_root(
+                    parent_object.into(),
+                    context,
+                    &mut rejected_builder
+                ),
+                Err(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)
+            ));
             let codecs =
                 crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
             let codec_refs = codecs
