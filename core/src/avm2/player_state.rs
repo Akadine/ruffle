@@ -23,7 +23,10 @@ use crate::avm2::value::Avm2ValueSnapshot;
 use crate::avm2::vector::VectorStorage;
 use crate::character::Character;
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, LoaderDisplay, MovieClip, TDisplayObject as _};
+use crate::display_object::{
+    DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _,
+};
+use crate::html::TextFormat;
 use crate::loader::ContentType;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateHeader,
@@ -1554,6 +1557,7 @@ enum CharacterStageKind {
     Graphic,
     MorphShape,
     Text,
+    EditText,
 }
 
 impl CharacterStageKind {
@@ -1562,6 +1566,7 @@ impl CharacterStageKind {
             Self::Graphic => "graphic",
             Self::MorphShape => "morph_shape",
             Self::Text => "text",
+            Self::EditText => "edit_text",
         }
     }
 
@@ -1570,9 +1575,163 @@ impl CharacterStageKind {
             "graphic" => Some(Self::Graphic),
             "morph_shape" => Some(Self::MorphShape),
             "text" => Some(Self::Text),
+            "edit_text" => Some(Self::EditText),
             _ => None,
         }
     }
+}
+
+fn text_format_matches(left: &TextFormat, right: &TextFormat) -> bool {
+    left.font == right.font
+        && left.size == right.size
+        && left.color == right.color
+        && left.align == right.align
+        && left.bold == right.bold
+        && left.italic == right.italic
+        && left.underline == right.underline
+        && left.left_margin == right.left_margin
+        && left.right_margin == right.right_margin
+        && left.indent == right.indent
+        && left.block_indent == right.block_indent
+        && left.kerning == right.kerning
+        && left.leading == right.leading
+        && left.letter_spacing == right.letter_spacing
+        && left.tab_stops == right.tab_stops
+        && left.bullet == right.bullet
+        && left.url == right.url
+        && left.target == right.target
+        && left.display == right.display
+}
+
+fn edit_text_snapshot_is_supported(instance: EditText<'_>, template: EditText<'_>) -> bool {
+    if instance.style_sheet().is_some()
+        || instance.is_fte()
+        || instance.variable().is_some()
+        || !text_format_matches(&instance.new_text_format(), &template.new_text_format())
+    {
+        return false;
+    }
+
+    let instance_spans = instance.spans();
+    let template_spans = template.spans();
+    let mut instance_iter = instance_spans.iter_spans();
+    let mut template_iter = template_spans.iter_spans();
+    let Some(instance_span) = instance_iter.next() else {
+        return false;
+    };
+    let Some(template_span) = template_iter.next() else {
+        return false;
+    };
+    instance_iter.next().is_none()
+        && template_iter.next().is_none()
+        && instance_span.3.image.is_none()
+        && template_span.3.image.is_none()
+        && text_format_matches(
+            &instance_span.3.get_text_format(),
+            &template_span.3.get_text_format(),
+        )
+}
+
+fn snapshot_edit_text_runtime_state(edit_text: EditText<'_>) -> serde_json::Value {
+    let restrict = edit_text
+        .restrict()
+        .map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value());
+    let background = edit_text.background_color();
+    let border = edit_text.border_color();
+    let autosize = match edit_text.autosize() {
+        crate::display_object::AutoSizeMode::None => "none",
+        crate::display_object::AutoSizeMode::Left => "left",
+        crate::display_object::AutoSizeMode::Center => "center",
+        crate::display_object::AutoSizeMode::Right => "right",
+    };
+    serde_json::json!({
+        "text":SnapshotString::from_wstr(edit_text.text().as_wstr()).to_json_value(),
+        "html_text":SnapshotString::from_wstr(edit_text.html_text().as_wstr()).to_json_value(),
+        "is_html":edit_text.is_html(),
+        "editable":edit_text.is_editable(),
+        "mouse_wheel":edit_text.is_mouse_wheel_enabled(),
+        "multiline":edit_text.is_multiline(),
+        "password":edit_text.is_password(),
+        "restrict":restrict,
+        "selectable":edit_text.is_selectable(),
+        "word_wrap":edit_text.is_word_wrap(),
+        "autosize":autosize,
+        "has_background":edit_text.has_background(),
+        "background":[background.r,background.g,background.b,background.a],
+        "has_border":edit_text.has_border(),
+        "border":[border.r,border.g,border.b,border.a],
+        "condense_white":edit_text.condense_white(),
+        "always_show_selection":edit_text.always_show_selection(),
+        "device_font":edit_text.is_device_font(),
+        "max_chars":edit_text.max_chars(),
+        "width":edit_text.width(),
+        "height":edit_text.height(),
+        "scroll":edit_text.scroll(),
+        "hscroll":edit_text.hscroll(),
+        "selection":edit_text.selection().map(|selection| {
+            serde_json::json!({"from":selection.from(),"to":selection.to()})
+        }),
+    })
+}
+
+pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> bool {
+    let finite_number = |key: &str| value[key].as_f64().is_some_and(f64::is_finite);
+    let valid_color = |key: &str| {
+        value[key].as_array().is_some_and(|components| {
+            components.len() == 4
+                && components
+                    .iter()
+                    .all(|component| component.as_u64().is_some_and(|value| value <= 255))
+        })
+    };
+    let valid_restrict = value["restrict"].is_null()
+        || SnapshotString::from_json_value(&value["restrict"]).is_some();
+    let valid_selection = value["selection"].is_null()
+        || (value["selection"]["from"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .is_some()
+            && value["selection"]["to"]
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .is_some());
+    SnapshotString::from_json_value(&value["text"]).is_some()
+        && SnapshotString::from_json_value(&value["html_text"]).is_some()
+        && value["is_html"].as_bool().is_some()
+        && [
+            "editable",
+            "mouse_wheel",
+            "multiline",
+            "password",
+            "selectable",
+            "word_wrap",
+            "has_background",
+            "has_border",
+            "condense_white",
+            "always_show_selection",
+            "device_font",
+        ]
+        .iter()
+        .all(|key| value[*key].as_bool().is_some())
+        && valid_restrict
+        && matches!(
+            value["autosize"].as_str(),
+            Some("none" | "left" | "center" | "right")
+        )
+        && valid_color("background")
+        && valid_color("border")
+        && value["max_chars"]
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .is_some()
+        && finite_number("width")
+        && finite_number("height")
+        && value["scroll"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .is_some()
+        && finite_number("hscroll")
+        && valid_selection
 }
 
 struct CharacterStageObjectNodeCodec<'gc> {
@@ -1694,6 +1853,7 @@ fn snapshot_movie_clip_stage_object<'gc>(
             DisplayObject::Graphic(_) => "graphic",
             DisplayObject::MorphShape(_) => "morph_shape",
             DisplayObject::Text(_) => "text",
+            DisplayObject::EditText(_) => "edit_text",
             _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
         let child_stage = child
@@ -1759,23 +1919,35 @@ fn snapshot_character_stage_object<'gc>(
             context.avm2.classes().textfield,
             true,
         ),
+        DisplayObject::EditText(edit_text) => (
+            CharacterStageKind::EditText,
+            edit_text.id(),
+            context.avm2.classes().textfield,
+            true,
+        ),
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
-    if character_id == 0
-        || !is_supported_character
-        || !context
-            .library
-            .library_for_movie(display.movie())
-            .and_then(|library| library.character_by_id(character_id))
-            .is_some_and(|character| match (kind, character) {
-                (CharacterStageKind::Graphic, Character::Graphic(_))
-                | (CharacterStageKind::MorphShape, Character::MorphShape(_))
-                | (CharacterStageKind::Text, Character::Text(_)) => true,
-                _ => false,
-            })
-    {
+    if character_id == 0 || !is_supported_character {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
+    let character = context
+        .library
+        .library_for_movie(display.movie())
+        .and_then(|library| library.character_by_id(character_id))
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let edit_text_state = match (kind, display, character) {
+        (CharacterStageKind::Graphic, _, Character::Graphic(_))
+        | (CharacterStageKind::MorphShape, _, Character::MorphShape(_))
+        | (CharacterStageKind::Text, _, Character::Text(_)) => serde_json::Value::Null,
+        (
+            CharacterStageKind::EditText,
+            DisplayObject::EditText(edit_text),
+            Character::EditText(template),
+        ) if edit_text_snapshot_is_supported(edit_text, template) => {
+            snapshot_edit_text_runtime_state(edit_text)
+        }
+        _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+    };
     let base = stage_object.base();
     let instance_class = base.instance_class();
     if !instance_class.has_class_in_chain(builtin_class.inner_class_definition())
@@ -1869,6 +2041,7 @@ fn snapshot_character_stage_object<'gc>(
             "movie_data":movie_data.get(),
             "character_id":character_id,
             "class":class_descriptor,
+            "edit_text_state":edit_text_state,
             "properties":properties,
             "slots":slots,
         }),
@@ -1876,6 +2049,122 @@ fn snapshot_character_stage_object<'gc>(
         Vec::new(),
     )?;
     Ok(id)
+}
+
+pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
+    context: &mut UpdateContext<'gc>,
+    stage_object: StageObject<'gc>,
+    payload: &serde_json::Value,
+) -> Result<(), PlayerStateRestoreError> {
+    if payload["kind"].as_str() != Some("character_stage_object")
+        || payload["display_kind"].as_str() != Some("edit_text")
+    {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    let DisplayObject::EditText(edit_text) = stage_object.display_object() else {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    };
+    let text = SnapshotString::from_json_value(&payload["edit_text_state"]["text"])
+        .and_then(|snapshot| snapshot.to_wstring())
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let html_text = SnapshotString::from_json_value(&payload["edit_text_state"]["html_text"])
+        .and_then(|snapshot| snapshot.to_wstring())
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let bool_field = |key: &str| {
+        payload["edit_text_state"][key]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)
+    };
+    let number_field = |key: &str| {
+        payload["edit_text_state"][key]
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)
+    };
+    let parse_color = |key: &str| {
+        let values = payload["edit_text_state"][key]
+            .as_array()
+            .filter(|values| values.len() == 4)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let component = |index: usize| {
+            values[index]
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)
+        };
+        Ok::<_, PlayerStateRestoreError>(swf::Color {
+            r: component(0)?,
+            g: component(1)?,
+            b: component(2)?,
+            a: component(3)?,
+        })
+    };
+    let restrict = if payload["edit_text_state"]["restrict"].is_null() {
+        None
+    } else {
+        Some(
+            SnapshotString::from_json_value(&payload["edit_text_state"]["restrict"])
+                .and_then(|snapshot| snapshot.to_wstring())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        )
+    };
+    let autosize = match payload["edit_text_state"]["autosize"].as_str() {
+        Some("none") => crate::display_object::AutoSizeMode::None,
+        Some("left") => crate::display_object::AutoSizeMode::Left,
+        Some("center") => crate::display_object::AutoSizeMode::Center,
+        Some("right") => crate::display_object::AutoSizeMode::Right,
+        _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+    };
+    let scroll = payload["edit_text_state"]["scroll"]
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let max_chars = payload["edit_text_state"]["max_chars"]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let selection = if payload["edit_text_state"]["selection"].is_null() {
+        None
+    } else {
+        let selection = &payload["edit_text_state"]["selection"];
+        let from = selection["from"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let to = selection["to"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Some(crate::display_object::TextSelection::for_range(from, to))
+    };
+    let is_html = bool_field("is_html")?;
+    edit_text.set_is_html(is_html);
+    if is_html {
+        edit_text.set_html_text(html_text.as_wstr(), context);
+    } else {
+        edit_text.set_text(text.as_wstr(), context);
+    }
+    edit_text.set_editable(bool_field("editable")?);
+    edit_text.set_mouse_wheel_enabled(bool_field("mouse_wheel")?);
+    edit_text.set_multiline(bool_field("multiline")?, context);
+    edit_text.set_password(bool_field("password")?, context);
+    edit_text.set_restrict(restrict.as_ref().map(|value| value.as_wstr()));
+    edit_text.set_selectable(bool_field("selectable")?);
+    edit_text.set_word_wrap(bool_field("word_wrap")?, context);
+    edit_text.set_autosize(autosize, context);
+    edit_text.set_has_background(bool_field("has_background")?);
+    edit_text.set_background_color(parse_color("background")?);
+    edit_text.set_has_border(bool_field("has_border")?);
+    edit_text.set_border_color(parse_color("border")?);
+    edit_text.set_condense_white(bool_field("condense_white")?);
+    edit_text.set_always_show_selection(bool_field("always_show_selection")?);
+    edit_text.set_is_device_font(context, bool_field("device_font")?);
+    edit_text.set_max_chars(max_chars);
+    edit_text.set_width(context, number_field("width")?);
+    edit_text.set_height(context, number_field("height")?);
+    edit_text.restore_checkpoint_scroll_state(scroll, number_field("hscroll")?);
+    edit_text.set_selection(selection);
+    Ok(())
 }
 
 struct LoaderStageObjectNodeCodec<'gc> {
@@ -1961,7 +2250,14 @@ pub(crate) fn validate_display_child_records(
         if node_id.is_none()
             || !matches!(
                 child["display_kind"].as_str().or(Some("loader_display")),
-                Some("loader_display" | "movie_clip" | "graphic" | "morph_shape" | "text")
+                Some(
+                    "loader_display"
+                        | "movie_clip"
+                        | "graphic"
+                        | "morph_shape"
+                        | "text"
+                        | "edit_text"
+                )
             )
             || child["depth"]
                 .as_i64()
@@ -2562,6 +2858,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
                 Some("text") => {
                     matches!(child_stage.display_object(), DisplayObject::Text(_))
                 }
+                Some("edit_text") => {
+                    matches!(child_stage.display_object(), DisplayObject::EditText(_))
+                }
                 _ => false,
             };
             if !kind_matches {
@@ -2595,6 +2894,12 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
                 .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
         )
         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if (kind == CharacterStageKind::EditText
+            && !validate_edit_text_runtime_state(&payload["edit_text_state"]))
+            || (kind != CharacterStageKind::EditText && !payload["edit_text_state"].is_null())
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
         let movie_id = payload["movie_data"]
             .as_u64()
             .and_then(|id| usize::try_from(id).ok())
@@ -2607,7 +2912,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
         let builtin_class = match kind {
             CharacterStageKind::Graphic => self.shape_class,
             CharacterStageKind::MorphShape => self.morph_shape_class,
-            CharacterStageKind::Text => self.textfield_class,
+            CharacterStageKind::Text | CharacterStageKind::EditText => self.textfield_class,
         };
         let class = match payload["class"]["kind"].as_str() {
             Some("builtin") => builtin_class,
@@ -2625,6 +2930,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             DisplayObject::Graphic(graphic) => graphic.instantiate(mc).into(),
             DisplayObject::MorphShape(morph_shape) => morph_shape.instantiate(mc).into(),
             DisplayObject::Text(text) => text.instantiate(mc).into(),
+            DisplayObject::EditText(edit_text) => edit_text.instantiate(mc).into(),
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         if let DisplayObject::Graphic(graphic) = display {
@@ -2661,6 +2967,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             (CharacterStageKind::Graphic, DisplayObject::Graphic(_))
                 | (CharacterStageKind::MorphShape, DisplayObject::MorphShape(_))
                 | (CharacterStageKind::Text, DisplayObject::Text(_))
+                | (CharacterStageKind::EditText, DisplayObject::EditText(_))
         );
         if !display_matches {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -2668,7 +2975,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
         let builtin_class = match kind {
             CharacterStageKind::Graphic => self.shape_class,
             CharacterStageKind::MorphShape => self.morph_shape_class,
-            CharacterStageKind::Text => self.textfield_class,
+            CharacterStageKind::Text | CharacterStageKind::EditText => self.textfield_class,
         };
         let mut expected_refs = Vec::new();
         let class = match record.payload["class"]["kind"].as_str() {
@@ -4703,6 +5010,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
                     Some(morph_shape.into())
                 }
                 (CharacterStageKind::Text, Character::Text(text)) => Some(text.into()),
+                (CharacterStageKind::EditText, Character::EditText(edit_text)) => {
+                    Some(edit_text.into())
+                }
                 _ => None,
             })
             .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
@@ -4883,9 +5193,10 @@ pub(crate) fn snapshot_object_root<'gc>(
         return match loader.display_object() {
             DisplayObject::LoaderDisplay(_) => snapshot_loader_stage_object(loader, context, graph),
             DisplayObject::MovieClip(_) => snapshot_movie_clip_stage_object(loader, context, graph),
-            DisplayObject::Graphic(_) | DisplayObject::MorphShape(_) | DisplayObject::Text(_) => {
-                snapshot_character_stage_object(loader, context, graph)
-            }
+            DisplayObject::Graphic(_)
+            | DisplayObject::MorphShape(_)
+            | DisplayObject::Text(_)
+            | DisplayObject::EditText(_) => snapshot_character_stage_object(loader, context, graph),
             _ => Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
     }
