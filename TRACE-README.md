@@ -38,6 +38,18 @@ when the headless worker has no audible output.
 
 ## Headless probe route checkpoints (not runtime saves)
 
+Before building or comparing this checkout against current upstream Ruffle,
+fetch the official `master` tip:
+
+```bash
+git fetch upstream master
+git log -1 --oneline upstream/master
+```
+
+Fetching updates the remote-tracking ref; it does not merge or rebase the
+current branch. Rebase only when deliberately preparing the probe checkout
+against that newer tip.
+
 Before starting NativeSwfRunner's dual-engine fixture sweep, build the Ruffle
 headless worker from this checkout and require that build to succeed:
 
