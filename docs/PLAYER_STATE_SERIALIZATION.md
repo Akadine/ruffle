@@ -1,12 +1,12 @@
 # Player runtime archive: Loader restore scope
 
-The full-runtime `PlayerStateArchive` is schema 16. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 17. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 Schema 13 archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
-Schema 15 archives remain accepted with their static character child records.
+Schema 16 archives remain accepted with their earlier single-format EditText payloads.
 
 Completed LoadBytes roots support an empty current child tree or direct
 graph-backed AVM2 `LoaderDisplay`, character-backed Shape/MorphShape and static
@@ -18,21 +18,20 @@ scripts; properties/slots, class identity, playback, character ID, frame cursor,
 and child display state are restored. Child records preserve node identity,
 depth, name, visibility, matrix, and color transform. Static character nodes
 resolve against target movie-library characters. Editable TextFields preserve
-plain/simple HTML text, common flags, colors, dimensions, scroll offsets, and
-selection when their movie-defined single-span format is unchanged. Stylesheets,
-FTE, bound variables, rich/multispan text, and dynamic Shape drawing remain
-fail-closed. LoaderDisplay nodes also carry a structural path
-so stage-anchored Loader instances can be reattached before AVM1 display-tree
+plain/simple HTML text, common flags, colors, dimensions, scroll offsets,
+selection, default TextFormat, and ordered per-range formatting. Stylesheets,
+FTE, bound variables, image spans, and dynamic Shape drawing remain fail-closed.
+LoaderDisplay nodes also carry a structural path so stage-anchored Loader
+instances can be reattached before AVM1 display-tree
 rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name
 rather than old-process display-object IDs.
 
 Missing script `ClassObject`s are rebuilt from their ABC definitions with
 traits/prototypes but without running class initializers; archived object and
-static properties are restored by the graph codec. Rich/variable-bound
+static properties are restored by the graph codec. Stylesheet/FTE/variable-bound
 TextFields, dynamic Shape drawings, other unsupported display classes, and late
-target-dependent failures remain fail-closed. The remaining work is broader
-display child coverage followed by
-transactional rollback for target-dependent graph or bootstrap failures.
+target-dependent failures remain fail-closed. The remaining work is broader display child coverage followed by transactional
+rollback for target-dependent graph or bootstrap failures.
 Bootstrap must stay free of frame scripts, class
 initializers, and Loader callbacks.
 
@@ -46,6 +45,9 @@ dynamic state. Focused graph tests also restore DefineSprite identity/cursor,
 nested MovieClip/Shape/TextField children, and an ABC-defined SymbolClass
 without its constructor. A
 separate minimal-SWF test covers an empty completed root.
+The EditText cold test round-trips HTML mode, two independently formatted text
+ranges, the default format, flags, dimensions, colors, selection, and rejects a
+malformed archived format; schema-16 single-format records remain readable.
 
 Focused validation:
 
