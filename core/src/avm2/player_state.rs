@@ -1833,15 +1833,9 @@ fn text_format_is_finite(format: &TextFormat) -> bool {
             .is_none_or(|tab_stops| tab_stops.iter().all(|value| value.is_finite()))
 }
 
-fn edit_text_snapshot_is_supported(instance: EditText<'_>, character: EditText<'_>) -> bool {
-    let variable_matches = match (instance.variable(), character.variable()) {
-        (None, None) => true,
-        (Some(instance), Some(character)) => instance.as_wstr() == character.as_wstr(),
-        _ => false,
-    };
+fn edit_text_snapshot_is_supported(instance: EditText<'_>) -> bool {
     instance.style_sheet_avm1().is_none()
         && !instance.is_fte()
-        && variable_matches
         && text_format_is_finite(&instance.new_text_format())
         && instance
             .spans()
@@ -2354,8 +2348,8 @@ fn snapshot_character_stage_object<'gc>(
         (
             CharacterStageKind::EditText,
             DisplayObject::EditText(edit_text),
-            Character::EditText(edit_text_character),
-        ) if edit_text_snapshot_is_supported(edit_text, edit_text_character) => {
+            Character::EditText(_),
+        ) if edit_text_snapshot_is_supported(edit_text) => {
             let style_sheet = edit_text
                 .style_sheet_avm2()
                 .map(|style_sheet| snapshot_style_sheet_object(style_sheet, context, graph))
@@ -2510,10 +2504,10 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
                     .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
             )
         };
-        let target_variable = edit_text.variable().map(|value| value.as_wstr().to_owned());
-        if saved_variable != target_variable {
-            return Err(PlayerStateRestoreError::InvalidNodeData);
-        }
+        edit_text.restore_variable_path(
+            saved_variable.map(|variable| AvmString::new(context.gc_context, variable)),
+            context.gc_context,
+        );
     }
     let style_sheet = match payload["edit_text_state"].get("style_sheet") {
         None | Some(serde_json::Value::Null) => None,
