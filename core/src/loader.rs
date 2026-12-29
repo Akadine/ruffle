@@ -590,6 +590,47 @@ impl<'gc> LoadManager<'gc> {
         default_domain: Avm2Domain<'gc>,
         movie_domain: Avm2Domain<'gc>,
     ) -> Option<LoaderHandle> {
+        self.restore_load_bytes_entry_with_status(
+            target_clip,
+            loader_info,
+            movie,
+            default_domain,
+            movie_domain,
+            LoaderStatus::Parsing,
+        )
+    }
+
+    /// Restore a completed AVM2 `loadBytes` entry without scheduling another
+    /// completion callback. The returned key is fresh and must be rebound to
+    /// the restored LoaderInfo.
+    #[allow(dead_code)] // Used when full Player restore accepts completed Loader roots.
+    pub(crate) fn restore_completed_load_bytes_entry(
+        &mut self,
+        target_clip: DisplayObject<'gc>,
+        loader_info: LoaderInfoObject<'gc>,
+        movie: SwfMovie<'gc>,
+        default_domain: Avm2Domain<'gc>,
+        movie_domain: Avm2Domain<'gc>,
+    ) -> Option<LoaderHandle> {
+        self.restore_load_bytes_entry_with_status(
+            target_clip,
+            loader_info,
+            movie,
+            default_domain,
+            movie_domain,
+            LoaderStatus::Succeeded,
+        )
+    }
+
+    fn restore_load_bytes_entry_with_status(
+        &mut self,
+        target_clip: DisplayObject<'gc>,
+        loader_info: LoaderInfoObject<'gc>,
+        movie: SwfMovie<'gc>,
+        default_domain: Avm2Domain<'gc>,
+        movie_domain: Avm2Domain<'gc>,
+        loader_status: LoaderStatus,
+    ) -> Option<LoaderHandle> {
         if !movie.is_from_bytes() {
             return None;
         }
@@ -604,7 +645,7 @@ impl<'gc> LoadManager<'gc> {
                     loader_sandbox_type: movie.sandbox_type(),
                 }),
             },
-            loader_status: LoaderStatus::Parsing,
+            loader_status,
             movie: Some(movie),
             movie_domain: Some(movie_domain),
         };
@@ -986,6 +1027,11 @@ pub struct MovieLoader<'gc> {
 }
 
 impl<'gc> MovieLoader<'gc> {
+    /// Return the current lifecycle status for inspection and state adapters.
+    pub fn status(&self) -> LoaderStatus {
+        self.loader_status
+    }
+
     fn replace_root_movie(&mut self, new_root: DisplayObject<'gc>) {
         self.target_clip = new_root;
         if let MovieLoaderVMData::Avm1 { base_clip, .. } = &mut self.vm_data {
