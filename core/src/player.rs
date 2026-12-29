@@ -2631,6 +2631,58 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
+        // Validate scalar Loader node payloads before domain or ABC bootstrap.
+        // The graph archive validator checks IDs/edges but does not know each
+        // codec's payload schema; letting a malformed LoaderInfo reach the
+        // graph pass would otherwise leave newly registered dynamic ABC behind.
+        for node in &archive.nodes {
+            match node.type_tag.as_str() {
+                "ruffle.avm2.loader_info_object.v1" => {
+                    let payload = &node.payload;
+                    if payload["kind"].as_str() != Some("loader_info")
+                        || ![
+                            "is_stage",
+                            "has_display_root",
+                            "has_loader",
+                            "init_event_fired",
+                            "complete_event_fired",
+                            "expose_content",
+                            "errored",
+                        ]
+                        .iter()
+                        .all(|field| payload[*field].as_bool().is_some())
+                        || !matches!(
+                            payload["stream_kind"].as_str(),
+                            Some("not_yet_loaded" | "swf")
+                        )
+                        || !matches!(
+                            payload["content_type"].as_str(),
+                            Some("swf" | "jpeg" | "jpeg_xr" | "png" | "gif" | "unknown")
+                        )
+                        || payload["movie_data"].as_u64().is_none()
+                        || payload["properties"].as_array().is_none()
+                        || serde_json::from_value::<Option<crate::loader::LoaderHandle>>(
+                            payload["owner_loader_handle"].clone(),
+                        )
+                        .is_err()
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                "ruffle.avm2.loader_stage_object.v1" => {
+                    let payload = &node.payload;
+                    if payload["kind"].as_str() != Some("loader_stage_object")
+                        || payload["loader_info"].as_u64().is_none()
+                        || payload["movie_data"].as_u64().is_none()
+                        || (!payload["has_load_bytes_content"].is_null()
+                            && payload["has_load_bytes_content"].as_bool().is_none())
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                _ => {}
+            }
+        }
         let has_loader_state = !archive.movie_loaders.is_empty()
             || !archive.loader_infos.is_empty()
             || !archive.loader_callbacks.is_empty();
@@ -4288,6 +4340,59 @@ mod player_state_tests {
             archive.movie_loaders[0].status,
             crate::player_state::MovieLoaderArchiveStatus::Parsing
         );
+
+        let mut malformed_archive = archive.clone();
+        let loader_info_node = malformed_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.loader_info_object.v1")
+            .unwrap();
+        loader_info_node.payload["complete_event_fired"] = serde_json::json!("invalid");
+        let malformed_target = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_autoplay(false)
+            .build();
+        let mut malformed_target = malformed_target.lock().unwrap();
+        while !malformed_target.preload(&mut ExecutionLimit::none()) {}
+        let before_failure = malformed_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        assert!(matches!(
+            malformed_target.restore_runtime_archive(&malformed_archive, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
+        let after_failure = malformed_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        assert_eq!(after_failure, before_failure);
 
         let cold = PlayerBuilder::new()
             .with_movie(movie)
