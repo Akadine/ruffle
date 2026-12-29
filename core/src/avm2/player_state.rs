@@ -43,6 +43,7 @@ const UNCAUGHT_ERROR_EVENTS_TYPE_TAG: &str = "ruffle.avm2.uncaught_error_events.
 const LOADER_INFO_OBJECT_TYPE_TAG: &str = "ruffle.avm2.loader_info_object.v1";
 const LOADER_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.loader_stage_object.v1";
 const MOVIE_CLIP_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.movie_clip_stage_object.v1";
+const CHARACTER_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.character_stage_object.v1";
 const FUNCTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.function_object.v1";
 const CUSTOM_SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.custom_script_object.v1";
 const CLASS_OBJECT_TYPE_TAG: &str = "ruffle.avm2.class_object.v1";
@@ -1476,6 +1477,12 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                     StageObject(Gc::cast(graph.get_erased(id)?))
                 }))
             }
+            Some(CHARACTER_STAGE_OBJECT_TYPE_TAG) => {
+                // SAFETY: the character StageObject tag is allocated by its node codec.
+                Ok(Object::StageObject(unsafe {
+                    StageObject(Gc::cast(graph.get_erased(id)?))
+                }))
+            }
             Some(CUSTOM_SCRIPT_OBJECT_TYPE_TAG) => {
                 // SAFETY: the custom-object tag also allocates ScriptObjectData.
                 let object = unsafe {
@@ -1540,6 +1547,41 @@ struct MovieClipStageObjectNodeCodec<'gc> {
     movies: Vec<SwfMovie<'gc>>,
     character_movie_clips: HashMap<(usize, u16), MovieClip<'gc>>,
     schema_version: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum CharacterStageKind {
+    Graphic,
+    MorphShape,
+    Text,
+}
+
+impl CharacterStageKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Graphic => "graphic",
+            Self::MorphShape => "morph_shape",
+            Self::Text => "text",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "graphic" => Some(Self::Graphic),
+            "morph_shape" => Some(Self::MorphShape),
+            "text" => Some(Self::Text),
+            _ => None,
+        }
+    }
+}
+
+struct CharacterStageObjectNodeCodec<'gc> {
+    classes: HashMap<ClassSnapshotKey, ClassObject<'gc>>,
+    movies: Vec<SwfMovie<'gc>>,
+    characters: HashMap<(usize, u16, CharacterStageKind), DisplayObject<'gc>>,
+    shape_class: ClassObject<'gc>,
+    morph_shape_class: ClassObject<'gc>,
+    textfield_class: ClassObject<'gc>,
 }
 
 fn snapshot_movie_clip_stage_object<'gc>(
@@ -1649,6 +1691,9 @@ fn snapshot_movie_clip_stage_object<'gc>(
         let display_kind = match child {
             DisplayObject::LoaderDisplay(_) => "loader_display",
             DisplayObject::MovieClip(_) => "movie_clip",
+            DisplayObject::Graphic(_) => "graphic",
+            DisplayObject::MorphShape(_) => "morph_shape",
+            DisplayObject::Text(_) => "text",
             _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
         let child_stage = child
@@ -1682,6 +1727,150 @@ fn snapshot_movie_clip_stage_object<'gc>(
             "properties":properties,
             "slots":slots,
             "children":children,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+fn snapshot_character_stage_object<'gc>(
+    stage_object: StageObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let display = stage_object.display_object();
+    let (kind, character_id, builtin_class, is_supported_character) = match display {
+        DisplayObject::Graphic(graphic) => (
+            CharacterStageKind::Graphic,
+            graphic.id(),
+            context.avm2.classes().shape,
+            graphic.dynamic_drawing_is_empty(),
+        ),
+        DisplayObject::MorphShape(morph_shape) => (
+            CharacterStageKind::MorphShape,
+            morph_shape.id(),
+            context.avm2.classes().morphshape,
+            true,
+        ),
+        DisplayObject::Text(text) => (
+            CharacterStageKind::Text,
+            text.id(),
+            context.avm2.classes().textfield,
+            true,
+        ),
+        _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+    };
+    if character_id == 0
+        || !is_supported_character
+        || !context
+            .library
+            .library_for_movie(display.movie())
+            .and_then(|library| library.character_by_id(character_id))
+            .is_some_and(|character| match (kind, character) {
+                (CharacterStageKind::Graphic, Character::Graphic(_))
+                | (CharacterStageKind::MorphShape, Character::MorphShape(_))
+                | (CharacterStageKind::Text, Character::Text(_)) => true,
+                _ => false,
+            })
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let base = stage_object.base();
+    let instance_class = base.instance_class();
+    if !instance_class.has_class_in_chain(builtin_class.inner_class_definition())
+        || !instance_class.class_object().is_some_and(|class_object| {
+            base.proto()
+                .is_some_and(|prototype| Object::ptr_eq(prototype, class_object.prototype()))
+        })
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let movie_data = graph.add_swf_movie_data(
+        display
+            .movie()
+            .snapshot()
+            .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?,
+    )?;
+    let (id, is_new) = graph.begin_node(stage_object.0, CHARACTER_STAGE_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+
+    let mut strong_refs = Vec::new();
+    let is_builtin_class = instance_class == builtin_class.inner_class_definition();
+    let class_descriptor = if is_builtin_class {
+        serde_json::json!({"kind":"builtin"})
+    } else {
+        let class_object = instance_class
+            .class_object()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let class_index = instance_class
+            .abc_class_index()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let unit = instance_class
+            .translation_unit()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let unit_id = context
+            .avm2
+            .translation_unit_id(context.gc_context, unit)
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let class_node = snapshot_object_root(class_object.into(), context, graph)?;
+        strong_refs.push(class_node);
+        serde_json::json!({
+            "kind":"abc",
+            "unit_id":unit_id,
+            "class_index":class_index,
+            "node_id":class_node.get(),
+        })
+    };
+
+    let mut properties = Vec::new();
+    for (key, property) in ScriptObjectWrapper(stage_object.gc_base()).values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string","wide":name.wide,"units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint","value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let base = ScriptObjectWrapper(stage_object.gc_base());
+    let mut slots = Vec::new();
+    for slot_id in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(slot_id), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":slot_id,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"character_stage_object",
+            "display_kind":kind.as_str(),
+            "movie_data":movie_data.get(),
+            "character_id":character_id,
+            "class":class_descriptor,
+            "properties":properties,
+            "slots":slots,
         }),
         strong_refs,
         Vec::new(),
@@ -1772,7 +1961,7 @@ pub(crate) fn validate_display_child_records(
         if node_id.is_none()
             || !matches!(
                 child["display_kind"].as_str().or(Some("loader_display")),
-                Some("loader_display" | "movie_clip")
+                Some("loader_display" | "movie_clip" | "graphic" | "morph_shape" | "text")
             )
             || child["depth"]
                 .as_i64()
@@ -2364,12 +2553,175 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
                 Some("movie_clip") => {
                     matches!(child_stage.display_object(), DisplayObject::MovieClip(_))
                 }
+                Some("graphic") => {
+                    matches!(child_stage.display_object(), DisplayObject::Graphic(_))
+                }
+                Some("morph_shape") => {
+                    matches!(child_stage.display_object(), DisplayObject::MorphShape(_))
+                }
+                Some("text") => {
+                    matches!(child_stage.display_object(), DisplayObject::Text(_))
+                }
                 _ => false,
             };
             if !kind_matches {
                 return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
             }
             expected_refs.push(child_id);
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        CHARACTER_STAGE_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("character_stage_object") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let kind = CharacterStageKind::from_str(
+            payload["display_kind"]
+                .as_str()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        )
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let movie_id = payload["movie_data"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let character_id = payload["character_id"]
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok())
+            .filter(|id| *id != 0)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let builtin_class = match kind {
+            CharacterStageKind::Graphic => self.shape_class,
+            CharacterStageKind::MorphShape => self.morph_shape_class,
+            CharacterStageKind::Text => self.textfield_class,
+        };
+        let class = match payload["class"]["kind"].as_str() {
+            Some("builtin") => builtin_class,
+            Some("abc") => *self
+                .classes
+                .get(&class_key_from_json(&payload["class"])?)
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        let display = *self
+            .characters
+            .get(&(movie_id, character_id, kind))
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        let display = match display {
+            DisplayObject::Graphic(graphic) => graphic.instantiate(mc).into(),
+            DisplayObject::MorphShape(morph_shape) => morph_shape.instantiate(mc).into(),
+            DisplayObject::Text(text) => text.instantiate(mc).into(),
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        if let DisplayObject::Graphic(graphic) = display {
+            if class != self.shape_class {
+                graphic.set_avm2_class(mc, class);
+            }
+        }
+        let stage_object = StageObject::for_display_object(mc, display, class);
+        Ok(Gc::erase(stage_object.0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty()
+            || record.payload["kind"].as_str() != Some("character_stage_object")
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let kind = CharacterStageKind::from_str(
+            record.payload["display_kind"]
+                .as_str()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        )
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        // SAFETY: this codec allocates StageObject shells for static character nodes.
+        let stage_object = unsafe { StageObject(Gc::cast(shell)) };
+        let display_matches = matches!(
+            (kind, stage_object.display_object()),
+            (CharacterStageKind::Graphic, DisplayObject::Graphic(_))
+                | (CharacterStageKind::MorphShape, DisplayObject::MorphShape(_))
+                | (CharacterStageKind::Text, DisplayObject::Text(_))
+        );
+        if !display_matches {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let builtin_class = match kind {
+            CharacterStageKind::Graphic => self.shape_class,
+            CharacterStageKind::MorphShape => self.morph_shape_class,
+            CharacterStageKind::Text => self.textfield_class,
+        };
+        let mut expected_refs = Vec::new();
+        let class = match record.payload["class"]["kind"].as_str() {
+            Some("builtin") => builtin_class,
+            Some("abc") => {
+                let key = class_key_from_json(&record.payload["class"])?;
+                let node_id = record.payload["class"]["node_id"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                expected_refs.push(node_id);
+                let class_object = Avm2ObjectNodeCodec::object_from_graph(graph, node_id)?
+                    .as_class_object()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                if self.classes.get(&key) != Some(&class_object) {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                }
+                class_object
+            }
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        if stage_object.base().instance_class() != class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let base = stage_object.gc_base();
+        restore_script_properties(
+            mc,
+            base,
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let object = ScriptObjectWrapper(base);
+        if slots.len() != object.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (slot_id, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(slot_id as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            object.set_slot(
+                slot_id,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
         }
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -4317,6 +4669,46 @@ pub(crate) fn player_state_node_codecs<'gc>(
         character_movie_clips.insert((movie_id, character_id), template);
     }
 
+    let mut character_stage_objects = HashMap::new();
+    for record in archive
+        .nodes
+        .iter()
+        .filter(|node| node.type_tag == CHARACTER_STAGE_OBJECT_TYPE_TAG)
+    {
+        let kind = CharacterStageKind::from_str(
+            record.payload["display_kind"]
+                .as_str()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        )
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let movie_id = record.payload["movie_data"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let character_id = record.payload["character_id"]
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok())
+            .filter(|id| *id != 0)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let movie = *movies
+            .get(movie_id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let template = context
+            .library
+            .library_for_movie(movie)
+            .and_then(|library| library.character_by_id(character_id))
+            .and_then(|character| match (kind, character) {
+                (CharacterStageKind::Graphic, Character::Graphic(graphic)) => Some(graphic.into()),
+                (CharacterStageKind::MorphShape, Character::MorphShape(morph_shape)) => {
+                    Some(morph_shape.into())
+                }
+                (CharacterStageKind::Text, Character::Text(text)) => Some(text.into()),
+                _ => None,
+            })
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        character_stage_objects.insert((movie_id, character_id, kind), template);
+    }
+
     let domain_records = context.avm2.snapshot_domain_registry(context.gc_context);
     let mut domains = HashMap::new();
     for domain in domain_records.iter().filter(|domain| domain.live) {
@@ -4438,6 +4830,14 @@ pub(crate) fn player_state_node_codecs<'gc>(
             character_movie_clips,
             schema_version: archive.version,
         }),
+        Box::new(CharacterStageObjectNodeCodec {
+            classes: custom_classes.clone(),
+            movies: movies.clone(),
+            characters: character_stage_objects,
+            shape_class: context.avm2.classes().shape,
+            morph_shape_class: context.avm2.classes().morphshape,
+            textfield_class: context.avm2.classes().textfield,
+        }),
         Box::new(LoaderInfoNodeCodec {
             class: context.avm2.classes().loaderinfo,
             movies,
@@ -4483,6 +4883,9 @@ pub(crate) fn snapshot_object_root<'gc>(
         return match loader.display_object() {
             DisplayObject::LoaderDisplay(_) => snapshot_loader_stage_object(loader, context, graph),
             DisplayObject::MovieClip(_) => snapshot_movie_clip_stage_object(loader, context, graph),
+            DisplayObject::Graphic(_) | DisplayObject::MorphShape(_) | DisplayObject::Text(_) => {
+                snapshot_character_stage_object(loader, context, graph)
+            }
             _ => Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
     }

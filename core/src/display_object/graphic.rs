@@ -115,6 +115,13 @@ impl<'gc> Graphic<'gc> {
         self.0.drawing.get_or_init(Default::default).borrow_mut()
     }
 
+    pub fn dynamic_drawing_is_empty(self) -> bool {
+        self.0
+            .drawing
+            .get()
+            .is_none_or(|drawing| drawing.borrow().is_empty())
+    }
+
     pub fn set_avm2_class(self, mc: &Mutation<'gc>, class: Avm2ClassObject<'gc>) {
         unlock!(Gc::write(mc, self.0), GraphicData, class).set(Some(class));
     }
