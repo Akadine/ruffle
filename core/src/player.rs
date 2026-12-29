@@ -132,6 +132,16 @@ fn restore_display_child_records<'gc>(
             }
             (Some("edit_text"), DisplayObject::EditText(edit_text)) => {
                 edit_text.set_object2(context, child_stage);
+                if edit_text.variable().is_some()
+                    && !context.unbound_text_fields.iter().any(|pending| {
+                        DisplayObject::ptr_eq(
+                            DisplayObject::EditText(*pending),
+                            DisplayObject::EditText(edit_text),
+                        )
+                    })
+                {
+                    context.unbound_text_fields.push(edit_text);
+                }
             }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
         }
@@ -198,6 +208,23 @@ fn restore_display_child_records<'gc>(
         container.replace_at_depth(context, child_display, depth);
     }
     Ok(())
+}
+
+/// Rebind restored variable-backed EditText objects after AVM1 object state is restored.
+fn rebind_restored_text_field_variables(context: &mut UpdateContext<'_>) {
+    let pending = context.unbound_text_fields.clone();
+    for edit_text in pending {
+        let Some(parent) = DisplayObject::EditText(edit_text).avm1_parent() else {
+            continue;
+        };
+        if parent.object1().is_some() {
+            Avm1::run_with_stack_frame_for_display_object(
+                parent,
+                context,
+                crate::display_object::Avm1TextFieldBinding::bind_variables,
+            );
+        }
+    }
 }
 
 #[derive(Collect)]
@@ -2909,6 +2936,8 @@ impl Player {
                             crate::avm2::player_state::validate_edit_text_runtime_state(
                                 &payload["edit_text_state"],
                             ) && payload["bitmap_state"].is_null()
+                                && (archive.version < 19
+                                    || payload["edit_text_state"].get("variable").is_some())
                                 && (archive.version < 17
                                     || payload["edit_text_state"]["span_formats"].is_array())
                         }
@@ -3538,6 +3567,7 @@ impl Player {
                     .as_ref()
                     .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
                     .restore_into(context, &graph)?;
+                rebind_restored_text_field_variables(context);
                 if let Some(timers) = &archive_for_restore.timers {
                     crate::timer::restore_timers(context, timers, &graph)?;
                 } else {
@@ -5877,6 +5907,202 @@ mod player_state_tests {
             assert_eq!(restored_edit_text.height(), 48.0);
             let selection = restored_edit_text.selection().unwrap();
             assert_eq!((selection.from(), selection.to()), (2, 5));
+        });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn movie_clip_child_cold_restores_swf_bound_edit_text_variable() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/textfield_variable/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let movie = context.stage.root_clip().unwrap().movie();
+            let (character_id, template) = (1..=u16::MAX)
+                .find_map(|id| {
+                    context
+                        .library
+                        .library_for_movie(movie)
+                        .and_then(|library| library.character_by_id(id))
+                        .and_then(|character| match character {
+                            crate::character::Character::EditText(edit_text)
+                                if edit_text.variable().is_some() =>
+                            {
+                                Some((id, edit_text))
+                            }
+                            _ => None,
+                        })
+                })
+                .expect("variable fixture should contain a bound EditText character");
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .unwrap();
+            let bound_edit_text = template.instantiate(context.gc_context);
+            bound_edit_text.set_text(
+                crate::string::WStr::from_units(b"saved bound display text"),
+                context,
+            );
+            bound_edit_text.set_depth(30000);
+            bound_edit_text.set_parent(context, Some(root.into()));
+            root.replace_at_depth(context, bound_edit_text.into(), 30000);
+            context.unbound_text_fields.push(bound_edit_text);
+            rebind_restored_text_field_variables(context);
+            assert_eq!(
+                bound_edit_text.text().as_wstr(),
+                crate::string::WStr::from_units(b"saved bound display text")
+            );
+            let mut activation = Activation::from_nothing(
+                context,
+                ActivationIdentifier::root("restored variable binding test"),
+                DisplayObject::MovieClip(root),
+            );
+            root.object1()
+                .unwrap()
+                .set(
+                    template.variable().unwrap(),
+                    Value::String(AvmString::new_utf8(
+                        activation.gc(),
+                        "updated through restored binding",
+                    )),
+                    &mut activation,
+                )
+                .unwrap();
+            assert_eq!(
+                bound_edit_text.text().as_wstr(),
+                crate::string::WStr::from_units(b"updated through restored binding")
+            );
+            let parent = crate::display_object::MovieClip::new(movie, context.gc_context);
+            let parent_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                parent.into(),
+                context.avm2.classes().movieclip,
+            );
+            parent.set_object2(context, parent_object);
+            let edit_text = template.instantiate(context.gc_context);
+            edit_text.set_text(
+                crate::string::WStr::from_units(b"checkpoint bound value"),
+                context,
+            );
+            let edit_text_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                edit_text.into(),
+                context.avm2.classes().textfield,
+            );
+            edit_text.set_object2(context, edit_text_object);
+            edit_text.set_depth(4);
+            edit_text.set_parent(context, Some(parent.into()));
+            parent.replace_at_depth(context, edit_text.into(), 4);
+
+            let mut builder = PlayerStateGraphBuilder::new("b".repeat(64), header.clone());
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                parent_object.into(),
+                context,
+                &mut builder,
+            )
+            .expect("SWF-bound EditText should be serializable");
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            let edit_text_node = archive
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                        && node.payload["character_id"] == character_id
+                })
+                .expect("bound EditText node should be present");
+            assert!(crate::avm2::player_state::validate_edit_text_runtime_state(
+                &edit_text_node.payload["edit_text_state"]
+            ));
+            let mut malformed_binding_state = edit_text_node.payload["edit_text_state"].clone();
+            malformed_binding_state["variable"] =
+                serde_json::Value::Number(serde_json::Number::from(7));
+            assert!(
+                !crate::avm2::player_state::validate_edit_text_runtime_state(
+                    &malformed_binding_state
+                )
+            );
+            assert_eq!(
+                edit_text_node.payload["edit_text_state"]["variable"],
+                crate::player_state::SnapshotString::from_wstr(
+                    template.variable().unwrap().as_wstr()
+                )
+                .to_json_value()
+            );
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored_parent = crate::avm2::player_state::restore_object_root(&graph, root_node)
+                .unwrap()
+                .as_stage_object()
+                .unwrap()
+                .display_object();
+            let parent_record = archive
+                .nodes
+                .iter()
+                .find(|node| node.id == root_node)
+                .unwrap();
+            let children = parent_record.payload["children"].as_array().unwrap();
+            restore_display_child_records(context, restored_parent, children, &graph).unwrap();
+            let restored_edit_text = restored_parent
+                .as_movie_clip()
+                .unwrap()
+                .iter_render_list()
+                .next()
+                .unwrap()
+                .object2()
+                .unwrap();
+            let mut mismatched_variable_payload = edit_text_node.payload.clone();
+            mismatched_variable_payload["edit_text_state"]["variable"] =
+                crate::player_state::SnapshotString::from_wstr(crate::string::WStr::from_units(
+                    b"otherVariable",
+                ))
+                .to_json_value();
+            assert!(matches!(
+                crate::avm2::player_state::restore_character_stage_object_runtime_state(
+                    context,
+                    restored_edit_text,
+                    &mismatched_variable_payload,
+                ),
+                Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData)
+            ));
+            crate::avm2::player_state::restore_character_stage_object_runtime_state(
+                context,
+                restored_edit_text,
+                &edit_text_node.payload,
+            )
+            .unwrap();
+            let DisplayObject::EditText(restored_edit_text) = restored_edit_text.display_object()
+            else {
+                panic!("restored node should be an EditText");
+            };
+            assert_eq!(
+                restored_edit_text.variable().unwrap().as_wstr(),
+                template.variable().unwrap().as_wstr()
+            );
+            assert_eq!(
+                restored_edit_text.text().as_wstr(),
+                crate::string::WStr::from_units(b"checkpoint bound value")
+            );
         });
     }
 
