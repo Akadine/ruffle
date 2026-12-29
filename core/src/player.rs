@@ -4223,11 +4223,42 @@ mod player_state_tests {
                         Some(PostFrameCallbackKind::LoaderMovieComplete { handle, .. })
                             if handle == restored_handle
                     );
+                activation.context.post_frame_callbacks.clear();
+                activation
+                    .context
+                    .load_manager
+                    .remove_loader(restored_handle);
+                let completed_handle = activation
+                    .context
+                    .load_manager
+                    .restore_completed_load_bytes_entry(
+                        loader_display.into(),
+                        loader_info,
+                        movie,
+                        default_domain,
+                        domain,
+                    )
+                    .expect("completed LoadBytes movie should restore into LoadManager");
+                let completed_entry_rebound = activation
+                    .context
+                    .load_manager
+                    .handle_for_loader_info(loader_info)
+                    == Some(completed_handle)
+                    && activation
+                        .context
+                        .load_manager
+                        .get_loader(completed_handle)
+                        .is_some_and(|loader| {
+                            loader.status() == crate::loader::LoaderStatus::Succeeded
+                        })
+                    && activation.context.post_frame_callbacks.is_empty();
+                assert!(completed_entry_rebound);
+                assert_ne!(completed_handle, restored_handle);
                 (
                     dynamic_units,
                     bootstrap_was_inert,
                     restored_handle,
-                    callback_rebound,
+                    callback_rebound && completed_entry_rebound,
                 )
             });
         let (units_before_dynamic, dynamic_units) = dynamic_units;
@@ -4502,7 +4533,7 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn avm2_translation_units_register_without_running_eager_initializers() {
+    fn avm2_translation_units_and_loadbytes_statuses_restore_without_initializers() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/loader_loadbytes_events/test.swf");
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
