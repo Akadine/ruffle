@@ -1,17 +1,19 @@
 # Player runtime archive: Loader restore scope
 
-The full-runtime `PlayerStateArchive` is schema 17. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 18. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 Schema 13 archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
-Schema 16 archives remain accepted with their earlier single-format EditText payloads.
+Schema 17 archives remain accepted with their default/per-range EditText format state; schema 16 archives remain accepted with their earlier single-format EditText payloads.
 
 Completed LoadBytes roots support an empty current child tree or direct
 graph-backed AVM2 `LoaderDisplay`, character-backed Shape/MorphShape and static
 TextField children, guarded editable `EditText` values, and nested runtime-created
-built-in `flash.display.MovieClip` instances. Nested graphs can contain LoaderDisplay
+built-in `flash.display.MovieClip` instances. Static character-backed Bitmap children
+preserve smoothing and pixel-snapping state when their BitmapData remains SWF-backed.
+Disposed or runtime-replaced BitmapData remains fail-closed. Nested graphs can contain LoaderDisplay
 and runtime-created or character-backed MovieClip nodes, including ABC-defined
 MovieClip subclasses. StageObjects are allocated without constructors or frame
 scripts; properties/slots, class identity, playback, character ID, frame cursor,
@@ -42,9 +44,11 @@ child. It checks both fresh manager entries, the single pending completion
 callback, root frame/play/cursor state, child visibility and paused state, the
 child's dynamic AVM2 property, and a nested paused MovieClip with its own
 dynamic state. Focused graph tests also restore DefineSprite identity/cursor,
-nested MovieClip/Shape/TextField children, and an ABC-defined SymbolClass
+nested MovieClip/Bitmap/Shape/TextField children, and an ABC-defined SymbolClass
 without its constructor. A
 separate minimal-SWF test covers an empty completed root.
+The Bitmap cold test checks SWF-backed pixel data, smoothing, pixel snapping,
+visibility/name, and malformed pixel-snapping rejection.
 The EditText cold test round-trips HTML mode, two independently formatted text
 ranges, the default format, flags, dimensions, colors, selection, and rejects a
 malformed archived format; schema-16 single-format records remain readable.
@@ -57,6 +61,7 @@ cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_timeline_character_and_cursor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_custom_symbol_class_without_constructor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_static_text_field_character
+cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_static_bitmap_character
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_edit_text_value
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_empty_completed_load_bytes_root
 ```

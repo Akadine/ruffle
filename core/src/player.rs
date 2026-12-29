@@ -118,6 +118,9 @@ fn restore_display_child_records<'gc>(
             (Some("movie_clip"), DisplayObject::MovieClip(movie_clip)) => {
                 movie_clip.set_object2(context, child_stage);
             }
+            (Some("bitmap"), DisplayObject::Bitmap(bitmap)) => {
+                bitmap.set_object2(context, child_stage);
+            }
             (Some("graphic"), DisplayObject::Graphic(graphic)) => {
                 graphic.set_object2(context, child_stage);
             }
@@ -2854,9 +2857,9 @@ impl Player {
                             match child["display_kind"].as_str().or(Some("loader_display")) {
                                 Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
                                 Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
-                                Some("graphic" | "morph_shape" | "text" | "edit_text") => {
-                                    "ruffle.avm2.character_stage_object.v1"
-                                }
+                                Some(
+                                    "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap",
+                                ) => "ruffle.avm2.character_stage_object.v1",
                                 _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
                             };
                         if !archive.nodes.iter().any(|candidate| {
@@ -2901,27 +2904,34 @@ impl Player {
                         }
                         _ => false,
                     };
-                    let edit_text_state_valid = match payload["display_kind"].as_str() {
+                    let display_state_valid = match payload["display_kind"].as_str() {
                         Some("edit_text") if archive.version >= 16 => {
                             crate::avm2::player_state::validate_edit_text_runtime_state(
                                 &payload["edit_text_state"],
-                            ) && (archive.version < 17
-                                || payload["edit_text_state"]["span_formats"].is_array())
+                            ) && payload["bitmap_state"].is_null()
+                                && (archive.version < 17
+                                    || payload["edit_text_state"]["span_formats"].is_array())
+                        }
+                        Some("bitmap") if archive.version >= 18 => {
+                            crate::avm2::player_state::validate_bitmap_runtime_state(
+                                &payload["bitmap_state"],
+                            ) && payload["edit_text_state"].is_null()
                         }
                         Some("graphic" | "morph_shape" | "text") => {
                             payload["edit_text_state"].is_null()
+                                && payload["bitmap_state"].is_null()
                         }
                         _ => false,
                     };
                     if payload["kind"].as_str() != Some("character_stage_object")
                         || !matches!(
                             payload["display_kind"].as_str(),
-                            Some("graphic" | "morph_shape" | "text" | "edit_text")
+                            Some("graphic" | "morph_shape" | "text" | "edit_text" | "bitmap")
                         )
                         || movie_id.is_none_or(|id| id >= archive.swf_movies.len())
                         || character_id.is_none()
                         || !class_descriptor_valid
-                        || !edit_text_state_valid
+                        || !display_state_valid
                         || payload["properties"].as_array().is_none()
                         || payload["slots"].as_array().is_none()
                         || !node.weak_refs.is_empty()
@@ -2996,9 +3006,9 @@ impl Player {
                                 match child["display_kind"].as_str().or(Some("loader_display")) {
                                     Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
                                     Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
-                                    Some("graphic" | "morph_shape" | "text" | "edit_text") => {
-                                        "ruffle.avm2.character_stage_object.v1"
-                                    }
+                                    Some(
+                                        "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap",
+                                    ) => "ruffle.avm2.character_stage_object.v1",
                                     _ => {
                                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                                     }
@@ -3283,7 +3293,10 @@ impl Player {
                 )?;
                 for node in archive_for_restore.nodes.iter().filter(|node| {
                     node.type_tag == "ruffle.avm2.character_stage_object.v1"
-                        && node.payload["display_kind"].as_str() == Some("edit_text")
+                        && matches!(
+                            node.payload["display_kind"].as_str(),
+                            Some("edit_text" | "bitmap")
+                        )
                 }) {
                     let stage_object = crate::avm2::player_state::restore_object_root(
                         &graph,
@@ -5455,6 +5468,9 @@ mod player_state_tests {
                 .payload["children"]
                 .as_array()
                 .unwrap();
+            assert!(
+                crate::avm2::player_state::validate_display_child_records(parent_children).is_ok()
+            );
             restore_display_child_records(context, restored_parent, parent_children, &graph)
                 .unwrap();
             let restored_text = restored_parent
@@ -5474,6 +5490,203 @@ mod player_state_tests {
                 Some("checkpointText")
             );
             assert!(restored_text.object2().is_some());
+        });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn movie_clip_child_cold_restores_static_bitmap_character() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/bitmap_timeline/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let movie = context
+                .stage
+                .root_clip()
+                .expect("bitmap fixture should have a root MovieClip")
+                .movie();
+            let (character_id, template) = (1..=u16::MAX)
+                .find_map(|id| {
+                    context
+                        .library
+                        .library_for_movie(movie)
+                        .and_then(|library| library.character_by_id(id))
+                        .and_then(|character| match character {
+                            crate::character::Character::Bitmap(bitmap) => Some((id, bitmap)),
+                            _ => None,
+                        })
+                })
+                .expect("bitmap fixture should contain a Bitmap character");
+            let parent = crate::display_object::MovieClip::new(movie, context.gc_context);
+            let parent_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                parent.into(),
+                context.avm2.classes().movieclip,
+            );
+            parent.set_object2(context, parent_object);
+            let bitmap = crate::display_object::Bitmap::new(
+                context.gc_context,
+                character_id,
+                template.compressed().decode().unwrap(),
+                movie,
+            );
+            bitmap.set_avm2_bitmapdata_class(context.gc_context, template.avm2_class());
+            bitmap.set_smoothing(false);
+            bitmap.set_pixel_snapping(ruffle_render::bitmap::PixelSnapping::Never);
+            let bitmap_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                bitmap.into(),
+                context.avm2.classes().bitmap,
+            );
+            bitmap.set_object2(context, bitmap_object);
+            bitmap.set_depth(7);
+            bitmap.set_visible(context, false);
+            bitmap.set_name(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "checkpointBitmap"),
+            );
+            bitmap.set_parent(context, Some(parent.into()));
+            parent.replace_at_depth(context, bitmap.into(), 7);
+
+            let mut builder = PlayerStateGraphBuilder::new("d".repeat(64), header.clone());
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                parent_object.into(),
+                context,
+                &mut builder,
+            )
+            .unwrap();
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            let bitmap_node = archive
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                        && node.payload["display_kind"] == "bitmap"
+                })
+                .expect("Bitmap node should be present in the runtime graph");
+            assert_eq!(
+                archive.version,
+                crate::player_state::PLAYER_STATE_ARCHIVE_VERSION
+            );
+            assert!(crate::avm2::player_state::validate_bitmap_runtime_state(
+                &bitmap_node.payload["bitmap_state"]
+            ));
+            let mut malformed_bitmap_state = bitmap_node.payload["bitmap_state"].clone();
+            malformed_bitmap_state["pixel_snapping"] = serde_json::Value::String("invalid".into());
+            assert!(!crate::avm2::player_state::validate_bitmap_runtime_state(
+                &malformed_bitmap_state
+            ));
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored_parent = crate::avm2::player_state::restore_object_root(&graph, root_node)
+                .unwrap()
+                .as_stage_object()
+                .unwrap()
+                .display_object();
+            let parent_children = archive
+                .nodes
+                .iter()
+                .find(|node| node.id == root_node)
+                .unwrap()
+                .payload["children"]
+                .as_array()
+                .unwrap();
+            restore_display_child_records(context, restored_parent, parent_children, &graph)
+                .unwrap();
+            let restored_display = restored_parent
+                .as_movie_clip()
+                .unwrap()
+                .iter_render_list()
+                .next()
+                .expect("Bitmap child should be restored");
+            let bitmap_stage = restored_display
+                .object2()
+                .expect("restored Bitmap should have an AVM2 StageObject");
+            crate::avm2::player_state::restore_character_stage_object_runtime_state(
+                context,
+                bitmap_stage,
+                &bitmap_node.payload,
+            )
+            .unwrap();
+            let restored_bitmap = match bitmap_stage.display_object() {
+                DisplayObject::Bitmap(bitmap) => bitmap,
+                _ => panic!("restored character should be a Bitmap"),
+            };
+            assert_eq!(restored_bitmap.id(), character_id);
+            assert!(!restored_bitmap.smoothing());
+            assert_eq!(
+                restored_bitmap.pixel_snapping(),
+                ruffle_render::bitmap::PixelSnapping::Never
+            );
+            let source_bitmap_data = bitmap.bitmap_data();
+            let source_pixels = source_bitmap_data
+                .read_area(
+                    ruffle_render::bitmap::PixelRegion::for_whole_size(
+                        source_bitmap_data.width(),
+                        source_bitmap_data.height(),
+                    ),
+                    context.renderer,
+                )
+                .pixels()
+                .to_vec();
+            let restored_bitmap_data = restored_bitmap.bitmap_data();
+            let restored_pixels = restored_bitmap_data
+                .read_area(
+                    ruffle_render::bitmap::PixelRegion::for_whole_size(
+                        restored_bitmap_data.width(),
+                        restored_bitmap_data.height(),
+                    ),
+                    context.renderer,
+                )
+                .pixels()
+                .to_vec();
+            assert_eq!(restored_pixels, source_pixels);
+            assert!(!DisplayObject::Bitmap(restored_bitmap).visible());
+            assert!(DisplayObject::Bitmap(restored_bitmap).object2().is_some());
+            assert_eq!(
+                DisplayObject::Bitmap(restored_bitmap)
+                    .name()
+                    .map(|name| name.as_wstr().to_utf8_lossy())
+                    .as_deref(),
+                Some("checkpointBitmap")
+            );
+            let changed_bitmap_data = crate::bitmap::bitmap_data::BitmapData::new(
+                context.gc_context,
+                1,
+                1,
+                true,
+                0xff00ff00,
+            );
+            bitmap.set_bitmap_data(context, changed_bitmap_data);
+            let mut rejected_builder = PlayerStateGraphBuilder::new("f".repeat(64), header.clone());
+            assert!(matches!(
+                crate::avm2::player_state::snapshot_object_root(
+                    parent_object.into(),
+                    context,
+                    &mut rejected_builder
+                ),
+                Err(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)
+            ));
         });
     }
 
