@@ -3773,6 +3773,47 @@ mod player_state_tests {
                     panic!("loaded LoaderInfo stream should remain loaded")
                 }
             }
+
+            let mut deferred_archive = archive.clone();
+            let info_record = deferred_archive
+                .nodes
+                .iter_mut()
+                .find(|node| node.type_tag == "ruffle.avm2.loader_info_object.v1")
+                .expect("loaded LoaderInfo node should be archived");
+            info_record.payload["target_display_path"] = serde_json::json!({
+                "anchor":"stage",
+                "segments":[{
+                    "depth":i32::MAX,
+                    "name":null,
+                    "kind":"movie_clip",
+                }],
+            });
+            let deferred_codecs = crate::avm2::player_state::player_state_node_codecs(
+                activation.context,
+                &deferred_archive,
+            )
+            .unwrap();
+            let deferred_codec_refs = deferred_codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            restore_shells.clear();
+            let deferred_graph = crate::player_state::restore_player_state_graph(
+                &deferred_archive,
+                gc,
+                &mut restore_shells,
+                &deferred_codec_refs,
+            )
+            .expect("unattached completed roots should defer LoaderInfo stream binding");
+            let deferred_info =
+                crate::avm2::player_state::restore_object_root(&deferred_graph, info_node)
+                    .unwrap()
+                    .as_loader_info_object()
+                    .expect("deferred LoaderInfo node should restore");
+            assert!(matches!(
+                deferred_info.loader_stream(),
+                crate::avm2::object::LoaderStream::NotYetLoaded(_, None, false)
+            ));
         });
     }
 
