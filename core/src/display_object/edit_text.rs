@@ -1582,6 +1582,13 @@ impl<'gc> EditText<'gc> {
         }
     }
 
+    /// Restore the saved scroll offsets without dispatching a scroller event.
+    pub fn restore_checkpoint_scroll_state(self, scroll: usize, hscroll: f64) {
+        self.0.scroll.set(scroll.clamp(1, self.maxscroll()));
+        self.0.hscroll.set(hscroll);
+        self.invalidate_cached_bitmap();
+    }
+
     pub fn max_chars(self) -> i32 {
         self.0.max_chars.get()
     }

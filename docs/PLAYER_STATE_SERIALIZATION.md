@@ -1,31 +1,35 @@
 # Player runtime archive: Loader restore scope
 
-The full-runtime `PlayerStateArchive` is schema 15. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 16. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 Schema 13 archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
+Schema 15 archives remain accepted with their static character child records.
 
 Completed LoadBytes roots support an empty current child tree or direct
-graph-backed AVM2 `LoaderDisplay`, character-backed Shape/MorphShape, and static
-TextField children plus empty runtime-created built-in `flash.display.MovieClip`
-instances. Nested graphs can contain LoaderDisplay
+graph-backed AVM2 `LoaderDisplay`, character-backed Shape/MorphShape and static
+TextField children, guarded editable `EditText` values, and nested runtime-created
+built-in `flash.display.MovieClip` instances. Nested graphs can contain LoaderDisplay
 and runtime-created or character-backed MovieClip nodes, including ABC-defined
 MovieClip subclasses. StageObjects are allocated without constructors or frame
 scripts; properties/slots, class identity, playback, character ID, frame cursor,
 and child display state are restored. Child records preserve node identity,
 depth, name, visibility, matrix, and color transform. Static character nodes
-resolve against target movie-library characters; Shape dynamic drawing and
-editable `EditText` state remain fail-closed. LoaderDisplay nodes also carry a structural path
+resolve against target movie-library characters. Editable TextFields preserve
+plain/simple HTML text, common flags, colors, dimensions, scroll offsets, and
+selection when their movie-defined single-span format is unchanged. Stylesheets,
+FTE, bound variables, rich/multispan text, and dynamic Shape drawing remain
+fail-closed. LoaderDisplay nodes also carry a structural path
 so stage-anchored Loader instances can be reattached before AVM1 display-tree
 rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name
 rather than old-process display-object IDs.
 
 Missing script `ClassObject`s are rebuilt from their ABC definitions with
 traits/prototypes but without running class initializers; archived object and
-static properties are restored by the graph codec. Editable TextFields,
-dynamic Shape drawings, other unsupported display classes, and late
+static properties are restored by the graph codec. Rich/variable-bound
+TextFields, dynamic Shape drawings, other unsupported display classes, and late
 target-dependent failures remain fail-closed. The remaining work is broader
 display child coverage followed by
 transactional rollback for target-dependent graph or bootstrap failures.
@@ -51,5 +55,6 @@ cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_timeline_character_and_cursor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_custom_symbol_class_without_constructor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_static_text_field_character
+cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_edit_text_value
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_empty_completed_load_bytes_root
 ```
