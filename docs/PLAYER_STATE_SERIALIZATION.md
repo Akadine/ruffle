@@ -24,11 +24,11 @@ and child display state are restored. Child records preserve node identity,
 depth, name, visibility, matrix, and color transform. Static character nodes
 resolve against target movie-library characters. Editable TextFields preserve
 plain/simple HTML text, common flags, colors, dimensions, scroll offsets,
-selection, default TextFormat, ordered per-range formatting, SWF-defined
-variable paths, and AVM2 StyleSheet rule state with graph identity. Restored
+selection, default TextFormat, ordered per-range formatting, SWF-defined and
+runtime-reassigned variable paths, and AVM2 StyleSheet rule state with graph identity. Restored
 variable-backed fields rebind after archived AVM1 properties are restored.
-Runtime-reassigned variable paths, AVM1/custom/dynamic StyleSheet objects, FTE,
-image spans, and dynamic Shape drawing remain fail-closed.
+AVM1/custom/dynamic StyleSheet objects, FTE, image spans, and dynamic Shape
+drawing remain fail-closed.
 LoaderDisplay nodes also carry a structural path so stage-anchored Loader
 instances can be reattached before AVM1 display-tree
 rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name
@@ -37,8 +37,7 @@ rather than old-process display-object IDs.
 Missing script `ClassObject`s are rebuilt from their ABC definitions with
 traits/prototypes but without running class initializers; archived object and
 static properties are restored by the graph codec. AVM1/custom/dynamic
-StyleSheet objects, FTE TextFields, runtime-reassigned variable paths, dynamic
-Shape drawings, other unsupported
+StyleSheet objects, FTE TextFields, dynamic Shape drawings, other unsupported
 display classes, and late
 target-dependent failures remain fail-closed. The remaining work is broader display child coverage followed by transactional
 rollback for target-dependent graph or bootstrap failures.
@@ -59,7 +58,8 @@ The Bitmap cold test checks SWF-backed pixel data, smoothing, pixel snapping,
 visibility/name, and malformed pixel-snapping rejection.
 The EditText cold tests round-trip HTML mode, independently formatted ranges,
 default format, flags, dimensions, colors, selection, SWF-defined variable paths,
-and linked AVM2 StyleSheet rules; malformed format/binding/StyleSheet payloads
+runtime-reassigned variable paths, and linked AVM2 StyleSheet rules; malformed
+format/binding/StyleSheet payloads
 are rejected, and schema-16, schema-18, and schema-19 records remain readable.
 
 Focused validation:
@@ -72,7 +72,7 @@ cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_static_text_field_character
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_static_bitmap_character
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_edit_text_value
-cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_swf_bound_edit_text_variable
+cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_runtime_edit_text_state
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font stylesheet_object_cold_restores_rule_state
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_empty_completed_load_bytes_root
 ```
