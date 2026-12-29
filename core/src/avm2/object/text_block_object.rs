@@ -74,6 +74,27 @@ pub struct TextBlockObjectData<'gc> {
 }
 
 impl<'gc> TextBlockObject<'gc> {
+    /// Allocate an empty TextBlock shell without running an AVM2 initializer.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        Self(Gc::new(
+            mc,
+            TextBlockObjectData {
+                base: ScriptObjectData::new(class),
+                apply_non_linear_font_scaling: Cell::new(false),
+                baseline_font_description: Lock::new(None),
+                baseline_font_size: Cell::new(12.0),
+                baseline_zero: Cell::new(TextBaselineValue::Roman),
+                bidi_level: Cell::new(0),
+                line_rotation: Cell::new(TextRotationValue::Rotate0),
+                tab_stops: Lock::new(None),
+                text_justifier: Lock::new(None),
+                content: Lock::new(None),
+                text_line_creation_result: Cell::new(None),
+                first_line: Lock::new(None),
+            },
+        ))
+    }
+
     pub fn apply_non_linear_font_scaling(self) -> bool {
         self.0.apply_non_linear_font_scaling.get()
     }

@@ -95,6 +95,32 @@ pub enum ElementData<'gc> {
 }
 
 impl<'gc> ContentElementObject<'gc> {
+    /// Allocate an empty ContentElement shell without running an AVM2 initializer.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        Self(Gc::new(
+            mc,
+            ContentElementObjectData {
+                base: ScriptObjectData::new(class),
+                element_format: Lock::new(None),
+                text_rotation: Cell::new(TextRotationValue::Rotate0),
+                event_mirror: Lock::new(None),
+                element_data: RefLock::new(ElementData::Invalid),
+            },
+        ))
+    }
+
+    pub(crate) fn restore_text(self, value: Option<AvmString<'gc>>, mc: &Mutation<'gc>) {
+        *self.element_data_mut(mc) = ElementData::Text { text: value };
+    }
+
+    pub(crate) fn restore_group(
+        self,
+        elements: Vec<ContentElementObject<'gc>>,
+        mc: &Mutation<'gc>,
+    ) {
+        *self.element_data_mut(mc) = ElementData::Group { elements };
+    }
+
     pub fn element_format(self) -> Option<ElementFormatObject<'gc>> {
         self.0.element_format.get()
     }

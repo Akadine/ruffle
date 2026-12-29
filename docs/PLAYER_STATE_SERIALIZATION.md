@@ -3,9 +3,10 @@
 The full-runtime `PlayerStateArchive` is schema 22. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
-Schema 13 archives remain accepted; older MovieClip records default missing
+Schema 21 archives remain accepted; schema 13 archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
+Schema 22 adds TextBlock and ContentElement graph nodes. TextBlock scalar state and its content edge restore in the allocation-then-link passes; TextElement text/null state, rotation, and ordered GroupElement children retain graph identity and cycles. These nodes use preloaded FTE playerglobal classes without running their initializers. TextBlock baseline-font descriptions, tab stops, justifiers, generated first lines, ContentElement formats/event mirrors, GraphicElement data, and dynamic own/slot state remain fail-closed.
 Schema 20 archives remain accepted with AVM2 StyleSheet rules/slots and EditText graph edges; schema 19 archives retain SWF-defined variable paths, schema 18 archives retain static Bitmap state, schema 17 archives retain default/per-range EditText formats, and schema 16 archives retain the earlier single-format payloads.
 
 Completed LoadBytes roots support an empty current child tree or direct
@@ -33,7 +34,7 @@ rather than old-process display-object IDs.
 Missing script `ClassObject`s are rebuilt from their ABC definitions with
 traits/prototypes but without running class initializers; archived object and
 static properties are restored by the graph codec. AVM1/custom/dynamic
-StyleSheet objects, TextBlock-connected FTE TextLines, dynamic Shape drawings, other unsupported
+StyleSheet objects, TextBlock-generated FTE TextLines, dynamic Shape drawings, other unsupported
 display classes, and late
 target-dependent failures remain fail-closed. The remaining work is broader display child coverage followed by transactional
 rollback for target-dependent graph or bootstrap failures.
@@ -54,7 +55,7 @@ The Bitmap cold test checks SWF-backed pixel data, smoothing, pixel snapping,
 visibility/name, and malformed pixel-snapping rejection.
 The EditText cold tests round-trip HTML mode, independently formatted ranges,
 default format, flags, dimensions, colors, selection, SWF-defined variable paths,
-runtime-reassigned variable paths, linked AVM2 StyleSheet rules, and detached FTE TextLine fallback state; malformed format/binding/StyleSheet/TextLine payloads are rejected, and schema-16, schema-18, schema-19, and schema-20 records remain readable.
+runtime-reassigned variable paths, linked AVM2 StyleSheet rules, detached FTE TextLine fallback state, and TextBlock → GroupElement → TextElement content trees; malformed format/binding/StyleSheet/TextLine/FTE payloads are rejected, and schema-16, schema-18, schema-19, schema-20, and schema-21 records remain readable.
 
 Saving has a fast two-phase boundary. Capture walks the GC arena and builds
 portable typed-node records with stable IDs while the Player is paused at an
@@ -84,5 +85,6 @@ cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_runtime_edit_text_state
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font stylesheet_object_cold_restores_rule_state
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font detached_text_line_stage_object_cold_restores_fte_fallback
+cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font text_block_content_element_graph_cold_restores_in_two_passes
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_empty_completed_load_bytes_root
 ```

@@ -12,10 +12,10 @@ use crate::avm2::function::BoundMethod;
 use crate::avm2::method::Method;
 use crate::avm2::namespace::Namespace;
 use crate::avm2::object::{
-    ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, DateObject, DictionaryObject,
-    FunctionObject, FunctionObjectData, LoaderInfoObject, LoaderStream, NamespaceObject, Object,
-    RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper, StageObject,
-    StyleSheetObject, TObject, VectorObject,
+    ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, ContentElementObject, DateObject,
+    DictionaryObject, ElementData, FunctionObject, FunctionObjectData, LoaderInfoObject,
+    LoaderStream, NamespaceObject, Object, RegExpObject, ScriptObject, ScriptObjectData,
+    ScriptObjectWrapper, StageObject, StyleSheetObject, TObject, TextBlockObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -27,7 +27,9 @@ use crate::display_object::TDisplayObjectContainer as _;
 use crate::display_object::{
     Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _, TextLine,
 };
-use crate::fte::TextLineValidity;
+use crate::fte::{
+    TextBaselineValue, TextLineCreationResultValue, TextLineValidity, TextRotationValue,
+};
 use crate::html::{TextDisplay, TextFormat};
 use crate::loader::ContentType;
 use crate::player_state::{
@@ -60,6 +62,44 @@ const NAMESPACE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.namespace_object.v1";
 const VECTOR_OBJECT_TYPE_TAG: &str = "ruffle.avm2.vector_object.v1";
 const STYLE_SHEET_OBJECT_TYPE_TAG: &str = "ruffle.avm2.stylesheet_object.v1";
 const TEXT_LINE_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_line_stage_object.v1";
+const TEXT_BLOCK_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_block_object.v1";
+const CONTENT_ELEMENT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.content_element_object.v1";
+
+pub(crate) fn resolve_fte_playerglobal_class<'gc>(
+    context: &mut UpdateContext<'gc>,
+    local_name: &str,
+) -> Result<ClassObject<'gc>, PlayerStateRestoreError> {
+    let class = match local_name {
+        "ContentElement" => context.avm2.class_defs().contentelement,
+        "TextBlock" => context.avm2.class_defs().textblock,
+        "TextElement" => context.avm2.class_defs().textelement,
+        "GroupElement" => context.avm2.class_defs().groupelement,
+        _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+    };
+    let domain = context.avm2.playerglobals_domain();
+    let mut activation = Activation::from_domain(context, domain);
+    activation.set_outer(ScopeChain::new(domain));
+    class_object_without_initializer(&mut activation, class, 0)
+}
+
+fn class_object_without_initializer<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    class: Class<'gc>,
+    depth: u8,
+) -> Result<ClassObject<'gc>, PlayerStateRestoreError> {
+    if depth >= 64 {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    if let Some(class_object) = class.class_object() {
+        return Ok(class_object);
+    }
+    let superclass_object = class
+        .super_class()
+        .map(|superclass| class_object_without_initializer(activation, superclass, depth + 1))
+        .transpose()?;
+    ClassObject::from_class_without_initializer(activation, class, superclass_object)
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)
+}
 
 fn snapshot_string_from_json(value: &serde_json::Value) -> Option<SnapshotString> {
     let wide = value["wide"].as_bool()?;
@@ -1549,6 +1589,12 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                 }
                 Ok(Object::StageObject(stage))
             }
+            Some(TEXT_BLOCK_OBJECT_TYPE_TAG) => Ok(Object::TextBlockObject(unsafe {
+                TextBlockObject(Gc::cast(graph.get_erased(id)?))
+            })),
+            Some(CONTENT_ELEMENT_OBJECT_TYPE_TAG) => Ok(Object::ContentElementObject(unsafe {
+                ContentElementObject(Gc::cast(graph.get_erased(id)?))
+            })),
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
     }
@@ -2080,6 +2126,105 @@ pub(crate) fn validate_text_line_stage_object_edges(
             Avm2ValueSnapshot::Object(id) => Some(id),
             _ => None,
         })
+        .collect::<Vec<_>>();
+    expected_refs == strong_refs
+}
+
+pub(crate) fn validate_content_element_object_state(payload: &serde_json::Value) -> bool {
+    let text_valid =
+        payload["text"].is_null() || SnapshotString::from_json_value(&payload["text"]).is_some();
+    let children_valid = payload["children"].as_array().is_some_and(|children| {
+        children
+            .iter()
+            .all(|child| child.as_u64().is_some_and(|id| id <= u32::MAX as u64))
+    });
+    payload["kind"].as_str() == Some("content_element_object")
+        && ["element_kind", "text", "children", "text_rotation"]
+            .iter()
+            .all(|key| payload.get(*key).is_some())
+        && matches!(payload["element_kind"].as_str(), Some("text" | "group"))
+        && text_valid
+        && children_valid
+        && parse_text_rotation(payload["text_rotation"].as_str().unwrap_or_default()).is_some()
+        && (payload["element_kind"].as_str() != Some("text")
+            || payload["children"].as_array().is_some_and(Vec::is_empty))
+        && (payload["element_kind"].as_str() != Some("group") || payload["text"].is_null())
+}
+
+pub(crate) fn validate_content_element_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    if !weak_refs.is_empty() || !validate_content_element_object_state(payload) {
+        return false;
+    }
+    let expected_refs = payload["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()))
+        .filter_map(NodeId::from_u32)
+        .collect::<Vec<_>>();
+    expected_refs == strong_refs
+}
+
+pub(crate) fn validate_text_block_object_state(payload: &serde_json::Value) -> bool {
+    let content_valid = payload["content"].is_null()
+        || payload["content"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .is_some();
+    let creation_result_valid = payload["text_line_creation_result"].is_null()
+        || payload["text_line_creation_result"]
+            .as_str()
+            .and_then(parse_text_line_creation_result)
+            .is_some();
+    payload["kind"].as_str() == Some("text_block_object")
+        && [
+            "apply_non_linear_font_scaling",
+            "baseline_font_size",
+            "baseline_zero",
+            "bidi_level",
+            "line_rotation",
+            "text_line_creation_result",
+            "content",
+        ]
+        .iter()
+        .all(|key| payload.get(*key).is_some())
+        && payload["apply_non_linear_font_scaling"].as_bool().is_some()
+        && payload["baseline_font_size"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+        && payload["baseline_zero"]
+            .as_str()
+            .and_then(parse_text_baseline)
+            .is_some()
+        && payload["bidi_level"]
+            .as_i64()
+            .is_some_and(|value| i32::try_from(value).is_ok())
+        && payload["line_rotation"]
+            .as_str()
+            .and_then(parse_text_rotation)
+            .is_some()
+        && content_valid
+        && creation_result_valid
+}
+
+pub(crate) fn validate_text_block_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    if !weak_refs.is_empty() || !validate_text_block_object_state(payload) {
+        return false;
+    }
+    let expected_refs = payload["content"]
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .and_then(NodeId::from_u32)
+        .into_iter()
         .collect::<Vec<_>>();
     expected_refs == strong_refs
 }
@@ -4933,6 +5078,190 @@ impl<'gc> PlayerStateNodeCodec<'gc> for TextLineStageObjectNodeCodec<'gc> {
     }
 }
 
+struct TextBlockObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for TextBlockObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        TEXT_BLOCK_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_text_block_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(TextBlockObject::snapshot_shell(mc, self.class).0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_text_block_object_edges(
+            &record.payload,
+            &record.strong_refs,
+            &record.weak_refs,
+        ) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: the codec's shell allocator creates a TextBlockObject.
+        let block = unsafe { TextBlockObject(Gc::cast(shell)) };
+        if block.instance_class() != self.class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        let content = record.payload["content"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+            .transpose()?
+            .map(|object| {
+                object
+                    .as_content_element_object()
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+            })
+            .transpose()?;
+        block.set_apply_non_linear_font_scaling(
+            record.payload["apply_non_linear_font_scaling"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        block.set_baseline_font_size(
+            record.payload["baseline_font_size"]
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        block.set_baseline_zero(
+            record.payload["baseline_zero"]
+                .as_str()
+                .and_then(parse_text_baseline)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        block.set_bidi_level(
+            record.payload["bidi_level"]
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        block.set_line_rotation(
+            record.payload["line_rotation"]
+                .as_str()
+                .and_then(parse_text_rotation)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        block.set_text_line_creation_result(
+            record.payload["text_line_creation_result"]
+                .as_str()
+                .and_then(parse_text_line_creation_result),
+        );
+        block.set_content(content, mc);
+        Ok(())
+    }
+}
+
+struct ContentElementObjectNodeCodec<'gc> {
+    text_class: ClassObject<'gc>,
+    group_class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for ContentElementObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        CONTENT_ELEMENT_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_content_element_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let class = match payload["element_kind"].as_str() {
+            Some("text") => self.text_class,
+            Some("group") => self.group_class,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        Ok(Gc::erase(ContentElementObject::snapshot_shell(mc, class).0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_content_element_object_edges(
+            &record.payload,
+            &record.strong_refs,
+            &record.weak_refs,
+        ) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: the codec's shell allocator creates a ContentElementObject.
+        let element = unsafe { ContentElementObject(Gc::cast(shell)) };
+        let class = match record.payload["element_kind"].as_str() {
+            Some("text") => self.text_class,
+            Some("group") => self.group_class,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        if element.instance_class() != class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        }
+        element.set_text_rotation(
+            record.payload["text_rotation"]
+                .as_str()
+                .and_then(parse_text_rotation)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        match record.payload["element_kind"].as_str() {
+            Some("text") => {
+                let text = if record.payload["text"].is_null() {
+                    None
+                } else {
+                    Some(
+                        snapshot_string_from_json(&record.payload["text"])
+                            .and_then(|value| value.to_wstring())
+                            .map(|value| AvmString::new(mc, value))
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                    )
+                };
+                element.restore_text(text, mc);
+            }
+            Some("group") => {
+                let children = record.payload["children"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|id| {
+                        let id = id
+                            .as_u64()
+                            .and_then(|id| u32::try_from(id).ok())
+                            .and_then(NodeId::from_u32)
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                        Avm2ObjectNodeCodec::object_from_graph(graph, id)?
+                            .as_content_element_object()
+                            .ok_or(PlayerStateRestoreError::NodeTypeMismatch)
+                    })
+                    .collect::<Result<Vec<_>, PlayerStateRestoreError>>()?;
+                element.restore_group(children, mc);
+            }
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        }
+        Ok(())
+    }
+}
+
 fn class_key_from_json(
     value: &serde_json::Value,
 ) -> Result<ClassSnapshotKey, PlayerStateRestoreError> {
@@ -5950,7 +6279,26 @@ pub(crate) fn player_state_node_codecs<'gc>(
         vectors_by_payload.insert(record.payload.to_string(), (class_object, value_type));
     }
 
-    Ok(vec![
+    let has_fte_nodes = archive.nodes.iter().any(|node| {
+        matches!(
+            node.type_tag.as_str(),
+            TEXT_BLOCK_OBJECT_TYPE_TAG | CONTENT_ELEMENT_OBJECT_TYPE_TAG
+        )
+    });
+    let mut codecs: Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> = Vec::new();
+    if has_fte_nodes {
+        let text_block_class = resolve_fte_playerglobal_class(context, "TextBlock")?;
+        let text_element_class = resolve_fte_playerglobal_class(context, "TextElement")?;
+        let group_element_class = resolve_fte_playerglobal_class(context, "GroupElement")?;
+        codecs.push(Box::new(TextBlockObjectNodeCodec {
+            class: text_block_class,
+        }));
+        codecs.push(Box::new(ContentElementObjectNodeCodec {
+            text_class: text_element_class,
+            group_class: group_element_class,
+        }));
+    }
+    let base_codecs: Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> = vec![
         Box::new(TextLineStageObjectNodeCodec {
             class: context.avm2.classes().textline,
             movies: movies.clone(),
@@ -6050,7 +6398,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
             superclasses,
             domains,
         }),
-    ])
+    ];
+    codecs.extend(base_codecs);
+    Ok(codecs)
 }
 
 /// Snapshot a supported AVM2 object root into an existing typed graph.
@@ -6067,6 +6417,12 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::StyleSheetObject(style_sheet) = object {
         return snapshot_style_sheet_object(style_sheet, context, graph);
+    }
+    if let Object::TextBlockObject(text_block) = object {
+        return snapshot_text_block_object(text_block, context, graph);
+    }
+    if let Object::ContentElementObject(content_element) = object {
+        return snapshot_content_element_object(content_element, context, graph);
     }
     if let Object::StageObject(loader) = object {
         return match loader.display_object() {
@@ -6159,6 +6515,188 @@ pub(crate) fn snapshot_object_root<'gc>(
         }
         .object_node(object, context, graph)
     }
+}
+
+fn text_rotation_name(value: TextRotationValue) -> &'static str {
+    match value {
+        TextRotationValue::Auto => "auto",
+        TextRotationValue::Rotate0 => "rotate0",
+        TextRotationValue::Rotate90 => "rotate90",
+        TextRotationValue::Rotate180 => "rotate180",
+        TextRotationValue::Rotate270 => "rotate270",
+    }
+}
+
+fn parse_text_rotation(value: &str) -> Option<TextRotationValue> {
+    match value {
+        "auto" => Some(TextRotationValue::Auto),
+        "rotate0" => Some(TextRotationValue::Rotate0),
+        "rotate90" => Some(TextRotationValue::Rotate90),
+        "rotate180" => Some(TextRotationValue::Rotate180),
+        "rotate270" => Some(TextRotationValue::Rotate270),
+        _ => None,
+    }
+}
+
+fn text_baseline_name(value: TextBaselineValue) -> &'static str {
+    match value {
+        TextBaselineValue::Ascent => "ascent",
+        TextBaselineValue::Descent => "descent",
+        TextBaselineValue::IdeographicBottom => "ideographic_bottom",
+        TextBaselineValue::IdeographicCenter => "ideographic_center",
+        TextBaselineValue::IdeographicTop => "ideographic_top",
+        TextBaselineValue::Roman => "roman",
+        TextBaselineValue::UseDominantBaseline => "use_dominant_baseline",
+    }
+}
+
+fn parse_text_baseline(value: &str) -> Option<TextBaselineValue> {
+    match value {
+        "ascent" => Some(TextBaselineValue::Ascent),
+        "descent" => Some(TextBaselineValue::Descent),
+        "ideographic_bottom" => Some(TextBaselineValue::IdeographicBottom),
+        "ideographic_center" => Some(TextBaselineValue::IdeographicCenter),
+        "ideographic_top" => Some(TextBaselineValue::IdeographicTop),
+        "roman" => Some(TextBaselineValue::Roman),
+        "use_dominant_baseline" => Some(TextBaselineValue::UseDominantBaseline),
+        _ => None,
+    }
+}
+
+fn text_line_creation_result_name(value: TextLineCreationResultValue) -> &'static str {
+    match value {
+        TextLineCreationResultValue::Complete => "complete",
+        TextLineCreationResultValue::Emergency => "emergency",
+        TextLineCreationResultValue::InsufficientWidth => "insufficient_width",
+        TextLineCreationResultValue::Success => "success",
+    }
+}
+
+fn parse_text_line_creation_result(value: &str) -> Option<TextLineCreationResultValue> {
+    match value {
+        "complete" => Some(TextLineCreationResultValue::Complete),
+        "emergency" => Some(TextLineCreationResultValue::Emergency),
+        "insufficient_width" => Some(TextLineCreationResultValue::InsufficientWidth),
+        "success" => Some(TextLineCreationResultValue::Success),
+        _ => None,
+    }
+}
+
+fn snapshot_content_element_object<'gc>(
+    content_element: ContentElementObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    if content_element.element_format().is_some() || content_element.event_mirror().is_some() {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (element_kind, text, children) = match &*content_element.element_data() {
+        ElementData::Text { text } => (
+            "text",
+            text.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value())
+                .unwrap_or(serde_json::Value::Null),
+            Vec::new(),
+        ),
+        ElementData::Group { elements } => ("group", serde_json::Value::Null, elements.clone()),
+        ElementData::Graphic | ElementData::Invalid => {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+    };
+    let class_name = if element_kind == "text" {
+        "TextElement"
+    } else {
+        "GroupElement"
+    };
+    let class = resolve_fte_playerglobal_class(context, class_name)
+        .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let base = ScriptObjectWrapper(content_element.gc_base());
+    if base.instance_class() != class.inner_class_definition()
+        || !base
+            .proto()
+            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || base.values().iter().next().is_some()
+        || base.vtable().slot_count() != 0
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(content_element.0, CONTENT_ELEMENT_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let mut strong_refs = Vec::new();
+    let mut child_nodes = Vec::with_capacity(children.len());
+    for child in children {
+        let child = snapshot_object_root(Object::ContentElementObject(child), context, graph)?;
+        strong_refs.push(child);
+        child_nodes.push(child.get());
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"content_element_object",
+            "element_kind":element_kind,
+            "text":text,
+            "children":child_nodes,
+            "text_rotation":text_rotation_name(content_element.text_rotation()),
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+fn snapshot_text_block_object<'gc>(
+    text_block: TextBlockObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    if text_block.baseline_font_description().is_some()
+        || text_block.tab_stops().is_some()
+        || text_block.text_justifier().is_some()
+        || text_block.first_line().is_some()
+        || !text_block.baseline_font_size().is_finite()
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let class = resolve_fte_playerglobal_class(context, "TextBlock")
+        .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let base = ScriptObjectWrapper(text_block.gc_base());
+    if base.instance_class() != class.inner_class_definition()
+        || !base
+            .proto()
+            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || base.values().iter().next().is_some()
+        || base.vtable().slot_count() != 0
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(text_block.0, TEXT_BLOCK_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let content = text_block
+        .content()
+        .map(|content| snapshot_object_root(Object::ContentElementObject(content), context, graph))
+        .transpose()?;
+    let creation_result = text_block
+        .text_line_creation_result()
+        .map(text_line_creation_result_name);
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"text_block_object",
+            "apply_non_linear_font_scaling":text_block.apply_non_linear_font_scaling(),
+            "baseline_font_size":text_block.baseline_font_size(),
+            "baseline_zero":text_baseline_name(text_block.baseline_zero()),
+            "bidi_level":text_block.bidi_level(),
+            "line_rotation":text_rotation_name(text_block.line_rotation()),
+            "text_line_creation_result":creation_result,
+            "content":content.map(NodeId::get),
+        }),
+        content.into_iter().collect(),
+        Vec::new(),
+    )?;
+    Ok(id)
 }
 
 fn snapshot_text_line_stage_object<'gc>(

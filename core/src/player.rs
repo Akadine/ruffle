@@ -3057,6 +3057,44 @@ impl Player {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                     }
                 }
+                "ruffle.avm2.text_block_object.v1" => {
+                    let content_id = node.payload["content"]
+                        .as_u64()
+                        .and_then(|id| u32::try_from(id).ok())
+                        .and_then(NodeId::from_u32);
+                    if archive.version < 22
+                        || !crate::avm2::player_state::validate_text_block_object_edges(
+                            &node.payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
+                        || content_id.is_some_and(|content_id| {
+                            !archive.nodes.iter().any(|candidate| {
+                                candidate.id == content_id
+                                    && candidate.type_tag == "ruffle.avm2.content_element_object.v1"
+                            })
+                        })
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                "ruffle.avm2.content_element_object.v1" => {
+                    if archive.version < 22
+                        || !crate::avm2::player_state::validate_content_element_object_edges(
+                            &node.payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
+                        || node.strong_refs.iter().any(|child_id| {
+                            !archive.nodes.iter().any(|candidate| {
+                                candidate.id == *child_id
+                                    && candidate.type_tag == "ruffle.avm2.content_element_object.v1"
+                            })
+                        })
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
                 "ruffle.avm2.loader_stage_object.v1" => {
                     let payload = &node.payload;
                     let loader_info_id = payload["loader_info"]
@@ -6246,6 +6284,137 @@ mod player_state_tests {
                 crate::fte::TextLineValidity::UserInvalid(value)
                     if value.as_wstr() == crate::string::WStr::from_units(b"checkpoint state")
             ));
+        });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn text_block_content_element_graph_cold_restores_in_two_passes() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/text_engine_groupelement/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let text_class =
+                crate::avm2::player_state::resolve_fte_playerglobal_class(context, "TextElement")
+                    .unwrap();
+            let group_class =
+                crate::avm2::player_state::resolve_fte_playerglobal_class(context, "GroupElement")
+                    .unwrap();
+            let block_class =
+                crate::avm2::player_state::resolve_fte_playerglobal_class(context, "TextBlock")
+                    .unwrap();
+            let first = crate::avm2::object::ContentElementObject::snapshot_shell(
+                context.gc_context,
+                text_class,
+            );
+            first.restore_text(
+                Some(crate::string::AvmString::new_utf8(
+                    context.gc_context,
+                    "left",
+                )),
+                context.gc_context,
+            );
+            let second = crate::avm2::object::ContentElementObject::snapshot_shell(
+                context.gc_context,
+                text_class,
+            );
+            second.restore_text(
+                Some(crate::string::AvmString::new_utf8(
+                    context.gc_context,
+                    "right",
+                )),
+                context.gc_context,
+            );
+            let group = crate::avm2::object::ContentElementObject::snapshot_shell(
+                context.gc_context,
+                group_class,
+            );
+            group.restore_group(vec![first, second], context.gc_context);
+            group.set_text_rotation(crate::fte::TextRotationValue::Rotate90);
+            let block = crate::avm2::object::TextBlockObject::snapshot_shell(
+                context.gc_context,
+                block_class,
+            );
+            block.set_content(Some(group), context.gc_context);
+            block.set_apply_non_linear_font_scaling(true);
+            block.set_baseline_font_size(18.5);
+            block.set_bidi_level(1);
+            block.set_line_rotation(crate::fte::TextRotationValue::Rotate270);
+            block.set_text_line_creation_result(Some(
+                crate::fte::TextLineCreationResultValue::Emergency,
+            ));
+
+            let mut builder = PlayerStateGraphBuilder::new("b".repeat(64), header.clone());
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                crate::avm2::Object::TextBlockObject(block),
+                context,
+                &mut builder,
+            )
+            .expect("TextBlock with a TextElement/GroupElement tree should snapshot");
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            let block_record = archive
+                .nodes
+                .iter()
+                .find(|node| node.id == root_node)
+                .unwrap();
+            assert_eq!(block_record.type_tag, "ruffle.avm2.text_block_object.v1");
+            assert_eq!(block_record.strong_refs.len(), 1);
+            assert!(archive.nodes.iter().any(|node| {
+                node.type_tag == "ruffle.avm2.content_element_object.v1"
+                    && node.payload["element_kind"] == "group"
+            }));
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored = crate::avm2::player_state::restore_object_root(&graph, root_node)
+                .unwrap()
+                .as_text_block_object()
+                .unwrap();
+            assert!(restored.apply_non_linear_font_scaling());
+            assert_eq!(restored.baseline_font_size(), 18.5);
+            assert_eq!(restored.bidi_level(), 1);
+            assert_eq!(
+                restored.text_line_creation_result(),
+                Some(crate::fte::TextLineCreationResultValue::Emergency)
+            );
+            let group = restored.content().unwrap();
+            let elements = match &*group.element_data() {
+                crate::avm2::object::ElementData::Group { elements } => elements.clone(),
+                _ => panic!("restored content should remain a GroupElement"),
+            };
+            assert_eq!(elements.len(), 2);
+            let text = |element: crate::avm2::object::ContentElementObject<'_>| match &*element
+                .element_data()
+            {
+                crate::avm2::object::ElementData::Text { text } => text
+                    .map(|text| text.to_utf8_lossy().into_owned())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            assert_eq!(text(elements[0]), "left");
+            assert_eq!(text(elements[1]), "right");
         });
     }
 
