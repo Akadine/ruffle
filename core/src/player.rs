@@ -2944,7 +2944,8 @@ impl Player {
                         Some("edit_text") if archive.version >= 16 => {
                             crate::avm2::player_state::validate_edit_text_runtime_state(
                                 &payload["edit_text_state"],
-                            )
+                            ) && (archive.version < 17
+                                || payload["edit_text_state"]["span_formats"].is_array())
                         }
                         Some("graphic" | "morph_shape" | "text") => {
                             payload["edit_text_state"].is_null()
@@ -5561,10 +5562,22 @@ mod player_state_tests {
             );
             parent.set_object2(context, parent_object);
             let edit_text = template.instantiate(context.gc_context);
+            edit_text.set_is_html(true);
             edit_text.set_text(
                 crate::string::WStr::from_units(b"checkpoint value"),
                 context,
             );
+            let mut default_text_format = crate::html::TextFormat::empty();
+            default_text_format.italic = Some(true);
+            edit_text.set_new_text_format(default_text_format);
+            let mut bold_text_format = crate::html::TextFormat::empty();
+            bold_text_format.bold = Some(true);
+            bold_text_format.color = Some(swf::Color::RED);
+            edit_text.set_text_format(2, 8, bold_text_format, context);
+            let mut underline_text_format = crate::html::TextFormat::empty();
+            underline_text_format.underline = Some(true);
+            underline_text_format.color = Some(swf::Color::BLUE);
+            edit_text.set_text_format(9, 14, underline_text_format, context);
             edit_text.set_editable(false);
             edit_text.set_multiline(true, context);
             edit_text.set_has_background(true);
@@ -5600,6 +5613,11 @@ mod player_state_tests {
                         && node.payload["display_kind"] == "edit_text"
                 })
                 .expect("EditText node should be present in the runtime graph");
+            assert!(
+                edit_text_node.payload["edit_text_state"]["span_formats"]
+                    .as_array()
+                    .is_some_and(|spans| spans.len() >= 3)
+            );
             assert!(crate::avm2::player_state::validate_edit_text_runtime_state(
                 &edit_text_node.payload["edit_text_state"]
             ));
@@ -5608,6 +5626,26 @@ mod player_state_tests {
             assert!(
                 !crate::avm2::player_state::validate_edit_text_runtime_state(&malformed_edit_state)
             );
+            let mut malformed_format_state = edit_text_node.payload["edit_text_state"].clone();
+            malformed_format_state["span_formats"][0]["format"]["size"] =
+                serde_json::Value::String("invalid".to_owned());
+            assert!(
+                !crate::avm2::player_state::validate_edit_text_runtime_state(
+                    &malformed_format_state
+                )
+            );
+            let mut schema16_edit_state = edit_text_node.payload["edit_text_state"].clone();
+            schema16_edit_state
+                .as_object_mut()
+                .unwrap()
+                .remove("new_text_format");
+            schema16_edit_state
+                .as_object_mut()
+                .unwrap()
+                .remove("span_formats");
+            assert!(crate::avm2::player_state::validate_edit_text_runtime_state(
+                &schema16_edit_state
+            ));
             let codecs =
                 crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
             let codec_refs = codecs
@@ -5643,6 +5681,14 @@ mod player_state_tests {
                 restored_edit_text.text().as_wstr(),
                 crate::string::WStr::from_units(b"checkpoint value")
             );
+            assert!(restored_edit_text.is_html());
+            assert_eq!(restored_edit_text.new_text_format().italic, Some(true));
+            let bold_format = restored_edit_text.text_format(2, 8);
+            assert_eq!(bold_format.bold, Some(true));
+            assert_eq!(bold_format.color, Some(swf::Color::RED));
+            let underline_format = restored_edit_text.text_format(9, 14);
+            assert_eq!(underline_format.underline, Some(true));
+            assert_eq!(underline_format.color, Some(swf::Color::BLUE));
             assert!(!restored_edit_text.is_editable());
             assert!(restored_edit_text.is_multiline());
             assert!(restored_edit_text.has_background());

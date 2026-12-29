@@ -26,7 +26,7 @@ use crate::context::UpdateContext;
 use crate::display_object::{
     DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _,
 };
-use crate::html::TextFormat;
+use crate::html::{TextDisplay, TextFormat};
 use crate::loader::ContentType;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateHeader,
@@ -1581,55 +1581,189 @@ impl CharacterStageKind {
     }
 }
 
-fn text_format_matches(left: &TextFormat, right: &TextFormat) -> bool {
-    left.font == right.font
-        && left.size == right.size
-        && left.color == right.color
-        && left.align == right.align
-        && left.bold == right.bold
-        && left.italic == right.italic
-        && left.underline == right.underline
-        && left.left_margin == right.left_margin
-        && left.right_margin == right.right_margin
-        && left.indent == right.indent
-        && left.block_indent == right.block_indent
-        && left.kerning == right.kerning
-        && left.leading == right.leading
-        && left.letter_spacing == right.letter_spacing
-        && left.tab_stops == right.tab_stops
-        && left.bullet == right.bullet
-        && left.url == right.url
-        && left.target == right.target
-        && left.display == right.display
+fn snapshot_text_format(format: &TextFormat) -> serde_json::Value {
+    let string = |value: &Option<crate::string::WString>| {
+        value
+            .as_ref()
+            .map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value())
+    };
+    let color = |value: Option<swf::Color>| {
+        value.map(|value| serde_json::json!([value.r, value.g, value.b, value.a]))
+    };
+    serde_json::json!({
+        "font":string(&format.font),
+        "size":format.size,
+        "color":color(format.color),
+        "align":format.align.map(|align| align as u8),
+        "bold":format.bold,
+        "italic":format.italic,
+        "underline":format.underline,
+        "left_margin":format.left_margin,
+        "right_margin":format.right_margin,
+        "indent":format.indent,
+        "block_indent":format.block_indent,
+        "kerning":format.kerning,
+        "leading":format.leading,
+        "letter_spacing":format.letter_spacing,
+        "tab_stops":format.tab_stops,
+        "bullet":format.bullet,
+        "url":string(&format.url),
+        "target":string(&format.target),
+        "display":format.display.map(|display| match display {
+            TextDisplay::Block => "block",
+            TextDisplay::Inline => "inline",
+            TextDisplay::None => "none",
+        }),
+    })
 }
 
-fn edit_text_snapshot_is_supported(instance: EditText<'_>, template: EditText<'_>) -> bool {
-    if instance.style_sheet().is_some()
-        || instance.is_fte()
-        || instance.variable().is_some()
-        || !text_format_matches(&instance.new_text_format(), &template.new_text_format())
+fn restore_text_format(value: &serde_json::Value) -> Option<TextFormat> {
+    if !value.is_object()
+        || [
+            "font",
+            "size",
+            "color",
+            "align",
+            "bold",
+            "italic",
+            "underline",
+            "left_margin",
+            "right_margin",
+            "indent",
+            "block_indent",
+            "kerning",
+            "leading",
+            "letter_spacing",
+            "tab_stops",
+            "bullet",
+            "url",
+            "target",
+            "display",
+        ]
+        .iter()
+        .any(|key| value.get(*key).is_none())
     {
-        return false;
+        return None;
     }
+    let optional_number = |key: &str| {
+        value[key].is_null().then_some(None).or_else(|| {
+            value[key]
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .map(Some)
+        })
+    };
+    let optional_bool = |key: &str| {
+        value[key]
+            .is_null()
+            .then_some(None)
+            .or_else(|| value[key].as_bool().map(Some))
+    };
+    let optional_string = |key: &str| {
+        if value[key].is_null() {
+            Some(None)
+        } else {
+            SnapshotString::from_json_value(&value[key])
+                .and_then(|snapshot| snapshot.to_wstring())
+                .map(Some)
+        }
+    };
+    let optional_color = || {
+        if value["color"].is_null() {
+            return Some(None);
+        }
+        let components = value["color"].as_array().filter(|items| items.len() == 4)?;
+        let component = |index: usize| u8::try_from(components[index].as_u64()?).ok();
+        Some(Some(swf::Color {
+            r: component(0)?,
+            g: component(1)?,
+            b: component(2)?,
+            a: component(3)?,
+        }))
+    };
+    let align = if value["align"].is_null() {
+        Some(None)
+    } else {
+        Some(Some(swf::TextAlign::from_u8(
+            u8::try_from(value["align"].as_u64()?).ok()?,
+        )?))
+    };
+    let tab_stops = if value["tab_stops"].is_null() {
+        Some(None)
+    } else {
+        Some(Some(
+            value["tab_stops"]
+                .as_array()?
+                .iter()
+                .map(|number| number.as_f64().filter(|number| number.is_finite()))
+                .collect::<Option<Vec<_>>>()?,
+        ))
+    };
+    let display = if value["display"].is_null() {
+        Some(None)
+    } else {
+        Some(Some(match value["display"].as_str()? {
+            "block" => TextDisplay::Block,
+            "inline" => TextDisplay::Inline,
+            "none" => TextDisplay::None,
+            _ => return None,
+        }))
+    };
+    Some(TextFormat {
+        font: optional_string("font")?,
+        size: optional_number("size")?,
+        color: optional_color()?,
+        align: align?,
+        bold: optional_bool("bold")?,
+        italic: optional_bool("italic")?,
+        underline: optional_bool("underline")?,
+        left_margin: optional_number("left_margin")?,
+        right_margin: optional_number("right_margin")?,
+        indent: optional_number("indent")?,
+        block_indent: optional_number("block_indent")?,
+        kerning: optional_bool("kerning")?,
+        leading: optional_number("leading")?,
+        letter_spacing: optional_number("letter_spacing")?,
+        tab_stops: tab_stops?,
+        bullet: optional_bool("bullet")?,
+        url: optional_string("url")?,
+        target: optional_string("target")?,
+        display: display?,
+    })
+}
 
-    let instance_spans = instance.spans();
-    let template_spans = template.spans();
-    let mut instance_iter = instance_spans.iter_spans();
-    let mut template_iter = template_spans.iter_spans();
-    let Some(instance_span) = instance_iter.next() else {
-        return false;
-    };
-    let Some(template_span) = template_iter.next() else {
-        return false;
-    };
-    instance_iter.next().is_none()
-        && template_iter.next().is_none()
-        && instance_span.3.image.is_none()
-        && template_span.3.image.is_none()
-        && text_format_matches(
-            &instance_span.3.get_text_format(),
-            &template_span.3.get_text_format(),
-        )
+fn text_format_is_valid(value: &serde_json::Value) -> bool {
+    restore_text_format(value).is_some()
+}
+
+fn text_format_is_finite(format: &TextFormat) -> bool {
+    [
+        format.size,
+        format.left_margin,
+        format.right_margin,
+        format.indent,
+        format.block_indent,
+        format.leading,
+        format.letter_spacing,
+    ]
+    .into_iter()
+    .flatten()
+    .all(f64::is_finite)
+        && format
+            .tab_stops
+            .as_ref()
+            .is_none_or(|tab_stops| tab_stops.iter().all(|value| value.is_finite()))
+}
+
+fn edit_text_snapshot_is_supported(instance: EditText<'_>) -> bool {
+    instance.style_sheet().is_none()
+        && !instance.is_fte()
+        && instance.variable().is_none()
+        && text_format_is_finite(&instance.new_text_format())
+        && instance
+            .spans()
+            .iter_spans()
+            .all(|span| span.3.image.is_none() && text_format_is_finite(&span.3.get_text_format()))
 }
 
 fn snapshot_edit_text_runtime_state(edit_text: EditText<'_>) -> serde_json::Value {
@@ -1644,6 +1778,17 @@ fn snapshot_edit_text_runtime_state(edit_text: EditText<'_>) -> serde_json::Valu
         crate::display_object::AutoSizeMode::Center => "center",
         crate::display_object::AutoSizeMode::Right => "right",
     };
+    let span_formats = edit_text
+        .spans()
+        .iter_spans()
+        .map(|(start, end, _, span)| {
+            serde_json::json!({
+                "start":start,
+                "end":end,
+                "format":snapshot_text_format(&span.get_text_format()),
+            })
+        })
+        .collect::<Vec<_>>();
     serde_json::json!({
         "text":SnapshotString::from_wstr(edit_text.text().as_wstr()).to_json_value(),
         "html_text":SnapshotString::from_wstr(edit_text.html_text().as_wstr()).to_json_value(),
@@ -1671,6 +1816,8 @@ fn snapshot_edit_text_runtime_state(edit_text: EditText<'_>) -> serde_json::Valu
         "selection":edit_text.selection().map(|selection| {
             serde_json::json!({"from":selection.from(),"to":selection.to()})
         }),
+        "new_text_format":snapshot_text_format(&edit_text.new_text_format()),
+        "span_formats":span_formats,
     })
 }
 
@@ -1695,6 +1842,32 @@ pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> boo
                 .as_u64()
                 .and_then(|value| usize::try_from(value).ok())
                 .is_some());
+    let format_state_valid =
+        if value["new_text_format"].is_null() && value["span_formats"].is_null() {
+            true // Schema 16 stored only fields guaranteed to match the character template.
+        } else {
+            let text_length =
+                SnapshotString::from_json_value(&value["text"]).map(|text| text.units.len());
+            text_length.is_some()
+                && text_format_is_valid(&value["new_text_format"])
+                && value["span_formats"].as_array().is_some_and(|spans| {
+                    let mut previous_end = 0;
+                    spans.iter().all(|span| {
+                        let start = span["start"].as_u64().and_then(|n| usize::try_from(n).ok());
+                        let end = span["end"].as_u64().and_then(|n| usize::try_from(n).ok());
+                        let valid = start.zip(end).is_some_and(|(start, end)| {
+                            start >= previous_end
+                                && start <= end
+                                && end <= text_length.unwrap_or_default()
+                                && text_format_is_valid(&span["format"])
+                        });
+                        if let Some(end) = end {
+                            previous_end = end;
+                        }
+                        valid
+                    })
+                })
+        };
     SnapshotString::from_json_value(&value["text"]).is_some()
         && SnapshotString::from_json_value(&value["html_text"]).is_some()
         && value["is_html"].as_bool().is_some()
@@ -1732,6 +1905,7 @@ pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> boo
             .is_some()
         && finite_number("hscroll")
         && valid_selection
+        && format_state_valid
 }
 
 struct CharacterStageObjectNodeCodec<'gc> {
@@ -1942,8 +2116,8 @@ fn snapshot_character_stage_object<'gc>(
         (
             CharacterStageKind::EditText,
             DisplayObject::EditText(edit_text),
-            Character::EditText(template),
-        ) if edit_text_snapshot_is_supported(edit_text, template) => {
+            Character::EditText(_),
+        ) if edit_text_snapshot_is_supported(edit_text) => {
             snapshot_edit_text_runtime_state(edit_text)
         }
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
@@ -2137,12 +2311,45 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         Some(crate::display_object::TextSelection::for_range(from, to))
     };
+    let format_state = if payload["edit_text_state"]["new_text_format"].is_null()
+        && payload["edit_text_state"]["span_formats"].is_null()
+    {
+        None
+    } else {
+        let new_text_format = restore_text_format(&payload["edit_text_state"]["new_text_format"])
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let span_formats = payload["edit_text_state"]["span_formats"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            .iter()
+            .map(|span| {
+                let start = span["start"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let end = span["end"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let format = restore_text_format(&span["format"])
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                Ok((start, end, format))
+            })
+            .collect::<Result<Vec<_>, PlayerStateRestoreError>>()?;
+        Some((new_text_format, span_formats))
+    };
     let is_html = bool_field("is_html")?;
     edit_text.set_is_html(is_html);
     if is_html {
         edit_text.set_html_text(html_text.as_wstr(), context);
     } else {
         edit_text.set_text(text.as_wstr(), context);
+    }
+    if let Some((new_text_format, span_formats)) = format_state {
+        edit_text.set_new_text_format(new_text_format);
+        for (start, end, format) in span_formats {
+            edit_text.set_text_format(start, end, format, context);
+        }
     }
     edit_text.set_editable(bool_field("editable")?);
     edit_text.set_mouse_wheel_enabled(bool_field("mouse_wheel")?);
