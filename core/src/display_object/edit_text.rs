@@ -409,6 +409,58 @@ impl<'gc> EditText<'gc> {
         text
     }
 
+    /// Allocate the minimal fallback text field used by a TextLine graph shell.
+    pub(crate) fn snapshot_fte_shell(mc: &Mutation<'gc>, swf_movie: SwfMovie<'gc>) -> Self {
+        Self(Gc::new(
+            mc,
+            EditTextData {
+                base: Default::default(),
+                shared: Gc::new(
+                    mc,
+                    EditTextShared {
+                        swf: swf_movie,
+                        id: 0,
+                        initial_text: None,
+                    },
+                ),
+                object: Lock::new(None),
+                variable: Lock::new(None),
+                bound_display_object: Lock::new(None),
+                avm1_text_field_bindings: RefLock::new(Vec::new()),
+                class: Lock::new(None),
+                text_spans: RefCell::new(FormatSpans::from_text(
+                    WString::new(),
+                    TextFormat::empty(),
+                )),
+                layout: RefLock::new(Default::default()),
+                style_sheet: Lock::new(EditTextStyleSheet::None),
+                restrict: RefCell::new(EditTextRestrict::allow_all()),
+                last_click: Cell::new(None),
+                original_html_text: RefCell::new(None),
+                ime_data: RefCell::new(None),
+                background_color: Cell::new(Color::WHITE),
+                border_color: Cell::new(Color::BLACK),
+                selection: Cell::new(None),
+                bounds: Cell::new(Rectangle {
+                    x_min: Twips::ZERO,
+                    x_max: Twips::ZERO,
+                    y_min: Twips::ZERO,
+                    y_max: Twips::ZERO,
+                }),
+                render_settings: Default::default(),
+                hscroll: Cell::new(0.0),
+                scroll: Cell::new(1),
+                max_chars: Cell::new(0),
+                autosize_lazy_bounds: Cell::new(None),
+                autosize: Cell::new(AutoSizeMode::None),
+                mouse_wheel_enabled: Cell::new(true),
+                flags: Cell::new(EditTextFlag::READ_ONLY | EditTextFlag::NO_SELECT),
+                layout_debug_boxes_flags: Cell::new(LayoutDebugBoxesFlag::empty()),
+                is_fte: Cell::new(true),
+            },
+        ))
+    }
+
     pub fn instantiate(self, mc: &Mutation<'gc>) -> Self {
         Self(Gc::new(mc, (*self.0).clone()))
     }

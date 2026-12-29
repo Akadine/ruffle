@@ -61,6 +61,41 @@ pub struct TextLineData<'gc> {
 }
 
 impl<'gc> TextLine<'gc> {
+    /// Allocate a TextLine shell without requiring a live UpdateContext.
+    pub(crate) fn snapshot_shell(
+        mc: &Mutation<'gc>,
+        movie: SwfMovie<'gc>,
+        fallback: EditText<'gc>,
+    ) -> Self {
+        TextLine(Gc::new(
+            mc,
+            TextLineData {
+                base: Default::default(),
+                avm2_object: Lock::new(None),
+                fallback,
+                movie,
+                validity: Lock::new(TextLineValidity::Valid),
+                text_block: Lock::new(None),
+                hide_block_from_script: Cell::new(false),
+                specified_width: Cell::new(0.0),
+                raw_text_length: Cell::new(0),
+                begin_index: Cell::new(0),
+                end_index: Cell::new(0),
+                line_index: Cell::new(0),
+                previous_line: Lock::new(None),
+                next_line: Lock::new(None),
+            },
+        ))
+    }
+
+    pub(crate) fn restore_avm2_object(
+        self,
+        mc: &Mutation<'gc>,
+        stage_object: Avm2StageObject<'gc>,
+    ) {
+        unlock!(Gc::write(mc, self.0), TextLineData, avm2_object).set(Some(stage_object));
+    }
+
     pub fn new(
         context: &mut UpdateContext<'gc>,
         movie: SwfMovie<'gc>,
@@ -206,6 +241,10 @@ impl<'gc> TextLine<'gc> {
 
     pub fn set_hide_block_from_script(self, value: bool) {
         self.0.hide_block_from_script.set(value);
+    }
+
+    pub fn hide_block_from_script(self) -> bool {
+        self.0.hide_block_from_script.get()
     }
 
     pub fn specified_width(self) -> f64 {
