@@ -49,6 +49,10 @@ impl Drawing {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.is_empty
+    }
+
     pub fn from_swf_shape(shape: &swf::Shape) -> Self {
         let mut this = Self {
             render_handle: OnceCell::new(),
