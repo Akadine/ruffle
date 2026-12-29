@@ -4189,6 +4189,166 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
+    fn runtime_archive_cold_restores_single_pending_load_bytes_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/loader_loadbytes_events/test.swf");
+        let loadable_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/loader_loadbytes_events/loadable.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let source = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_autoplay(false)
+            .build();
+        let mut source = source.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.mutate_with_update_context(|context| {
+            let root_movie = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .unwrap()
+                .movie();
+            let movie_data = crate::tag_utils::SwfMovieData::from_data(
+                &std::fs::read(&loadable_path).unwrap(),
+                "file:///loadable.swf".to_owned(),
+                Some("file:///test.swf".to_owned()),
+                Some(ruffle_common::tag_utils::LoadBytesInfo {
+                    loader_sandbox_type: root_movie.sandbox_type(),
+                }),
+            )
+            .unwrap();
+            let loaded_movie = crate::tag_utils::SwfMovie::new(context.gc(), movie_data);
+            let mut activation = Avm2Activation::from_nothing(context);
+            let loader_info = crate::avm2::object::LoaderInfoObject::not_yet_loaded(
+                &mut activation,
+                loaded_movie,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            let domain = activation.avm2().stage_domain();
+            let loaded_root = crate::loader::bootstrap_loader_movie_for_restore(
+                activation.context,
+                loaded_movie,
+                domain,
+                loader_info,
+            )
+            .unwrap();
+            let loader_display =
+                crate::display_object::LoaderDisplay::empty(&mut activation, loaded_movie);
+            let loader_object = crate::avm2::object::StageObject::for_display_object(
+                activation.gc(),
+                loader_display.into(),
+                activation.avm2().classes().loader,
+            );
+            crate::display_object::TDisplayObject::set_object2(
+                loader_display,
+                activation.context,
+                loader_object,
+            );
+            crate::avm2::object::TObject::set_slot(
+                loader_object,
+                crate::avm2::globals::slots::flash_display_loader::_CONTENT_LOADER_INFO,
+                loader_info.into(),
+                &mut activation,
+            )
+            .unwrap();
+            let handle = activation
+                .context
+                .load_manager
+                .restore_load_bytes_entry(
+                    loader_display.into(),
+                    loader_info,
+                    loaded_movie,
+                    domain,
+                    domain,
+                )
+                .unwrap();
+            assert!(loader_info.bind_owner_loader(handle, loader_object, activation.gc()));
+            activation
+                .context
+                .post_frame_callbacks
+                .push(PostFrameCallback {
+                    kind: PostFrameCallbackKind::LoaderMovieComplete {
+                        handle,
+                        status: 0,
+                        redirected: false,
+                    },
+                    data: loaded_root.into(),
+                });
+        });
+
+        let archive = source
+            .snapshot_runtime_archive(&"b".repeat(64))
+            .expect("single pending AVM2 LoadBytes entry should snapshot");
+        assert_eq!(archive.movie_loaders.len(), 1);
+        assert_eq!(archive.loader_callbacks.len(), 1);
+        assert_eq!(
+            archive.movie_loaders[0].status,
+            crate::player_state::MovieLoaderArchiveStatus::Parsing
+        );
+
+        let cold = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut cold = cold.lock().unwrap();
+        while !cold.preload(&mut ExecutionLimit::none()) {}
+        let frame_before_restore = cold.mutate_with_update_context(|context| {
+            context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .unwrap()
+                .current_frame()
+        });
+        cold.restore_runtime_archive(&archive, &"b".repeat(64))
+            .expect("a parsed AVM2 LoadBytes entry should cold-restore");
+        let (frame_after_restore, handles, callback, owner_rebound) = cold
+            .mutate_with_update_context(|context| {
+                let callback = context.post_frame_callbacks.first().unwrap();
+                let loader_info = match callback.kind {
+                    PostFrameCallbackKind::LoaderMovieComplete { handle, .. } => context
+                        .load_manager
+                        .avm2_loader_info(handle)
+                        .expect("restored callback handle should resolve to LoaderInfo"),
+                    _ => panic!("pending LoadBytes callback should be MovieComplete"),
+                };
+                (
+                    context
+                        .stage
+                        .root_clip()
+                        .and_then(DisplayObject::as_movie_clip)
+                        .unwrap()
+                        .current_frame(),
+                    context.load_manager.loader_handles(),
+                    callback.kind,
+                    context.load_manager.handle_for_loader_info(loader_info)
+                        == loader_info.owner_loader_handle(),
+                )
+            });
+        assert_eq!(frame_after_restore, frame_before_restore);
+        assert_eq!(handles.len(), 1);
+        assert!(matches!(
+            callback,
+            PostFrameCallbackKind::LoaderMovieComplete { handle, .. }
+                if handles.contains(&handle)
+        ));
+        assert!(owner_rebound);
+        let recaptured = cold
+            .snapshot_runtime_archive(&"b".repeat(64))
+            .expect("restored pending LoadBytes state should snapshot again without a frame");
+        assert_eq!(recaptured.movie_loaders.len(), 1);
+        assert_eq!(recaptured.loader_callbacks.len(), 1);
+        assert_eq!(
+            recaptured.movie_loaders[0].status,
+            crate::player_state::MovieLoaderArchiveStatus::Parsing
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
     fn avm2_translation_units_register_without_running_eager_initializers() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/loader_loadbytes_events/test.swf");
