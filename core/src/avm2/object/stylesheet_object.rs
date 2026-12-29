@@ -4,7 +4,7 @@ use crate::avm2::object::script_object::ScriptObjectData;
 use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::html::{StyleSheet, TextFormat};
 use core::fmt;
-use gc_arena::{Collect, Gc, GcWeak};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_wstr::{WStr, WString};
 
@@ -59,6 +59,26 @@ impl<'gc> TObject<'gc> for StyleSheetObject<'gc> {
 }
 
 impl<'gc> StyleSheetObject<'gc> {
+    /// Allocate an empty StyleSheet shell for two-phase Player state restore.
+    pub(crate) fn snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        Self(Gc::new(
+            mc,
+            StyleSheetObjectData {
+                base: ScriptObjectData::new(class),
+                style_sheet: StyleSheet::new(mc),
+            },
+        ))
+    }
+
+    /// Resolve a StyleSheet shell allocated by the matching graph codec.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have checked the archive node's StyleSheet type tag.
+    pub(crate) unsafe fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        Self(unsafe { Gc::cast(shell) })
+    }
+
     pub fn set_style(self, selector: WString, format: TextFormat) {
         self.0.style_sheet.set_style(selector, format);
     }

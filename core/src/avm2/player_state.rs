@@ -14,8 +14,8 @@ use crate::avm2::namespace::Namespace;
 use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, DateObject, DictionaryObject,
     FunctionObject, FunctionObjectData, LoaderInfoObject, LoaderStream, NamespaceObject, Object,
-    RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper, StageObject, TObject,
-    VectorObject,
+    RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper, StageObject,
+    StyleSheetObject, TObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -57,6 +57,7 @@ const DICTIONARY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.dictionary_object.v1";
 const BYTEARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.bytearray_object.v1";
 const NAMESPACE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.namespace_object.v1";
 const VECTOR_OBJECT_TYPE_TAG: &str = "ruffle.avm2.vector_object.v1";
+const STYLE_SHEET_OBJECT_TYPE_TAG: &str = "ruffle.avm2.stylesheet_object.v1";
 
 fn snapshot_string_from_json(value: &serde_json::Value) -> Option<SnapshotString> {
     let wide = value["wide"].as_bool()?;
@@ -1533,6 +1534,12 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             Some(VECTOR_OBJECT_TYPE_TAG) => Ok(Object::VectorObject(
                 VectorObject::from_snapshot_shell(graph.get_erased(id)?),
             )),
+            Some(STYLE_SHEET_OBJECT_TYPE_TAG) => {
+                // SAFETY: the StyleSheet node codec allocates this exact shell type.
+                Ok(Object::StyleSheetObject(unsafe {
+                    StyleSheetObject::from_snapshot_shell(graph.get_erased(id)?)
+                }))
+            }
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
     }
@@ -1832,7 +1839,7 @@ fn edit_text_snapshot_is_supported(instance: EditText<'_>, character: EditText<'
         (Some(instance), Some(character)) => instance.as_wstr() == character.as_wstr(),
         _ => false,
     };
-    instance.style_sheet().is_none()
+    instance.style_sheet_avm1().is_none()
         && !instance.is_fte()
         && variable_matches
         && text_format_is_finite(&instance.new_text_format())
@@ -1842,7 +1849,10 @@ fn edit_text_snapshot_is_supported(instance: EditText<'_>, character: EditText<'
             .all(|span| span.3.image.is_none() && text_format_is_finite(&span.3.get_text_format()))
 }
 
-fn snapshot_edit_text_runtime_state(edit_text: EditText<'_>) -> serde_json::Value {
+fn snapshot_edit_text_runtime_state(
+    edit_text: EditText<'_>,
+    style_sheet: Option<NodeId>,
+) -> serde_json::Value {
     let restrict = edit_text
         .restrict()
         .map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value());
@@ -1898,7 +1908,117 @@ fn snapshot_edit_text_runtime_state(edit_text: EditText<'_>) -> serde_json::Valu
         "new_text_format":snapshot_text_format(&edit_text.new_text_format()),
         "span_formats":span_formats,
         "variable":variable,
+        "style_sheet":style_sheet.map(NodeId::get),
     })
+}
+
+fn snapshot_style_sheet_object<'gc>(
+    style_sheet: StyleSheetObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let class = context.avm2.classes().stylesheet;
+    let base = ScriptObjectWrapper(style_sheet.gc_base());
+    let class_matches = base.instance_class() == class.inner_class_definition();
+    let prototype_matches = base
+        .proto()
+        .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()));
+    let has_properties = base.values().iter().next().is_some();
+    if !class_matches || !prototype_matches || has_properties {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(style_sheet.0, STYLE_SHEET_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+
+    let mut selectors = style_sheet.style_sheet().selectors();
+    selectors.sort_by(|left, right| left.as_wstr().cmp(right.as_wstr()));
+    let mut rules = Vec::with_capacity(selectors.len());
+    for selector in selectors {
+        let format = style_sheet
+            .style_sheet()
+            .get_style(selector.as_wstr())
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        if !text_format_is_finite(&format) {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        rules.push(serde_json::json!({
+            "selector":SnapshotString::from_wstr(selector.as_wstr()).to_json_value(),
+            "format":snapshot_text_format(&format),
+        }));
+    }
+    let mut strong_refs = Vec::new();
+    let mut slots = Vec::with_capacity(base.vtable().slot_count());
+    for index in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(id) = value {
+            strong_refs.push(id);
+        }
+        slots.push(serde_json::json!({
+            "index":index,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({"kind":"stylesheet_object","rules":rules,"slots":slots}),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+pub(crate) fn validate_style_sheet_object_state(payload: &serde_json::Value) -> bool {
+    if payload["kind"].as_str() != Some("stylesheet_object") {
+        return false;
+    }
+    let (Some(rules), Some(slots)) = (payload["rules"].as_array(), payload["slots"].as_array())
+    else {
+        return false;
+    };
+    let mut selectors = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let Some(selector) =
+            SnapshotString::from_json_value(&rule["selector"]).and_then(|value| value.to_wstring())
+        else {
+            return false;
+        };
+        let Some(format) = restore_text_format(&rule["format"]) else {
+            return false;
+        };
+        if !text_format_is_finite(&format) || selectors.contains(&selector) {
+            return false;
+        }
+        selectors.push(selector);
+    }
+    slots.iter().enumerate().all(|(index, slot)| {
+        slot["index"].as_u64() == Some(index as u64)
+            && Avm2ValueSnapshot::from_json_value(&slot["value"]).is_ok()
+    })
+}
+
+pub(crate) fn validate_style_sheet_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    if !weak_refs.is_empty() || !validate_style_sheet_object_state(payload) {
+        return false;
+    }
+    let expected_refs = payload["slots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| Avm2ValueSnapshot::from_json_value(&slot["value"]).ok())
+        .filter_map(|value| match value {
+            Avm2ValueSnapshot::Object(id) => Some(id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    expected_refs == strong_refs
 }
 
 pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> bool {
@@ -1915,6 +2035,14 @@ pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> boo
         || SnapshotString::from_json_value(&value["restrict"]).is_some();
     let valid_variable = value.get("variable").is_none_or(|variable| {
         variable.is_null() || SnapshotString::from_json_value(variable).is_some()
+    });
+    let valid_style_sheet = value.get("style_sheet").is_none_or(|style_sheet| {
+        style_sheet.is_null()
+            || style_sheet
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .is_some()
     });
     let valid_selection = value["selection"].is_null()
         || (value["selection"]["from"]
@@ -1971,6 +2099,7 @@ pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> boo
         .all(|key| value[*key].as_bool().is_some())
         && valid_restrict
         && valid_variable
+        && valid_style_sheet
         && matches!(
             value["autosize"].as_str(),
             Some("none" | "left" | "center" | "right")
@@ -2207,11 +2336,11 @@ fn snapshot_character_stage_object<'gc>(
         .library_for_movie(display.movie())
         .and_then(|library| library.character_by_id(character_id))
         .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
-    let (edit_text_state, bitmap_state) = match (kind, display, character) {
+    let (edit_text_state, bitmap_state, edit_text_style_sheet) = match (kind, display, character) {
         (CharacterStageKind::Graphic, _, Character::Graphic(_))
         | (CharacterStageKind::MorphShape, _, Character::MorphShape(_))
         | (CharacterStageKind::Text, _, Character::Text(_)) => {
-            (serde_json::Value::Null, serde_json::Value::Null)
+            (serde_json::Value::Null, serde_json::Value::Null, None)
         }
         (
             CharacterStageKind::Bitmap,
@@ -2220,15 +2349,23 @@ fn snapshot_character_stage_object<'gc>(
         ) if bitmap_snapshot_is_supported(bitmap, &bitmap_character, context.renderer) => (
             serde_json::Value::Null,
             snapshot_bitmap_runtime_state(bitmap),
+            None,
         ),
         (
             CharacterStageKind::EditText,
             DisplayObject::EditText(edit_text),
             Character::EditText(edit_text_character),
-        ) if edit_text_snapshot_is_supported(edit_text, edit_text_character) => (
-            snapshot_edit_text_runtime_state(edit_text),
-            serde_json::Value::Null,
-        ),
+        ) if edit_text_snapshot_is_supported(edit_text, edit_text_character) => {
+            let style_sheet = edit_text
+                .style_sheet_avm2()
+                .map(|style_sheet| snapshot_style_sheet_object(style_sheet, context, graph))
+                .transpose()?;
+            (
+                snapshot_edit_text_runtime_state(edit_text, style_sheet),
+                serde_json::Value::Null,
+                style_sheet,
+            )
+        }
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
     let base = stage_object.base();
@@ -2279,6 +2416,9 @@ fn snapshot_character_stage_object<'gc>(
             "node_id":class_node.get(),
         })
     };
+    if let Some(style_sheet) = edit_text_style_sheet {
+        strong_refs.push(style_sheet);
+    }
 
     let mut properties = Vec::new();
     for (key, property) in ScriptObjectWrapper(stage_object.gc_base()).values().iter() {
@@ -2339,6 +2479,7 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
     context: &mut UpdateContext<'gc>,
     stage_object: StageObject<'gc>,
     payload: &serde_json::Value,
+    graph: &RestoredPlayerGraph<'gc>,
 ) -> Result<(), PlayerStateRestoreError> {
     if payload["kind"].as_str() != Some("character_stage_object") {
         return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -2374,6 +2515,22 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
     }
+    let style_sheet = match payload["edit_text_state"].get("style_sheet") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(style_sheet) => {
+            let id = style_sheet
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let object = Avm2ObjectNodeCodec::object_from_graph(graph, id)?;
+            Some(
+                object
+                    .as_style_sheet()
+                    .ok_or(PlayerStateRestoreError::NodeTypeMismatch)?,
+            )
+        }
+    };
     let text = SnapshotString::from_json_value(&payload["edit_text_state"]["text"])
         .and_then(|snapshot| snapshot.to_wstring())
         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
@@ -2475,6 +2632,9 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
         Some((new_text_format, span_formats))
     };
     let is_html = bool_field("is_html")?;
+    if let Some(style_sheet) = style_sheet {
+        edit_text.set_style_sheet_avm2(context, Some(style_sheet));
+    }
     edit_text.set_is_html(is_html);
     if is_html {
         edit_text.set_html_text(html_text.as_wstr(), context);
@@ -3376,6 +3536,23 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
+        if kind == CharacterStageKind::EditText
+            && let Some(style_sheet) = record.payload["edit_text_state"].get("style_sheet")
+            && !style_sheet.is_null()
+        {
+            let style_sheet_id = style_sheet
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            if Avm2ObjectNodeCodec::object_from_graph(graph, style_sheet_id)?
+                .as_style_sheet()
+                .is_none()
+            {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            }
+            expected_refs.push(style_sheet_id);
+        }
         if stage_object.base().instance_class() != class.inner_class_definition() {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -4450,6 +4627,94 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2VectorObjectNodeCodec<'gc> {
     }
 }
 
+struct StyleSheetObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for StyleSheetObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        STYLE_SHEET_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_style_sheet_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(
+            StyleSheetObject::snapshot_shell(mc, self.class).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        _mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        _graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty() || !validate_style_sheet_object_state(&record.payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let style_sheet = unsafe { StyleSheetObject::from_snapshot_shell(shell) };
+        let base = ScriptObjectWrapper(style_sheet.gc_base());
+        if base.instance_class() != self.class.inner_class_definition()
+            || !base
+                .proto()
+                .is_some_and(|prototype| Object::ptr_eq(prototype, self.class.prototype()))
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let rules = record.payload["rules"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+            .iter()
+            .map(|rule| {
+                let selector = SnapshotString::from_json_value(&rule["selector"])
+                    .and_then(|value| value.to_wstring())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let format = restore_text_format(&rule["format"])
+                    .filter(text_format_is_finite)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                Ok((selector, format))
+            })
+            .collect::<Result<Vec<_>, PlayerStateRestoreError>>()?;
+        style_sheet.style_sheet().clear();
+        for (selector, format) in rules {
+            style_sheet.set_style(selector, format);
+        }
+        let base = ScriptObjectWrapper(style_sheet.gc_base());
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != base.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            base.set_slot(
+                index,
+                value.restore(_mc, |id| Avm2ObjectNodeCodec::object_from_graph(_graph, id))?,
+                _mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
 fn class_key_from_json(
     value: &serde_json::Value,
 ) -> Result<ClassSnapshotKey, PlayerStateRestoreError> {
@@ -5468,6 +5733,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
     }
 
     Ok(vec![
+        Box::new(StyleSheetObjectNodeCodec {
+            class: context.avm2.classes().stylesheet,
+        }),
         Box::new(Avm2VectorObjectNodeCodec { vectors_by_payload }),
         Box::new(Avm2NamespaceObjectNodeCodec {
             namespace_class: context.avm2.classes().namespace,
@@ -5574,6 +5842,9 @@ pub(crate) fn snapshot_object_root<'gc>(
     }
     if let Object::ClassObject(class_object) = object {
         return snapshot_class_object(class_object, context, graph);
+    }
+    if let Object::StyleSheetObject(style_sheet) = object {
+        return snapshot_style_sheet_object(style_sheet, context, graph);
     }
     if let Object::StageObject(loader) = object {
         return match loader.display_object() {
