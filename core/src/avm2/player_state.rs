@@ -1826,10 +1826,15 @@ fn text_format_is_finite(format: &TextFormat) -> bool {
             .is_none_or(|tab_stops| tab_stops.iter().all(|value| value.is_finite()))
 }
 
-fn edit_text_snapshot_is_supported(instance: EditText<'_>) -> bool {
+fn edit_text_snapshot_is_supported(instance: EditText<'_>, character: EditText<'_>) -> bool {
+    let variable_matches = match (instance.variable(), character.variable()) {
+        (None, None) => true,
+        (Some(instance), Some(character)) => instance.as_wstr() == character.as_wstr(),
+        _ => false,
+    };
     instance.style_sheet().is_none()
         && !instance.is_fte()
-        && instance.variable().is_none()
+        && variable_matches
         && text_format_is_finite(&instance.new_text_format())
         && instance
             .spans()
@@ -1860,6 +1865,9 @@ fn snapshot_edit_text_runtime_state(edit_text: EditText<'_>) -> serde_json::Valu
             })
         })
         .collect::<Vec<_>>();
+    let variable = edit_text
+        .variable()
+        .map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value());
     serde_json::json!({
         "text":SnapshotString::from_wstr(edit_text.text().as_wstr()).to_json_value(),
         "html_text":SnapshotString::from_wstr(edit_text.html_text().as_wstr()).to_json_value(),
@@ -1889,6 +1897,7 @@ fn snapshot_edit_text_runtime_state(edit_text: EditText<'_>) -> serde_json::Valu
         }),
         "new_text_format":snapshot_text_format(&edit_text.new_text_format()),
         "span_formats":span_formats,
+        "variable":variable,
     })
 }
 
@@ -1904,6 +1913,9 @@ pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> boo
     };
     let valid_restrict = value["restrict"].is_null()
         || SnapshotString::from_json_value(&value["restrict"]).is_some();
+    let valid_variable = value.get("variable").is_none_or(|variable| {
+        variable.is_null() || SnapshotString::from_json_value(variable).is_some()
+    });
     let valid_selection = value["selection"].is_null()
         || (value["selection"]["from"]
             .as_u64()
@@ -1958,6 +1970,7 @@ pub(crate) fn validate_edit_text_runtime_state(value: &serde_json::Value) -> boo
         .iter()
         .all(|key| value[*key].as_bool().is_some())
         && valid_restrict
+        && valid_variable
         && matches!(
             value["autosize"].as_str(),
             Some("none" | "left" | "center" | "right")
@@ -2211,8 +2224,8 @@ fn snapshot_character_stage_object<'gc>(
         (
             CharacterStageKind::EditText,
             DisplayObject::EditText(edit_text),
-            Character::EditText(_),
-        ) if edit_text_snapshot_is_supported(edit_text) => (
+            Character::EditText(edit_text_character),
+        ) if edit_text_snapshot_is_supported(edit_text, edit_text_character) => (
             snapshot_edit_text_runtime_state(edit_text),
             serde_json::Value::Null,
         ),
@@ -2346,6 +2359,21 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
     let DisplayObject::EditText(edit_text) = stage_object.display_object() else {
         return Err(PlayerStateRestoreError::InvalidNodeData);
     };
+    if let Some(saved_variable) = payload["edit_text_state"].get("variable") {
+        let saved_variable = if saved_variable.is_null() {
+            None
+        } else {
+            Some(
+                SnapshotString::from_json_value(saved_variable)
+                    .and_then(|value| value.to_wstring())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )
+        };
+        let target_variable = edit_text.variable().map(|value| value.as_wstr().to_owned());
+        if saved_variable != target_variable {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+    }
     let text = SnapshotString::from_json_value(&payload["edit_text_state"]["text"])
         .and_then(|snapshot| snapshot.to_wstring())
         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
