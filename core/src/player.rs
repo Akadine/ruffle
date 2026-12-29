@@ -2639,6 +2639,9 @@ impl Player {
             match node.type_tag.as_str() {
                 "ruffle.avm2.loader_info_object.v1" => {
                     let payload = &node.payload;
+                    let movie_id = payload["movie_data"]
+                        .as_u64()
+                        .and_then(|id| usize::try_from(id).ok());
                     if payload["kind"].as_str() != Some("loader_info")
                         || ![
                             "is_stage",
@@ -2659,7 +2662,7 @@ impl Player {
                             payload["content_type"].as_str(),
                             Some("swf" | "jpeg" | "jpeg_xr" | "png" | "gif" | "unknown")
                         )
-                        || payload["movie_data"].as_u64().is_none()
+                        || movie_id.is_none_or(|movie_id| movie_id >= archive.swf_movies.len())
                         || payload["properties"].as_array().is_none()
                         || serde_json::from_value::<Option<crate::loader::LoaderHandle>>(
                             payload["owner_loader_handle"].clone(),
@@ -2671,9 +2674,23 @@ impl Player {
                 }
                 "ruffle.avm2.loader_stage_object.v1" => {
                     let payload = &node.payload;
+                    let loader_info_id = payload["loader_info"]
+                        .as_u64()
+                        .and_then(|id| u32::try_from(id).ok())
+                        .and_then(NodeId::from_u32);
+                    let movie_id = payload["movie_data"]
+                        .as_u64()
+                        .and_then(|id| usize::try_from(id).ok());
                     if payload["kind"].as_str() != Some("loader_stage_object")
-                        || payload["loader_info"].as_u64().is_none()
-                        || payload["movie_data"].as_u64().is_none()
+                        || loader_info_id.is_none_or(|loader_info_id| {
+                            node.strong_refs.as_slice() != [loader_info_id]
+                                || !archive.nodes.iter().any(|candidate| {
+                                    candidate.id == loader_info_id
+                                        && candidate.type_tag == "ruffle.avm2.loader_info_object.v1"
+                                })
+                        })
+                        || movie_id.is_none_or(|movie_id| movie_id >= archive.swf_movies.len())
+                        || !node.weak_refs.is_empty()
                         || (!payload["has_load_bytes_content"].is_null()
                             && payload["has_load_bytes_content"].as_bool().is_none())
                     {
@@ -4393,6 +4410,37 @@ mod player_state_tests {
             )
         });
         assert_eq!(after_failure, before_failure);
+
+        let mut malformed_edge_archive = archive.clone();
+        let loader_stage_node = malformed_edge_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.loader_stage_object.v1")
+            .unwrap();
+        loader_stage_node.payload["loader_info"] = serde_json::json!(u32::MAX);
+        assert!(matches!(
+            malformed_target.restore_runtime_archive(&malformed_edge_archive, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
+        let after_edge_failure = malformed_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        assert_eq!(after_edge_failure, before_failure);
 
         let cold = PlayerBuilder::new()
             .with_movie(movie)
