@@ -19,4 +19,10 @@ RECOVER_*.fla
 
 # A developers local Flash Player harness config
 .flash_players.toml
-debug-tmp/
+
+# Local debug artifacts
+/debug-tmp/
+
+# Optional contributor-local agent instructions and configuration
+/.agents/
+/AGENTS.md
