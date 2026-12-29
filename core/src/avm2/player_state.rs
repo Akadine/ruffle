@@ -24,8 +24,9 @@ use crate::avm2::vector::VectorStorage;
 use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::{
-    Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _,
+    Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _, TextLine,
 };
+use crate::fte::TextLineValidity;
 use crate::html::{TextDisplay, TextFormat};
 use crate::loader::ContentType;
 use crate::player_state::{
@@ -58,6 +59,7 @@ const BYTEARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.bytearray_object.v1";
 const NAMESPACE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.namespace_object.v1";
 const VECTOR_OBJECT_TYPE_TAG: &str = "ruffle.avm2.vector_object.v1";
 const STYLE_SHEET_OBJECT_TYPE_TAG: &str = "ruffle.avm2.stylesheet_object.v1";
+const TEXT_LINE_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_line_stage_object.v1";
 
 fn snapshot_string_from_json(value: &serde_json::Value) -> Option<SnapshotString> {
     let wide = value["wide"].as_bool()?;
@@ -1540,6 +1542,13 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                     StyleSheetObject::from_snapshot_shell(graph.get_erased(id)?)
                 }))
             }
+            Some(TEXT_LINE_STAGE_OBJECT_TYPE_TAG) => {
+                let stage = unsafe { StageObject(Gc::cast(graph.get_erased(id)?)) };
+                if !matches!(stage.display_object(), DisplayObject::TextLine(_)) {
+                    return Err(PlayerStateRestoreError::NodeTypeMismatch);
+                }
+                Ok(Object::StageObject(stage))
+            }
             _ => Err(PlayerStateRestoreError::NodeTypeMismatch),
         }
     }
@@ -2000,6 +2009,66 @@ pub(crate) fn validate_style_sheet_object_edges(
     weak_refs: &[NodeId],
 ) -> bool {
     if !weak_refs.is_empty() || !validate_style_sheet_object_state(payload) {
+        return false;
+    }
+    let expected_refs = payload["slots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| Avm2ValueSnapshot::from_json_value(&slot["value"]).ok())
+        .filter_map(|value| match value {
+            Avm2ValueSnapshot::Object(id) => Some(id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    expected_refs == strong_refs
+}
+
+pub(crate) fn validate_text_line_stage_object_state(payload: &serde_json::Value) -> bool {
+    let validity = match payload["validity"]["kind"].as_str() {
+        Some("valid" | "invalid" | "static" | "possibly_invalid") => true,
+        Some("user_invalid") => {
+            SnapshotString::from_json_value(&payload["validity"]["value"]).is_some()
+        }
+        _ => false,
+    };
+    payload["kind"].as_str() == Some("text_line_stage_object")
+        && payload["movie_data"].as_u64().is_some()
+        && validity
+        && payload["hide_block_from_script"].as_bool().is_some()
+        && payload["specified_width"]
+            .as_f64()
+            .is_some_and(|width| width.is_finite() && width >= 0.0)
+        && ["raw_text_length", "begin_index", "end_index", "line_index"]
+            .iter()
+            .all(|key| {
+                payload[*key]
+                    .as_u64()
+                    .is_some_and(|value| value <= u32::MAX as u64)
+            })
+        && payload["begin_index"].as_u64() <= payload["end_index"].as_u64()
+        && SnapshotString::from_json_value(&payload["fallback_text"]).is_some()
+        && restore_text_format(&payload["fallback_format"])
+            .is_some_and(|format| text_format_is_finite(&format))
+        && ["fallback_width", "fallback_height"].iter().all(|key| {
+            payload[*key]
+                .as_f64()
+                .is_some_and(|value| value.is_finite() && value >= 0.0)
+        })
+        && payload["slots"].as_array().is_some_and(|slots| {
+            slots.iter().enumerate().all(|(index, slot)| {
+                slot["index"].as_u64() == Some(index as u64)
+                    && Avm2ValueSnapshot::from_json_value(&slot["value"]).is_ok()
+            })
+        })
+}
+
+pub(crate) fn validate_text_line_stage_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    if !weak_refs.is_empty() || !validate_text_line_stage_object_state(payload) {
         return false;
     }
     let expected_refs = payload["slots"]
@@ -2661,6 +2730,42 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
     edit_text.set_height(context, number_field("height")?);
     edit_text.restore_checkpoint_scroll_state(scroll, number_field("hscroll")?);
     edit_text.set_selection(selection);
+    Ok(())
+}
+
+pub(crate) fn restore_text_line_stage_object_runtime_state<'gc>(
+    context: &mut UpdateContext<'gc>,
+    stage_object: StageObject<'gc>,
+    payload: &serde_json::Value,
+) -> Result<(), PlayerStateRestoreError> {
+    if !validate_text_line_stage_object_state(payload) {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    let DisplayObject::TextLine(text_line) = stage_object.display_object() else {
+        return Err(PlayerStateRestoreError::NodeTypeMismatch);
+    };
+    let text = SnapshotString::from_json_value(&payload["fallback_text"])
+        .and_then(|value| value.to_wstring())
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let format = restore_text_format(&payload["fallback_format"])
+        .filter(text_format_is_finite)
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    text_line.fallback().set_new_text_format(format);
+    text_line.fallback().set_text(text.as_wstr(), context);
+    text_line.fallback().set_width(
+        context,
+        payload["fallback_width"]
+            .as_f64()
+            .filter(|width| width.is_finite() && *width >= 0.0)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+    );
+    text_line.fallback().set_height(
+        context,
+        payload["fallback_height"]
+            .as_f64()
+            .filter(|height| height.is_finite() && *height >= 0.0)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+    );
     Ok(())
 }
 
@@ -4709,6 +4814,125 @@ impl<'gc> PlayerStateNodeCodec<'gc> for StyleSheetObjectNodeCodec<'gc> {
     }
 }
 
+struct TextLineStageObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+    movies: Vec<SwfMovie<'gc>>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for TextLineStageObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        TEXT_LINE_STAGE_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_text_line_stage_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let movie_id = payload["movie_data"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let movie = *self
+            .movies
+            .get(movie_id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let fallback = EditText::snapshot_fte_shell(mc, movie);
+        let text_line = TextLine::snapshot_shell(mc, movie, fallback);
+        let stage_object = StageObject::for_display_object(mc, text_line.into(), self.class);
+        text_line.restore_avm2_object(mc, stage_object);
+        Ok(Gc::erase(stage_object.0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_text_line_stage_object_edges(
+            &record.payload,
+            &record.strong_refs,
+            &record.weak_refs,
+        ) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: the codec's shell allocator creates a TextLine StageObject.
+        let stage_object = unsafe { StageObject(Gc::cast(shell)) };
+        if stage_object.base().instance_class() != self.class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let DisplayObject::TextLine(text_line) = stage_object.display_object() else {
+            return Err(PlayerStateRestoreError::NodeTypeMismatch);
+        };
+        let base = ScriptObjectWrapper(stage_object.gc_base());
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != base.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            base.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let validity = match record.payload["validity"]["kind"].as_str() {
+            Some("valid") => TextLineValidity::Valid,
+            Some("invalid") => TextLineValidity::Invalid,
+            Some("static") => TextLineValidity::Static,
+            Some("possibly_invalid") => TextLineValidity::PossiblyInvalid,
+            Some("user_invalid") => TextLineValidity::UserInvalid(
+                snapshot_string_from_json(&record.payload["validity"]["value"])
+                    .and_then(|value| value.to_wstring())
+                    .map(|value| AvmString::new(mc, value))
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ),
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        text_line.set_validity(validity, mc);
+        text_line.set_hide_block_from_script(
+            record.payload["hide_block_from_script"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        text_line.set_specified_width(
+            record.payload["specified_width"]
+                .as_f64()
+                .filter(|width| width.is_finite() && *width >= 0.0)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        let read_u32 = |key: &str| {
+            record.payload[key]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)
+        };
+        text_line.set_raw_text_length(read_u32("raw_text_length")?);
+        text_line.set_begin_index(read_u32("begin_index")?);
+        text_line.set_end_index(read_u32("end_index")?);
+        text_line.set_line_index(read_u32("line_index")?);
+        Ok(())
+    }
+}
+
 fn class_key_from_json(
     value: &serde_json::Value,
 ) -> Result<ClassSnapshotKey, PlayerStateRestoreError> {
@@ -5727,6 +5951,10 @@ pub(crate) fn player_state_node_codecs<'gc>(
     }
 
     Ok(vec![
+        Box::new(TextLineStageObjectNodeCodec {
+            class: context.avm2.classes().textline,
+            movies: movies.clone(),
+        }),
         Box::new(StyleSheetObjectNodeCodec {
             class: context.avm2.classes().stylesheet,
         }),
@@ -5844,6 +6072,7 @@ pub(crate) fn snapshot_object_root<'gc>(
         return match loader.display_object() {
             DisplayObject::LoaderDisplay(_) => snapshot_loader_stage_object(loader, context, graph),
             DisplayObject::MovieClip(_) => snapshot_movie_clip_stage_object(loader, context, graph),
+            DisplayObject::TextLine(_) => snapshot_text_line_stage_object(loader, context, graph),
             DisplayObject::Bitmap(_)
             | DisplayObject::Graphic(_)
             | DisplayObject::MorphShape(_)
@@ -5930,4 +6159,143 @@ pub(crate) fn snapshot_object_root<'gc>(
         }
         .object_node(object, context, graph)
     }
+}
+
+fn snapshot_text_line_stage_object<'gc>(
+    stage_object: StageObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let DisplayObject::TextLine(text_line) = stage_object.display_object() else {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    };
+    let fallback = text_line.fallback();
+    let fallback_matrix = fallback.base().matrix();
+    let fallback_color = fallback.base().color_transform();
+    let unsupported_links = text_line.text_block().is_some()
+        || text_line.previous_line().is_some()
+        || text_line.next_line().is_some()
+        || text_line.parent().is_some();
+    let unsupported_fallback = !fallback.is_fte()
+        || fallback.variable().is_some()
+        || fallback.style_sheet_avm1().is_some()
+        || fallback.style_sheet_avm2().is_some()
+        || fallback.is_html()
+        || !fallback.visible()
+        || fallback.name().is_some()
+        || fallback_matrix.a != 1.0
+        || fallback_matrix.b != 0.0
+        || fallback_matrix.c != 0.0
+        || fallback_matrix.d != 1.0
+        || fallback_matrix.tx != swf::Twips::ZERO
+        || fallback_matrix.ty != swf::Twips::ZERO
+        || fallback_color.r_multiply != swf::Fixed8::ONE
+        || fallback_color.g_multiply != swf::Fixed8::ONE
+        || fallback_color.b_multiply != swf::Fixed8::ONE
+        || fallback_color.a_multiply != swf::Fixed8::ONE
+        || fallback_color.r_add != 0
+        || fallback_color.g_add != 0
+        || fallback_color.b_add != 0
+        || fallback_color.a_add != 0
+        || !text_format_is_finite(&fallback.new_text_format());
+    if unsupported_links || unsupported_fallback {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let default_format = snapshot_text_format(&fallback.new_text_format());
+    let unsupported_spans = fallback.spans().iter_spans().any(|span| {
+        span.3.image.is_some()
+            || !text_format_is_finite(&span.3.get_text_format())
+            || snapshot_text_format(&span.3.get_text_format()) != default_format
+    });
+    if unsupported_spans {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let base = ScriptObjectWrapper(stage_object.gc_base());
+    let class = context.avm2.classes().textline;
+    let class_matches = base.instance_class() == class.inner_class_definition();
+    let prototype_matches = base
+        .proto()
+        .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()));
+    let has_properties = base.values().iter().next().is_some();
+    if !class_matches || !prototype_matches || has_properties {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let display_base = stage_object.display_object().base();
+    let matrix = display_base.matrix();
+    let color = display_base.color_transform();
+    let unsupported_display = !stage_object.display_object().visible()
+        || stage_object.display_object().name().is_some()
+        || matrix.a != 1.0
+        || matrix.b != 0.0
+        || matrix.c != 0.0
+        || matrix.d != 1.0
+        || matrix.tx != swf::Twips::ZERO
+        || matrix.ty != swf::Twips::ZERO
+        || color.r_multiply != swf::Fixed8::ONE
+        || color.g_multiply != swf::Fixed8::ONE
+        || color.b_multiply != swf::Fixed8::ONE
+        || color.a_multiply != swf::Fixed8::ONE
+        || color.r_add != 0
+        || color.g_add != 0
+        || color.b_add != 0
+        || color.a_add != 0;
+    if unsupported_display {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let movie_data = graph.add_swf_movie_data(
+        text_line
+            .movie()
+            .snapshot()
+            .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?,
+    )?;
+    let (id, is_new) = graph.begin_node(stage_object.0, TEXT_LINE_STAGE_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let validity = match text_line.validity() {
+        TextLineValidity::Valid => serde_json::json!({"kind":"valid"}),
+        TextLineValidity::Invalid => serde_json::json!({"kind":"invalid"}),
+        TextLineValidity::Static => serde_json::json!({"kind":"static"}),
+        TextLineValidity::PossiblyInvalid => serde_json::json!({"kind":"possibly_invalid"}),
+        TextLineValidity::UserInvalid(value) => serde_json::json!({
+            "kind":"user_invalid",
+            "value":SnapshotString::from_wstr(value.as_wstr()).to_json_value(),
+        }),
+    };
+    let mut strong_refs = Vec::new();
+    let mut slots = Vec::with_capacity(base.vtable().slot_count());
+    for index in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({
+            "index":index,
+            "value":value.to_json_value(),
+        }));
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"text_line_stage_object",
+            "movie_data":movie_data.get(),
+            "validity":validity,
+            "hide_block_from_script":text_line.hide_block_from_script(),
+            "specified_width":text_line.specified_width(),
+            "raw_text_length":text_line.raw_text_length(),
+            "begin_index":text_line.begin_index(),
+            "end_index":text_line.end_index(),
+            "line_index":text_line.line_index(),
+            "fallback_text":SnapshotString::from_wstr(fallback.text().as_wstr()).to_json_value(),
+            "fallback_format":default_format,
+            "fallback_width":fallback.width(),
+            "fallback_height":fallback.height(),
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
 }
