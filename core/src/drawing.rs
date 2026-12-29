@@ -82,7 +82,7 @@ impl Drawing {
                     is_closed: _,
                     commands,
                 } => {
-                    this.set_line_style(Some(style.clone()));
+                    this.set_line_style(Some(style.into_owned()));
 
                     for command in commands {
                         this.draw_command(command);
@@ -95,7 +95,7 @@ impl Drawing {
                     commands,
                     winding_rule,
                 } => {
-                    this.new_fill(Some(style.clone()), Some(winding_rule));
+                    this.new_fill(Some(style.into_owned()), Some(winding_rule));
 
                     for command in commands {
                         this.draw_command(command);

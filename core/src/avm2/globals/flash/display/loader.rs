@@ -19,7 +19,7 @@ use crate::avm2::{Error, Object};
 use crate::avm2_stub_method;
 use crate::backend::navigator::{NavigationMethod, Request};
 use crate::config::NetworkingAccessMode;
-use crate::display_object::{LoaderDisplay, MovieClip, TDisplayObject as _};
+use crate::display_object::{LoaderDisplay, MovieClip};
 use crate::loader::LoadManager;
 use crate::loader::MovieLoaderVMData;
 use crate::tag_utils::{SwfMovie, SwfMovieData};

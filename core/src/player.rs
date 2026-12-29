@@ -57,7 +57,6 @@ use crate::player_state::{
     PlayerStateHeader, PlayerStateHeaderError, PlayerStateOperationError, PlayerStateRestoreError,
     restore_player_state_graph,
 };
-use crate::prelude::*;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
 use crate::string::{AvmString, AvmStringInterner, StringContext};
@@ -2414,6 +2413,8 @@ impl Player {
             return Err(PlayerStateHeaderError::InvalidTimerState);
         }
 
+        let wall_clock_elapsed_ms =
+            self.enter_arena(|_, root, _| root.timers.elapsed_time().as_millis());
         Ok(PlayerStateHeader {
             version: PLAYER_STATE_HEADER_VERSION,
             frames_advanced_total: self.frames_advanced_total,
@@ -2421,8 +2422,7 @@ impl Player {
             frame_rate: self.frame_rate,
             frame_accumulator_ms,
             time_offset: self.time_offset,
-            wall_clock_elapsed_ms: u64::try_from(self.start_time.elapsed().as_millis())
-                .unwrap_or(u64::MAX),
+            wall_clock_elapsed_ms: u64::try_from(wall_clock_elapsed_ms).unwrap_or(u64::MAX),
             forced_frame_rate: self.forced_frame_rate,
             time_til_next_timer_ms,
             actions_since_timeout_check: self.actions_since_timeout_check,
@@ -2459,9 +2459,9 @@ impl Player {
             return Err(PlayerStateHeaderError::InvalidRngState);
         }
         let elapsed = Duration::from_millis(header.wall_clock_elapsed_ms);
-        let restored_start_time = Instant::now()
-            .checked_sub(elapsed)
-            .ok_or(PlayerStateHeaderError::InvalidSchedulerState)?;
+        if !self.enter_arena_mut(|_, root, _| root.timers.restore_elapsed_time(elapsed)) {
+            return Err(PlayerStateHeaderError::InvalidSchedulerState);
+        }
 
         self.set_run_state(RunState::Suspended);
         self.frames_advanced_total = header.frames_advanced_total;
@@ -2472,7 +2472,6 @@ impl Player {
         self.forced_frame_rate = header.forced_frame_rate;
         self.time_til_next_timer = header.time_til_next_timer_ms;
         self.actions_since_timeout_check = header.actions_since_timeout_check;
-        self.start_time = restored_start_time;
         self.rng.restore_state(header.rng);
         self.frame_phase = FramePhase::Idle;
         self.needs_render = true;
@@ -3672,7 +3671,8 @@ impl Player {
                     crate::timer::restore_timers(context, timers, &graph)?;
                 } else {
                     // Schema-5 archives predate timer snapshots.
-                    *context.timers = crate::timer::Timers::new();
+                    let clock = context.timers.clock_type();
+                    *context.timers = crate::timer::Timers::new(clock);
                 }
                 Ok::<_, PlayerStateOperationError>(())
             })();
@@ -8002,7 +8002,8 @@ mod player_state_tests {
                         )),
                         context.gc_context,
                     );
-                    context.timers.add_timer(
+                    context.timers.add_timer_with_id(
+                        context.gc_context,
                         crate::timer::TimerCallback::Avm2Callback {
                             closure: None,
                             params: vec![crate::avm2::Value::Integer(997)],
@@ -8140,7 +8141,12 @@ mod player_state_tests {
             let mut graph = PlayerStateGraphBuilder::new(&swf_hash, archive.header.clone());
             crate::timer::snapshot_timers(context, &mut graph).unwrap()
         });
-        assert_eq!(archive.timers.as_ref(), Some(&restored_timers));
+        assert!(
+            archive
+                .timers
+                .as_ref()
+                .is_some_and(|timers| timers.same_scheduler_state(&restored_timers))
+        );
         let global_matches = restored.mutate_with_update_context(|context| {
             context
                 .avm2
@@ -9332,7 +9338,6 @@ impl PlayerBuilder {
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 frames_advanced_total: 0,
-                start_time: Instant::now(),
                 time_offset: 0,
                 time_til_next_timer: None,
                 max_execution_duration: self.max_execution_duration,

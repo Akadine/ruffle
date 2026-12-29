@@ -23,6 +23,7 @@ use crate::avm2::value::Avm2ValueSnapshot;
 use crate::avm2::vector::VectorStorage;
 use crate::character::Character;
 use crate::context::UpdateContext;
+use crate::display_object::TDisplayObjectContainer as _;
 use crate::display_object::{
     Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _, TextLine,
 };
@@ -34,7 +35,6 @@ use crate::player_state::{
     PlayerStateNodeCodec, PlayerStateRestoreError, RestoredPlayerGraph, RuntimeNodeRecord,
     SnapshotString,
 };
-use crate::prelude::TDisplayObjectContainer as _;
 use crate::string::AvmString;
 use crate::tag_utils::{SwfMovie, SwfMovieData};
 use gc_arena::{DynamicRoot, DynamicRootSet, Gc, Mutation, Rootable};

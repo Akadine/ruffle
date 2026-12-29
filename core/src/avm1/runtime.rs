@@ -20,13 +20,13 @@ use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
     RestoredPlayerGraph, SnapshotString,
 };
-use crate::prelude::CharacterId;
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfSlice;
 use crate::vminterface::Instantiator;
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use swf::CharacterId;
 use swf::avm1::read::Reader;
 use tracing::instrument;
 

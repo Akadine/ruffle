@@ -1,6 +1,6 @@
-# Player runtime archive: Loader restore scope
+# Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 21. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 22. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 Schema 13 archives remain accepted; older MovieClip records default missing
@@ -24,7 +24,7 @@ plain/simple HTML text, common flags, colors, dimensions, scroll offsets,
 selection, default TextFormat, ordered per-range formatting, SWF-defined and
 runtime-reassigned variable paths, and AVM2 StyleSheet rule state with graph identity. Restored
 variable-backed fields rebind after archived AVM1 properties are restored.
-AVM1/custom/dynamic StyleSheet objects, TextBlock-connected/sibling-linked or otherwise transformed FTE TextLines, image spans, and dynamic Shape drawing remain fail-closed. Unparented, detached default-transform TextLines with uniform fallback formatting use a dedicated two-phase node codec.
+AVM1/custom/dynamic StyleSheet objects, image spans, and dynamic Shape drawing remain fail-closed. Unparented detached default-transform TextLines with uniform fallback formatting use a dedicated two-phase node codec. Schema 22 adds TextBlock scalar state and ordered identity-preserving TextElement/GroupElement content graphs; baseline-font descriptions, tab stops, justifiers, generated first lines, ElementFormat/event-mirror state, GraphicElement data, dynamic own/slot state, and connected/sibling-linked or otherwise transformed FTE lines remain fail-closed.
 LoaderDisplay nodes also carry a structural path so stage-anchored Loader
 instances can be reattached before AVM1 display-tree
 rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name
@@ -55,6 +55,21 @@ visibility/name, and malformed pixel-snapping rejection.
 The EditText cold tests round-trip HTML mode, independently formatted ranges,
 default format, flags, dimensions, colors, selection, SWF-defined variable paths,
 runtime-reassigned variable paths, linked AVM2 StyleSheet rules, and detached FTE TextLine fallback state; malformed format/binding/StyleSheet/TextLine payloads are rejected, and schema-16, schema-18, schema-19, and schema-20 records remain readable.
+
+Saving has a fast two-phase boundary. Capture walks the GC arena and builds
+portable typed-node records with stable IDs while the Player is paused at an
+idle frame boundary. The worker then restores the prior live run state before
+JSON encoding and file I/O, so disk latency does not hold the arena borrow or
+extend the pause. Loading validates the envelope and header, bootstraps the
+target SWF/domain metadata, allocates all typed graph shells, fills edges in a
+second pass, restores scheduler/timer/callback state, and renders without
+executing a SWF frame before returning to the saved run state. Probe route
+checkpoints are separate input-prefix replay files.
+
+The debug scalar API is not part of this archive. `ruffle_core::debug_scalars`
+is compiled only with the opt-in `debug_scalars` feature, which is required by
+the local probe-worker example; ordinary library and release builds leave it
+out.
 
 Focused validation:
 

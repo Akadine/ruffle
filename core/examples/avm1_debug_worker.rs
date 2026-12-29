@@ -606,7 +606,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or("SWF GAMES/Old Swf Games(415x)/Adventure/leo56.swf");
     let moviePath = root.join(swf_rel);
     let movieBytes = std::fs::read(&moviePath)?;
-    let swfSha256 = format!("{:x}", Sha256::digest(&movieBytes));
+    let swfSha256 = Sha256::digest(&movieBytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let checkpoint = if let Some(path) = &routeFilePath {
         let path = if path.is_absolute() {
             path.clone()

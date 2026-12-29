@@ -128,7 +128,7 @@ impl SwfMovieData {
         let mut header = self.header.swf_header().clone();
         header.compression = swf::Compression::None;
         let mut swf_data = Vec::new();
-        swf::write::write_swf_raw_tags(&header, &self.data, &mut swf_data)?;
+        swf::write::write_swf_raw_tags(&header, &self.data.0, &mut swf_data)?;
         Ok(SwfMovieDataSnapshot {
             swf_data,
             url: self.url.clone(),
@@ -149,10 +149,11 @@ impl SwfMovieData {
     ) -> Result<Self, SwfMovieDataSnapshotError> {
         let swf_buf = swf::read::decompress_swf(&snapshot.swf_data[..])?;
         let encoding = swf::SwfStr::encoding_for_version(swf_buf.header.version());
+        let swf_version = swf_buf.header.version();
 
         Ok(Self {
             header: swf_buf.header,
-            data: Arc::new(swf_buf.data),
+            data: Arc::new((swf_buf.data, swf_version)),
             url: snapshot.url,
             loader_url: snapshot.loader_url,
             parameters: snapshot.parameters,

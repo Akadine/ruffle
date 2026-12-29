@@ -635,7 +635,6 @@ impl<'gc> LoadManager<'gc> {
             return None;
         }
         let loader = MovieLoader {
-            self_handle: None,
             target_clip,
             vm_data: MovieLoaderVMData::Avm2 {
                 loader_info,

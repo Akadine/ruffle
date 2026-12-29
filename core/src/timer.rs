@@ -128,6 +128,26 @@ enum TimerCallbackSnapshot {
 }
 
 impl TimersSnapshot {
+    /// Compare timer deadlines/callbacks without treating elapsed real time as
+    /// frozen across a cold restore.
+    #[cfg(test)]
+    pub(crate) fn same_scheduler_state(&self, other: &Self) -> bool {
+        self.last_id == other.last_id
+            && self.last_sequence == other.last_sequence
+            && self.current_time_micros == other.current_time_micros
+            && matches!(
+                (&self.clock, &other.clock),
+                (
+                    TimerClockSnapshot::Real { .. },
+                    TimerClockSnapshot::Real { .. }
+                ) | (
+                    TimerClockSnapshot::Ticks { .. },
+                    TimerClockSnapshot::Ticks { .. }
+                )
+            )
+            && self.timers == other.timers
+    }
+
     /// Strong callback/argument edges that must remain roots in the archive.
     pub fn root_node_ids(&self) -> Vec<NodeId> {
         let mut roots = Vec::new();
@@ -242,8 +262,7 @@ pub(crate) fn snapshot_timers<'gc>(
             id: timer.id(),
             sequence: key.sequence,
             tick_time_micros: key.tick_time.as_micros(),
-            interval_micros: u64::try_from(timer.0.interval.get().as_micros())
-                .unwrap_or(u64::MAX),
+            interval_micros: u64::try_from(timer.0.interval.get().as_micros()).unwrap_or(u64::MAX),
             is_timeout: timer.0.is_timeout,
             callback,
         });
@@ -379,6 +398,38 @@ pub(crate) fn restore_timers<'gc>(
 }
 
 impl<'gc> Timers<'gc> {
+    /// The elapsed value exposed by `getTimer()`, without advancing tick-mode reads.
+    pub(crate) fn elapsed_time(&self) -> Duration {
+        match &self.clock {
+            Clock::Real { start_time } => Instant::now().duration_since(*start_time),
+            Clock::Ticks { read_time } => (self.current_time - TimerTimestamp::ZERO) + *read_time,
+        }
+    }
+
+    /// Restore the `getTimer()` clock independently of the timer scheduler.
+    pub(crate) fn restore_elapsed_time(&mut self, elapsed: Duration) -> bool {
+        match &mut self.clock {
+            Clock::Real { start_time } => {
+                let Some(restored) = Instant::now().checked_sub(elapsed) else {
+                    return false;
+                };
+                *start_time = restored;
+            }
+            Clock::Ticks { read_time } => {
+                *read_time = elapsed.saturating_sub(self.current_time - TimerTimestamp::ZERO);
+            }
+        }
+        true
+    }
+
+    /// Preserve the current clock mode when resetting a legacy archive.
+    pub(crate) fn clock_type(&self) -> TimerClock {
+        match &self.clock {
+            Clock::Real { .. } => TimerClock::Real,
+            Clock::Ticks { .. } => TimerClock::Ticks,
+        }
+    }
+
     /// The time since the player started, as `getTimer()` sees it.
     pub fn get_timer(&mut self) -> Duration {
         match &mut self.clock {
@@ -809,5 +860,16 @@ mod tests {
         sleep(Duration::from_millis(5));
 
         assert!(timers.get_timer() - first >= Duration::from_millis(5));
+    }
+
+    #[test]
+    fn tick_clock_restores_elapsed_get_timer_value() {
+        let mut timers = Timers::new(TimerClock::Ticks);
+        timers.current_time += Duration::from_millis(200);
+        let _ = timers.get_timer();
+        let expected = timers.elapsed_time() + Duration::from_millis(500);
+
+        assert!(timers.restore_elapsed_time(expected));
+        assert_eq!(timers.elapsed_time(), expected);
     }
 }
