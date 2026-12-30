@@ -116,7 +116,8 @@ streams, NetStream-backed videos, and decoded/attached stream state remain
 fail-closed. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
 current state, tracking/flags, all four state-child references, and child
 display transforms. Custom subclasses and unsupported child graphs remain
-fail-closed.
+fail-closed. A full-Player cold-restore regression roots a live button from an
+application Script global.
 
 ## Checkpoint code and debug scalars
 

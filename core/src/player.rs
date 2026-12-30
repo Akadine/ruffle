@@ -6139,6 +6139,146 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
+    fn full_runtime_archive_cold_restores_rooted_simple_button() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/button_hittest/test.swf");
+        let swf_hash = "b".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        let (unit_id, script_index) = source.mutate_with_update_context(|context| {
+            let button = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("button fixture should have a root MovieClip")
+                .iter_render_list()
+                .find_map(|child| child.as_avm2_button())
+                .expect("button fixture should place an AVM2 SimpleButton");
+            button.set_button_tracking(crate::display_object::ButtonTracking::Menu);
+            button.set_enabled(context, false);
+            button.set_state(context, crate::display_object::ButtonState::Over);
+            button.set_use_hand_cursor(false);
+            let button_stage = button
+                .object2()
+                .expect("SimpleButton should have an AVM2 StageObject");
+
+            let units = context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context);
+            for unit_record in units.iter().filter(|unit| unit.live) {
+                let Some(unit) = context
+                    .avm2
+                    .translation_unit_by_id(context.gc_context, unit_record.id)
+                else {
+                    continue;
+                };
+                for script_index in 0..unit.abc().scripts.len() as u32 {
+                    let Some(script) = unit.get_script(script_index as usize) else {
+                        continue;
+                    };
+                    if script.domain().is_playerglobals_domain(&context.avm2) {
+                        continue;
+                    }
+                    let Avm2Object::ScriptObject(global) = script.global_object_for_snapshot()
+                    else {
+                        continue;
+                    };
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "checkpointButton"),
+                        crate::avm2::Value::Object(button_stage.into()),
+                        context.gc_context,
+                    );
+                    return (unit_record.id, script_index);
+                }
+            }
+            panic!("button fixture should expose an application Script global")
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let button_record = archive
+            .nodes
+            .iter()
+            .find(|node| node.type_tag == "ruffle.avm2.simple_button_stage_object.v1")
+            .expect("full Player archive should include its rooted SimpleButton");
+        assert_eq!(button_record.payload["state"], "over");
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .expect("full Player restore should retain the rooted SimpleButton graph");
+
+        let restored_button_checks_pass = restored.mutate_with_update_context(|context| {
+            let unit = context
+                .avm2
+                .translation_unit_by_id(context.gc_context, unit_id)
+                .expect("restored application TranslationUnit should be present");
+            let script = unit
+                .get_script(script_index as usize)
+                .expect("restored application Script should be present");
+            let Avm2Object::ScriptObject(global) = script.global_object_for_snapshot() else {
+                panic!("restored application Script global should be a ScriptObject");
+            };
+            let Some(crate::avm2::Value::Object(button_object)) = global
+                .get_dynamic_property(AvmString::new_utf8(context.gc_context, "checkpointButton"))
+            else {
+                panic!("restored Script global should retain the SimpleButton reference");
+            };
+            let button_stage = button_object
+                .as_stage_object()
+                .expect("global reference should restore as a StageObject");
+            let button = button_stage
+                .display_object()
+                .as_avm2_button()
+                .expect("global reference should restore as a SimpleButton");
+            assert_eq!(button.state(), crate::display_object::ButtonState::Over);
+            assert_eq!(
+                button.button_tracking(),
+                crate::display_object::ButtonTracking::Menu
+            );
+            assert!(!button.enabled());
+            assert!(!button.use_hand_cursor());
+            for state in [
+                swf::ButtonState::UP,
+                swf::ButtonState::OVER,
+                swf::ButtonState::DOWN,
+                swf::ButtonState::HIT_TEST,
+            ] {
+                let child = button
+                    .get_state_child(state)
+                    .expect("restored SimpleButton should retain every state child");
+                assert!(child.object2().is_some());
+                if state == swf::ButtonState::OVER {
+                    assert!(child.parent().is_some_and(|parent| {
+                        DisplayObject::ptr_eq(parent, button_stage.display_object())
+                    }));
+                }
+            }
+            button.is_restorable_state()
+        });
+        assert!(restored_button_checks_pass);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
     fn movie_clip_child_cold_restores_static_bitmap_character() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/bitmap_timeline/test.swf");
