@@ -9592,6 +9592,13 @@ mod player_state_tests {
             })
             .expect("root MovieClip should have a child path");
         child_path[0] = serde_json::json!(u32::MAX);
+        let exec_path = invalid_display_child_path_json["avm1_runtime"]["clip_exec_entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|entry| entry.get_mut("DisplayPath"))
+            .expect("root MovieClip should have a clip-exec path");
+        *exec_path = serde_json::json!([u32::MAX]);
         let invalid_display_child_path: PlayerStateArchive =
             serde_json::from_value(invalid_display_child_path_json).unwrap();
         assert!(matches!(
