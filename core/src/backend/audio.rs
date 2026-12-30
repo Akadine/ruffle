@@ -886,6 +886,27 @@ impl Default for AudioManager<'_> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_sound_query_tracks_owned_instances() {
+        let mut manager = AudioManager::new();
+        assert!(!manager.has_active_sounds());
+        manager.sounds.push(SoundInstance {
+            instance: SoundInstanceHandle::default(),
+            sound: None,
+            display_object: None,
+            transform: display_object::SoundTransform::default(),
+            avm1_object: None,
+            avm2_object: None,
+            stream_start_frame: None,
+        });
+        assert!(manager.has_active_sounds());
+    }
+}
+
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct SoundInstance<'gc> {
