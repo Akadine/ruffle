@@ -1,6 +1,6 @@
 # Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 39. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 40. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 Schema 29 and earlier archives remain accepted; older MovieClip records default missing
@@ -15,13 +15,14 @@ Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects with dimensions
 Embedded SWF video streams, NetStream-backed videos, and decoded/attached stream state remain fail-closed.
 Schema 28 adds built-in AVM2 `SimpleButton` StageObjects with current state, tracking/enabled/cursor flags, four state-child identities, and child transforms.
 Custom button subclasses and unsupported state-child graphs remain fail-closed.
-Schema 29 records exact class counts per live TranslationUnit. Schema 30 adds canonical ABC SHA-256; all live units plus class, method, and script-global references are checked against existing units or predicted root-then-LoadBytes registration order. Domain/count/hash or table-index mismatches fail before mutation. Schema-29 count-only archives retain prior checks. Remaining target-dependent graph/bootstrap failures are not transactional. Schema 31 adds ContentElement event-mirror edges, EventDispatcher fixed slots, and ordered DispatchObject listener records with callback graph edges. Schema 32 adds lossless native payloads for boxed AVM1 Boolean, Number, and String objects. Schema 33 adds raw AVM1 Date timestamps, including invalid/NaN bit patterns. Schema 34 adds all eight AVM1 ColorTransform multiplier/offset bit patterns. Schema 35 records AVM1 Button Up/Over/Down state in display-tree snapshots. Schema 36 adds identity-preserving detached AVM1 Button/EditText roots, including display-tree descendants and runtime EditText dimensions, text/HTML mode, selection, scrolling, and supported flags. Schema 37 adds the default TextFormat plus lossless effective per-range TextFormat spans for AVM1 EditText; inline HTML images remain fail-closed. Schema 38 captures held/toggled physical and mapped input keys, last key/character, and click history, and preflights target gamepad mappings before restoring. Schema 39 adds mouse hover/press targets, custom cursor registrations, the active custom/forced cursor, and drop-target reentrancy state; targets use stage-relative display paths and are resolved before mutation. Unsupported Button state-child graphs, active AVM1 drag sessions, and target-dependent late failures remain open.
+Schema 29 records exact class counts per live TranslationUnit. Schema 30 adds canonical ABC SHA-256; all live units plus class, method, and script-global references are checked against existing units or predicted root-then-LoadBytes registration order. Domain/count/hash or table-index mismatches fail before mutation. Schema-29 count-only archives retain prior checks. Remaining target-dependent graph/bootstrap failures are not transactional. Schema 31 adds ContentElement event-mirror edges, EventDispatcher fixed slots, and ordered DispatchObject listener records with callback graph edges. Schema 32 adds lossless native payloads for boxed AVM1 Boolean, Number, and String objects. Schema 33 adds raw AVM1 Date timestamps, including invalid/NaN bit patterns. Schema 34 adds all eight AVM1 ColorTransform multiplier/offset bit patterns. Schema 35 records AVM1 Button Up/Over/Down state in display-tree snapshots. Schema 36 adds identity-preserving detached AVM1 Button/EditText roots, including display-tree descendants and runtime EditText dimensions, text/HTML mode, selection, scrolling, and supported flags. Schema 37 adds the default TextFormat plus lossless effective per-range TextFormat spans for AVM1 EditText; inline HTML images remain fail-closed. Schema 38 captures held/toggled physical and mapped input keys, last key/character, and click history, and preflights target gamepad mappings before restoring. Schema 39 adds mouse hover/press targets, custom cursor registrations, the active custom/forced cursor, and drop-target reentrancy state; targets use stage-relative display paths and are resolved before mutation. Schema 40 adds active AVM1 DragObject target paths, last mouse position, lock-center mode, and constraints; missing targets are rejected before mutation. Detached drag targets remain fail-closed.
 
-Mouse target paths can resolve only within the restored Stage tree. Snapshotting
-or restoring while an AVM1 drag session is active is rejected rather than
-silently dropping its drag target/offset. The regression cold-restores hover
-and press targets plus cursor state, rejects a semantically missing target
-before mutating the Player, and continues by delivering MouseUp after restore.
+Mouse and drag target paths resolve only within the restored Stage tree. A drag
+target must be stage-attached; detached drag targets fail closed rather than
+silently losing their target or pointer offset. The regression cold-restores
+hover/press and active drag state plus cursor state, rejects semantically
+missing mouse/drag targets before mutating the Player, and continues the drag
+with MouseMove before delivering MouseUp.
 A full `restore_runtime_archive` regression roots a live button through an application Script global and cold-restores it in a fresh Player.
 Restore checks known target-library MovieClip, Graphic, MorphShape, Text, EditText, Bitmap, and SimpleButton character types before domain/bootstrap mutation.
 If the referenced movie is archived LoadBytes data, it verifies the character definition in that SWF snapshot first.

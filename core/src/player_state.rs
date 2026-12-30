@@ -9,7 +9,7 @@ use crate::backend::ui::MouseCursor;
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, InteractiveObject, TInteractiveObject};
 use crate::input::InputManagerSnapshot;
-use crate::player::MouseData;
+use crate::player::{DragObject, MouseData};
 use crate::string::AvmString;
 use crate::tag_utils::{SwfMovieData, SwfMovieDataSnapshot};
 use gc_arena::{Gc, GcWeak, Mutation};
@@ -17,6 +17,7 @@ use ruffle_wstr::{Units, WStr, WString};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ptr::NonNull;
+use swf::{Point, Rectangle, Twips};
 
 /// Versioned deterministic scalar state captured around the GC graph payload.
 ///
@@ -367,6 +368,9 @@ pub struct PlayerStateArchive {
     /// Stage-relative hover/press targets and Flash mouse cursor selection.
     #[cfg_attr(feature = "serde", serde(default))]
     pub mouse_data: Option<MouseDataSnapshot>,
+    /// Active AVM1 drag target and pointer/constraint state.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub drag_object: Option<DragObjectSnapshot>,
     /// Parsed dynamic SWFs referenced by runtime roots such as Loader state.
     /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -387,7 +391,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 39;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 40;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -642,6 +646,7 @@ impl MouseDataSnapshot {
     pub(crate) fn is_valid(&self) -> bool {
         let valid_path = |path: &DisplayObjectPathSnapshot| {
             path.anchor == DisplayObjectPathAnchor::Stage
+                && path.segments.len() <= 512
                 && path.segments.iter().all(|segment| {
                     segment
                         .name
@@ -769,6 +774,84 @@ impl MouseDataSnapshot {
     }
 }
 
+/// Active AVM1 drag state bound to a stage-relative display target.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DragObjectSnapshot {
+    target: DisplayObjectPathSnapshot,
+    last_mouse_position_twips: [i32; 2],
+    lock_center: bool,
+    constraint_twips: [i32; 4],
+}
+
+impl DragObjectSnapshot {
+    pub(crate) fn capture(drag_object: &DragObject<'_>) -> Self {
+        Self {
+            target: crate::loader::snapshot_display_object_path(drag_object.display_object),
+            last_mouse_position_twips: [
+                drag_object.last_mouse_position.x.get(),
+                drag_object.last_mouse_position.y.get(),
+            ],
+            lock_center: drag_object.lock_center,
+            constraint_twips: [
+                drag_object.constraint.x_min.get(),
+                drag_object.constraint.y_min.get(),
+                drag_object.constraint.x_max.get(),
+                drag_object.constraint.y_max.get(),
+            ],
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.target.anchor == DisplayObjectPathAnchor::Stage
+            && self.target.segments.len() <= 512
+            && self.target.segments.iter().all(|segment| {
+                segment
+                    .name
+                    .as_ref()
+                    .is_none_or(|name| name.to_wstring().is_some())
+            })
+            && self.constraint_twips[0] <= self.constraint_twips[2]
+            && self.constraint_twips[1] <= self.constraint_twips[3]
+    }
+
+    fn resolve_target<'gc>(&self, context: &UpdateContext<'gc>) -> Option<DisplayObject<'gc>> {
+        crate::loader::resolve_display_object_path(
+            &self.target,
+            DisplayObject::Stage(context.stage),
+            None,
+        )
+    }
+
+    pub(crate) fn can_restore_in<'gc>(&self, context: &UpdateContext<'gc>) -> bool {
+        self.is_valid() && self.resolve_target(context).is_some()
+    }
+
+    pub(crate) fn restore_into<'gc>(&self, context: &mut UpdateContext<'gc>) -> bool {
+        let Some(display_object) = self.resolve_target(context) else {
+            return false;
+        };
+        if !self.is_valid() {
+            return false;
+        }
+        *context.drag_object = Some(DragObject {
+            display_object,
+            last_mouse_position: Point::new(
+                Twips::new(self.last_mouse_position_twips[0]),
+                Twips::new(self.last_mouse_position_twips[1]),
+            ),
+            lock_center: self.lock_center,
+            constraint: Rectangle {
+                x_min: Twips::new(self.constraint_twips[0]),
+                y_min: Twips::new(self.constraint_twips[1]),
+                x_max: Twips::new(self.constraint_twips[2]),
+                y_max: Twips::new(self.constraint_twips[3]),
+            },
+        });
+        true
+    }
+}
+
 impl DisplayObjectPathSnapshot {
     /// Convert a structural path to JSON without relying on optional serde.
     pub fn to_json_value(&self) -> serde_json::Value {
@@ -850,6 +933,7 @@ impl PlayerStateArchive {
             timers: None,
             input: None,
             mouse_data: None,
+            drag_object: None,
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             loader_infos: Vec::new(),
@@ -897,6 +981,7 @@ impl PlayerStateArchive {
                     | 36
                     | 37
                     | 38
+                    | 39
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -920,6 +1005,13 @@ impl PlayerStateArchive {
             .mouse_data
             .as_ref()
             .is_some_and(|mouse_data| !mouse_data.is_valid())
+        {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        if self
+            .drag_object
+            .as_ref()
+            .is_some_and(|drag_object| !drag_object.is_valid())
         {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }

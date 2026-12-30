@@ -2595,11 +2595,6 @@ impl Player {
         let header = self.snapshot_state_header()?;
         let input_snapshot = self.input.snapshot_state();
         self.mutate_with_update_context(|context| {
-            if context.drag_object.is_some() {
-                return Err(
-                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
-                );
-            }
             // Frame-script cleanup work is scoped to UpdateContext and drained
             // before a frame returns to Idle. AVM1 MovieLoader state remains
             // unsupported; AVM2 LoaderInfo roots are captured as typed graph roots.
@@ -2673,6 +2668,16 @@ impl Player {
                 );
             }
             archive.mouse_data = Some(mouse_data);
+            let drag_object = context
+                .drag_object
+                .as_ref()
+                .map(crate::player_state::DragObjectSnapshot::capture);
+            if drag_object.as_ref().is_some_and(|drag| !drag.is_valid()) {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
+            archive.drag_object = drag_object;
             context.load_manager.append_snapshot_records(
                 context.avm2,
                 context.gc_context,
@@ -3741,6 +3746,11 @@ impl Player {
         }
         if let Some(mouse_data) = &archive.mouse_data
             && !self.mutate_with_update_context(|context| mouse_data.can_restore_in(context))
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
+        if let Some(drag_object) = &archive.drag_object
+            && !self.mutate_with_update_context(|context| drag_object.can_restore_in(context))
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
@@ -4940,6 +4950,11 @@ impl Player {
         }
         if let Some(mouse_data) = &archive.mouse_data
             && !self.mutate_with_update_context(|context| mouse_data.restore_into(context))
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
+        if let Some(drag_object) = &archive.drag_object
+            && !self.mutate_with_update_context(|context| drag_object.restore_into(context))
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
@@ -13395,12 +13410,24 @@ mod player_state_tests {
                 .custom_cursors
                 .insert(AvmString::new_utf8(context.gc_context, "crosshair"));
             context.mouse_data.forced_cursor = Some(crate::backend::ui::MouseCursor::IBeam);
+            *context.drag_object = Some(crate::player::DragObject {
+                display_object: root.into(),
+                last_mouse_position: swf::Point::from_pixels(18.0, 27.0),
+                lock_center: false,
+                constraint: swf::Rectangle {
+                    x_min: swf::Twips::from_pixels(0.0),
+                    y_min: swf::Twips::from_pixels(0.0),
+                    x_max: swf::Twips::from_pixels(30.0),
+                    y_max: swf::Twips::from_pixels(40.0),
+                },
+            });
             edit_text.id()
         });
 
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         assert!(archive.input.is_some());
         assert!(archive.mouse_data.is_some());
+        assert!(archive.drag_object.is_some());
         let edit_text_node = archive
             .nodes
             .iter()
@@ -13466,6 +13493,18 @@ mod player_state_tests {
                 .is_err()
         );
         assert!(!restored.input.is_key_down(crate::events::KeyCode::A));
+        let mut missing_drag_target_json = serde_json::to_value(&archive).unwrap();
+        missing_drag_target_json["drag_object"]["target"]["segments"][0]["depth"] =
+            serde_json::json!(i32::MAX);
+        let missing_drag_target =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&missing_drag_target_json).unwrap())
+                .unwrap();
+        assert!(
+            restored
+                .restore_runtime_archive(&missing_drag_target, &swf_hash)
+                .is_err()
+        );
+        assert!(!restored.input.is_key_down(crate::events::KeyCode::A));
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .unwrap();
@@ -13498,6 +13537,22 @@ mod player_state_tests {
                 && context.mouse_data.forced_cursor == Some(crate::backend::ui::MouseCursor::IBeam)
         });
         assert!(restored_mouse_matches);
+        restored.handle_event(crate::events::PlayerEvent::MouseMove { x: 25.0, y: 40.0 });
+        let drag_resumed = restored.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("restored Player should expose its root MovieClip");
+            context.drag_object.as_ref().is_some_and(|drag| {
+                DisplayObject::ptr_eq(drag.display_object, root.into())
+                    && root.x().to_pixels() == 7.0
+                    && root.y().to_pixels() == 13.0
+                    && drag.constraint.x_max.get() == 600
+                    && drag.constraint.y_max.get() == 800
+            })
+        });
+        assert!(drag_resumed);
         restored.handle_event(crate::events::PlayerEvent::MouseUp {
             x: 18.0,
             y: 27.0,
