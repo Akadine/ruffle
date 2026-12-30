@@ -101,7 +101,9 @@ pub use crate::avm2::object::date_object::{DateObject, DateObjectWeak, date_allo
 pub use crate::avm2::object::dictionary_object::{
     DictionaryObject, DictionaryObjectWeak, dictionary_allocator,
 };
-pub use crate::avm2::object::dispatch_object::{DispatchObject, DispatchObjectWeak};
+pub use crate::avm2::object::dispatch_object::{
+    DispatchObject, DispatchObjectData, DispatchObjectWeak,
+};
 pub use crate::avm2::object::domain_object::{
     DomainObject, DomainObjectWeak, application_domain_allocator,
 };

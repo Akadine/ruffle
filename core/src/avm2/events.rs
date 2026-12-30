@@ -177,6 +177,21 @@ impl<'gc> DispatchList<'gc> {
         Self(Default::default())
     }
 
+    /// Return every registered handler with its event type, priority, and
+    /// capture-phase flag for deterministic player-state snapshots.
+    pub fn snapshot_entries(&self) -> Vec<(AvmString<'gc>, i32, FunctionObject<'gc>, bool)> {
+        self.0
+            .iter()
+            .flat_map(|(event, priorities)| {
+                priorities.iter().flat_map(move |(priority, handlers)| {
+                    handlers.iter().map(move |handler| {
+                        (*event, *priority, handler.handler, handler.use_capture)
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Get all of the event handlers for a given event type, if such a type
     /// exists.
     fn get_event(&self, event: AvmString<'gc>) -> Option<&BTreeMap<i32, Vec<EventHandler<'gc>>>> {

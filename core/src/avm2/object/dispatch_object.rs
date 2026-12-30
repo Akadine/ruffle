@@ -65,16 +65,27 @@ pub struct DispatchObjectData<'gc> {
 impl<'gc> DispatchObject<'gc> {
     /// Construct an empty dispatch list.
     pub fn empty_list(activation: &mut Activation<'_, 'gc>) -> Object<'gc> {
-        let base = ScriptObjectData::new(activation.avm2().classes().object);
+        Self::snapshot_shell(activation.gc(), activation.avm2().classes().object).into()
+    }
 
+    /// Allocate an empty dispatch-list shell for a two-pass state restore.
+    pub fn snapshot_shell(
+        mc: &Mutation<'gc>,
+        object_class: crate::avm2::object::ClassObject<'gc>,
+    ) -> Self {
+        let base = ScriptObjectData::new(object_class);
         DispatchObject(Gc::new(
-            activation.gc(),
+            mc,
             DispatchObjectData {
                 base,
                 dispatch: RefLock::new(DispatchList::new()),
             },
         ))
-        .into()
+    }
+
+    /// Read the dispatch list without mutating it.
+    pub fn dispatch(&self) -> std::cell::Ref<'_, DispatchList<'gc>> {
+        self.0.dispatch.borrow()
     }
 
     pub fn dispatch_mut(self, mc: &Mutation<'gc>) -> RefMut<'gc, DispatchList<'gc>> {

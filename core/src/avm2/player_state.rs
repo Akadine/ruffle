@@ -14,10 +14,10 @@ use crate::avm2::method::Method;
 use crate::avm2::namespace::Namespace;
 use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, ContentElementObject, DateObject,
-    DictionaryObject, ElementData, ElementFormatObject, FontDescriptionObject, FunctionObject,
-    FunctionObjectData, LoaderInfoObject, LoaderStream, NamespaceObject, Object, RegExpObject,
-    ScriptObject, ScriptObjectData, ScriptObjectWrapper, StageObject, StyleSheetObject, TObject,
-    TabStopObject, TextBlockObject, VectorObject,
+    DictionaryObject, DispatchObject, DispatchObjectData, ElementData, ElementFormatObject,
+    FontDescriptionObject, FunctionObject, FunctionObjectData, LoaderInfoObject, LoaderStream,
+    NamespaceObject, Object, RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper,
+    StageObject, StyleSheetObject, TObject, TabStopObject, TextBlockObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -52,6 +52,7 @@ use std::collections::{HashMap, HashSet};
 const SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.script_object.v1";
 const ARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.array_object.v1";
 const EVENT_DISPATCHER_TYPE_TAG: &str = "ruffle.avm2.event_dispatcher.v1";
+const DISPATCH_OBJECT_TYPE_TAG: &str = "ruffle.avm2.dispatch_object.v1";
 const UNCAUGHT_ERROR_EVENTS_TYPE_TAG: &str = "ruffle.avm2.uncaught_error_events.v1";
 const LOADER_INFO_OBJECT_TYPE_TAG: &str = "ruffle.avm2.loader_info_object.v1";
 const LOADER_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.loader_stage_object.v1";
@@ -1467,6 +1468,24 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             None
         };
 
+        let snapshot_slots = self.event_dispatcher || self.uncaught_error_events;
+        let mut slots = Vec::new();
+        if snapshot_slots {
+            slots.reserve(wrapper.vtable().slot_count());
+            for index in 0..wrapper.vtable().slot_count() {
+                let value = Avm2ValueSnapshot::capture(wrapper.get_slot(index), |child| {
+                    snapshot_object_root(child, context, graph)
+                })?;
+                if let Avm2ValueSnapshot::Object(child) = value {
+                    strong_refs.push(child);
+                }
+                slots.push(serde_json::json!({
+                    "index":index,
+                    "value":value.to_json_value(),
+                }));
+            }
+        }
+
         let mut elements = Vec::new();
         let mut array_length = None;
         if let Some(storage) = storage {
@@ -1506,6 +1525,7 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                 "properties":properties,
                 "base_prototype_is_default":base_prototype_is_default,
                 "base_prototype":base_prototype.map(|prototype| prototype.get()),
+                "slots":if snapshot_slots { serde_json::json!(slots) } else { serde_json::Value::Null },
                 "array_length":array_length,
                 "elements":elements,
             }),
@@ -1532,6 +1552,13 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                     graph.resolve_typed::<ScriptObjectData>(id, EVENT_DISPATCHER_TYPE_TAG)?
                 };
                 Ok(Object::ScriptObject(ScriptObject(object)))
+            }
+            Some(DISPATCH_OBJECT_TYPE_TAG) => {
+                // SAFETY: the dispatch-object tag identifies a DispatchObjectData shell.
+                let object = unsafe {
+                    graph.resolve_typed::<DispatchObjectData>(id, DISPATCH_OBJECT_TYPE_TAG)?
+                };
+                Ok(Object::DispatchObject(DispatchObject(object)))
             }
             Some(UNCAUGHT_ERROR_EVENTS_TYPE_TAG) => {
                 // SAFETY: this tag aliases an UncaughtErrorEvents ScriptObjectData shell.
@@ -2233,6 +2260,12 @@ pub(crate) fn validate_text_line_stage_object_edges(
 }
 
 pub(crate) fn validate_content_element_object_state(payload: &serde_json::Value) -> bool {
+    let event_mirror_valid = payload.get("event_mirror").is_none_or(|event_mirror| {
+        event_mirror.is_null()
+            || event_mirror
+                .as_u64()
+                .is_some_and(|id| u32::try_from(id).is_ok())
+    });
     let element_format_valid = payload.get("element_format").is_none_or(|format| {
         format.is_null() || format.as_u64().is_some_and(|id| u32::try_from(id).is_ok())
     });
@@ -2270,6 +2303,7 @@ pub(crate) fn validate_content_element_object_state(payload: &serde_json::Value)
         && graphic_valid
         && dimensions_valid
         && element_format_valid
+        && event_mirror_valid
         && children_valid
         && parse_text_rotation(payload["text_rotation"].as_str().unwrap_or_default()).is_some()
         && (payload["element_kind"].as_str() != Some("text")
@@ -2283,6 +2317,128 @@ pub(crate) fn validate_content_element_object_state(payload: &serde_json::Value)
                 .get("graphic")
                 .is_none_or(serde_json::Value::is_null));
     valid
+}
+
+fn validate_dispatch_object_state(payload: &serde_json::Value) -> bool {
+    payload["kind"].as_str() == Some("dispatch_object")
+        && payload["entries"].as_array().is_some_and(|entries| {
+            let mut seen = HashSet::with_capacity(entries.len());
+            entries.iter().all(|entry| {
+                let Some(event) = entry.get("event").and_then(SnapshotString::from_json_value)
+                else {
+                    return false;
+                };
+                if !entry["priority"]
+                    .as_i64()
+                    .is_some_and(|value| i32::try_from(value).is_ok())
+                {
+                    return false;
+                }
+                let Some(handler) = entry["handler"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                else {
+                    return false;
+                };
+                let Some(use_capture) = entry["use_capture"].as_bool() else {
+                    return false;
+                };
+                let key = (event.units, handler, use_capture);
+                if !seen.insert(key) {
+                    return false;
+                }
+                true
+            })
+        })
+}
+
+fn validate_dispatch_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    if !weak_refs.is_empty() || !validate_dispatch_object_state(payload) {
+        return false;
+    }
+    payload["entries"].as_array().is_some_and(|entries| {
+        let expected_refs = entries
+            .iter()
+            .map(|entry| {
+                entry["handler"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+            })
+            .collect::<Option<Vec<_>>>();
+        expected_refs.is_some_and(|expected_refs| expected_refs == strong_refs)
+    })
+}
+
+struct DispatchObjectNodeCodec<'gc> {
+    object_class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for DispatchObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        DISPATCH_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_dispatch_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(
+            DispatchObject::snapshot_shell(mc, self.object_class).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_dispatch_object_edges(&record.payload, &record.strong_refs, &record.weak_refs)
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: the codec's shell allocator creates a DispatchObjectData shell.
+        let dispatch = unsafe { DispatchObject(Gc::cast(shell)) };
+        for entry in record.payload["entries"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+        {
+            let event = snapshot_string_from_json(&entry["event"])
+                .and_then(|event| event.to_wstring())
+                .map(|event| AvmString::new(mc, event))
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let priority = entry["priority"]
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let handler_id = entry["handler"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let handler = Avm2ObjectNodeCodec::object_from_graph(graph, handler_id)?
+                .as_function_object()
+                .ok_or(PlayerStateRestoreError::NodeTypeMismatch)?;
+            let use_capture = entry["use_capture"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            dispatch
+                .dispatch_mut(mc)
+                .add_event_listener(event, priority, handler, use_capture);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn validate_content_element_object_edges(
@@ -2299,6 +2455,12 @@ pub(crate) fn validate_content_element_object_edges(
         .and_then(NodeId::from_u32)
         .into_iter()
         .collect::<Vec<_>>();
+    expected_refs.extend(
+        payload["event_mirror"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32),
+    );
     expected_refs.extend(
         payload["graphic"]
             .as_u64()
@@ -6819,6 +6981,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for ContentElementObjectNodeCodec<'gc> {
             })
             .transpose()?;
         element.set_element_format(element_format, mc);
+        let event_mirror = record.payload["event_mirror"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .map(|id| Avm2ObjectNodeCodec::object_from_graph(graph, id))
+            .transpose()?;
+        element.set_event_mirror(event_mirror, mc);
         match record.payload["element_kind"].as_str() {
             Some("text") => {
                 let text = if record.payload["text"].is_null() {
@@ -7621,6 +7790,32 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2ObjectNodeCodec<'gc> {
             base.set_proto_option(mc, base_prototype);
         }
 
+        if self.event_dispatcher || self.uncaught_error_events {
+            if let Some(encoded_slots) = record.payload["slots"].as_array() {
+                if encoded_slots.len() != base.vtable().slot_count() {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                }
+                for (index, encoded_slot) in encoded_slots.iter().enumerate() {
+                    if encoded_slot["index"].as_u64() != Some(index as u64) {
+                        return Err(PlayerStateRestoreError::InvalidNodeData);
+                    }
+                    let value = Avm2ValueSnapshot::from_json_value(&encoded_slot["value"])?;
+                    if let Avm2ValueSnapshot::Object(id) = value {
+                        expected_refs.push(id);
+                    }
+                    base.set_slot(
+                        index,
+                        value.restore(mc, |id| Self::object_from_graph(graph, id))?,
+                        mc,
+                    );
+                }
+            } else if !record.payload["slots"].is_null() {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else if !record.payload["slots"].is_null() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+
         if self.array {
             let array = ArrayObject::from_snapshot_shell(shell);
             let length = record.payload["array_length"]
@@ -8090,6 +8285,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
             event_dispatcher: false,
             uncaught_error_events: false,
         }),
+        Box::new(DispatchObjectNodeCodec { object_class }),
         Box::new(Avm2ObjectNodeCodec {
             object_class,
             array_class,
@@ -8174,6 +8370,55 @@ pub(crate) fn snapshot_object_root<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
+    if let Object::DispatchObject(dispatch) = object {
+        let object_class = context.avm2.classes().object;
+        let base = dispatch.base();
+        if base.instance_class() != object_class.inner_class_definition()
+            || !base
+                .proto()
+                .is_some_and(|prototype| Object::ptr_eq(prototype, object_class.prototype()))
+            || base.values().iter().next().is_some()
+            || base.vtable().slot_count() != 0
+        {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        let (id, is_new) = graph.begin_node(dispatch.0, DISPATCH_OBJECT_TYPE_TAG)?;
+        if !is_new {
+            return Ok(id);
+        }
+        let mut entries = dispatch.dispatch().snapshot_entries();
+        entries.sort_by(|left, right| {
+            let left_event = SnapshotString::from_wstr(left.0.as_wstr());
+            let right_event = SnapshotString::from_wstr(right.0.as_wstr());
+            left_event
+                .wide
+                .cmp(&right_event.wide)
+                .then_with(|| left_event.units.cmp(&right_event.units))
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        let mut strong_refs = Vec::with_capacity(entries.len());
+        let mut serialized_entries = Vec::with_capacity(entries.len());
+        for (event, priority, handler, use_capture) in entries {
+            let handler = snapshot_object_root(Object::FunctionObject(handler), context, graph)?;
+            strong_refs.push(handler);
+            serialized_entries.push(serde_json::json!({
+                "event":SnapshotString::from_wstr(event.as_wstr()).to_json_value(),
+                "priority":priority,
+                "handler":handler.get(),
+                "use_capture":use_capture,
+            }));
+        }
+        graph.complete_node(
+            id,
+            serde_json::json!({
+                "kind":"dispatch_object",
+                "entries":serialized_entries,
+            }),
+            strong_refs,
+            Vec::new(),
+        )?;
+        return Ok(id);
+    }
     if object.as_function_object().is_some() {
         return snapshot_function_object(object, context, graph);
     }
@@ -8365,9 +8610,6 @@ fn snapshot_content_element_object<'gc>(
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
-    if content_element.event_mirror().is_some() {
-        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-    }
     let (element_kind, text, children, graphic, element_width, element_height) =
         match &*content_element.element_data() {
             ElementData::Text { text } => (
@@ -8426,6 +8668,10 @@ fn snapshot_content_element_object<'gc>(
         .element_format()
         .map(|format| snapshot_object_root(Object::ElementFormatObject(format), context, graph))
         .transpose()?;
+    let event_mirror = content_element
+        .event_mirror()
+        .map(|event_mirror| snapshot_object_root(event_mirror, context, graph))
+        .transpose()?;
     let graphic = graphic
         .map(|graphic| {
             if graphic.as_stage_object().is_none() {
@@ -8436,6 +8682,7 @@ fn snapshot_content_element_object<'gc>(
         .transpose()?;
     let mut strong_refs = Vec::new();
     strong_refs.extend(element_format);
+    strong_refs.extend(event_mirror);
     strong_refs.extend(graphic);
     let mut child_nodes = Vec::with_capacity(children.len());
     for child in children {
@@ -8464,6 +8711,7 @@ fn snapshot_content_element_object<'gc>(
             "text":text,
             "children":child_nodes,
             "element_format":element_format.map(NodeId::get),
+            "event_mirror":event_mirror.map(NodeId::get),
             "graphic":graphic.map(NodeId::get),
             "element_width":element_width,
             "element_height":element_height,

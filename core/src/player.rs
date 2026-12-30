@@ -8958,6 +8958,7 @@ mod player_state_tests {
             let tab_stop_definition = tab_stop_class.inner_class_definition();
             let generic_vector = context.avm2.class_defs().generic_vector;
             let domain = context.avm2.playerglobals_domain();
+            let event_dispatcher_class = context.avm2.classes().eventdispatcher;
             let mut activation = crate::avm2::activation::Activation::from_domain(context, domain);
             activation.set_outer(crate::avm2::ScopeChain::new(domain));
             let tab_stops_class = generic_vector
@@ -8991,6 +8992,36 @@ mod player_state_tests {
                 .unwrap()
                 .as_object()
                 .unwrap();
+            let event_mirror = event_dispatcher_class
+                .construct(&mut activation, &[])
+                .unwrap()
+                .as_object()
+                .unwrap();
+            let listener_method = event_dispatcher_class
+                .inner_class_definition()
+                .instance_init()
+                .expect("EventDispatcher should have a callable constructor method");
+            let listener = crate::avm2::object::FunctionObject::from_method(
+                activation.context,
+                listener_method,
+                crate::avm2::ScopeChain::new(domain),
+                None,
+                None,
+            );
+            let event_name = crate::string::AvmString::new_utf8(activation.gc(), "checkpoint");
+            let listener_args = [
+                crate::avm2::Value::String(event_name),
+                crate::avm2::Value::Object(listener.into()),
+                crate::avm2::Value::Bool(true),
+                crate::avm2::Value::Integer(7),
+                crate::avm2::Value::Bool(false),
+            ];
+            crate::avm2::globals::flash::events::event_dispatcher::add_event_listener(
+                &mut activation,
+                crate::avm2::Value::Object(event_mirror),
+                crate::avm2::FunctionArgs::from_slice(&listener_args),
+            )
+            .expect("EventDispatcher listener registration should succeed");
             let source_justifier = justifier.as_script_object().unwrap();
             let source_justifier_slots = (0..source_justifier.base().vtable().slot_count())
                 .map(|index| source_justifier.base().get_slot(index))
@@ -9081,6 +9112,7 @@ mod player_state_tests {
                 )),
                 context.gc_context,
             );
+            first.set_event_mirror(Some(event_mirror), context.gc_context);
             first.set_element_format(Some(element_format), context.gc_context);
             let second = crate::avm2::object::ContentElementObject::snapshot_shell(
                 context.gc_context,
@@ -9225,6 +9257,18 @@ mod player_state_tests {
                     && node.payload["element_width"] == 23.5
                     && node.payload["element_height"] == 11.25
             }));
+            let event_mirror_node = archive
+                .nodes
+                .iter()
+                .find(|node| node.type_tag == "ruffle.avm2.event_dispatcher.v1")
+                .expect("ContentElement event mirror should be in the typed graph");
+            let dispatch_node = archive
+                .nodes
+                .iter()
+                .find(|node| node.type_tag == "ruffle.avm2.dispatch_object.v1")
+                .expect("EventDispatcher listener list should be in the typed graph");
+            assert_eq!(dispatch_node.payload["entries"][0]["priority"], 7);
+            assert_eq!(dispatch_node.payload["entries"][0]["use_capture"], true);
             for record in archive
                 .nodes
                 .iter()
@@ -9374,6 +9418,49 @@ mod player_state_tests {
             };
             assert_eq!(text(elements[0]), "left");
             assert_eq!(text(elements[1]), "right");
+            let restored_event_mirror = elements[0]
+                .event_mirror()
+                .expect("ContentElement event mirror should restore");
+            assert!(crate::avm2::Object::ptr_eq(
+                restored_event_mirror,
+                crate::avm2::player_state::restore_object_root(&graph, event_mirror_node.id)
+                    .unwrap()
+            ));
+            let mut restored_activation =
+                crate::avm2::activation::Activation::from_domain(context, domain);
+            let restored_event_name =
+                crate::string::AvmString::new_utf8(restored_activation.gc(), "checkpoint");
+            let restored_event_args =
+                [crate::avm2::Value::String(restored_event_name)];
+            assert!(matches!(
+                crate::avm2::globals::flash::events::event_dispatcher::has_event_listener(
+                    &mut restored_activation,
+                    crate::avm2::Value::Object(restored_event_mirror),
+                    crate::avm2::FunctionArgs::from_slice(&restored_event_args),
+                ),
+                Ok(crate::avm2::Value::Bool(true))
+            ));
+            let restored_dispatch = crate::avm2::player_state::restore_object_root(
+                &graph,
+                dispatch_node.id,
+            )
+            .unwrap()
+            .as_dispatch_object()
+            .expect("restored dispatch-list node should retain its internal type");
+            let mut restored_dispatch_list =
+                restored_dispatch.dispatch_mut(restored_activation.gc());
+            assert_eq!(
+                restored_dispatch_list
+                    .iter_event_handlers(restored_event_name, true)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                restored_dispatch_list
+                    .iter_event_handlers(restored_event_name, false)
+                    .count(),
+                0
+            );
             let restored_format = elements[0]
                 .element_format()
                 .expect("ElementFormat should restore on TextElement");
