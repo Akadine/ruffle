@@ -83,6 +83,11 @@ impl<'gc> Sockets<'gc> {
         }
     }
 
+    /// Whether any socket or its pending backend events need restore support.
+    pub fn has_runtime_state(&self) -> bool {
+        !self.sockets.is_empty()
+    }
+
     pub fn connect_avm2(
         &mut self,
         backend: &mut dyn NavigatorBackend,

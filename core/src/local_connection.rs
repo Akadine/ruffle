@@ -129,6 +129,11 @@ impl<'gc> LocalConnections<'gc> {
         }
     }
 
+    /// Whether listener registrations or queued messages need restore support.
+    pub fn has_runtime_state(&self) -> bool {
+        !self.connections.is_empty() || !self.messages.is_empty()
+    }
+
     pub fn connect<C: Into<LocalConnectionKind<'gc>>>(
         &mut self,
         gc: &Mutation<'gc>,

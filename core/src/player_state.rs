@@ -377,6 +377,9 @@ pub struct PlayerStateArchive {
     /// AVM2 SharedObject cache entries and their graph roots.
     #[cfg_attr(feature = "serde", serde(default))]
     pub avm2_shared_objects: Vec<Avm2SharedObjectArchiveRecord>,
+    /// Weak AVM2 orphan display-object roots retained by OrphanManager.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avm2_orphan_roots: Vec<NodeId>,
     /// Parsed dynamic SWFs referenced by runtime roots such as Loader state.
     /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -397,7 +400,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 42;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 43;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -962,6 +965,7 @@ impl PlayerStateArchive {
             drag_object: None,
             avm1_shared_objects: Vec::new(),
             avm2_shared_objects: Vec::new(),
+            avm2_orphan_roots: Vec::new(),
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             loader_infos: Vec::new(),
@@ -1012,6 +1016,7 @@ impl PlayerStateArchive {
                     | 39
                     | 40
                     | 41
+                    | 42
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1070,6 +1075,20 @@ impl PlayerStateArchive {
                         && node.type_tag == crate::avm2::player_state::SHARED_OBJECT_OBJECT_TYPE_TAG
                         && node.payload["kind"] == "shared_object"
                         && node.payload["name"].as_str() == Some(shared_object.key.as_str())
+                })
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        let mut orphan_roots = std::collections::HashSet::new();
+        if self.avm2_orphan_roots.iter().any(|root| {
+            !orphan_roots.insert(*root)
+                || !self.nodes.iter().any(|node| {
+                    node.id == *root
+                        && matches!(
+                            node.type_tag.as_str(),
+                            "ruffle.avm2.movie_clip_stage_object.v1"
+                                | "ruffle.avm2.loader_stage_object.v1"
+                        )
                 })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);

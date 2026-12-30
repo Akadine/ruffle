@@ -2606,6 +2606,11 @@ impl Player {
             }
             if context.audio_manager.has_active_sounds()
                 || context.stream_manager.has_active_streams()
+                || context.local_connections.has_runtime_state()
+                || context.net_connections.has_runtime_state()
+                || context.sockets.has_runtime_state()
+                || context.external_interface.has_runtime_state()
+                || context.current_context_menu.is_some()
             {
                 return Err(
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
@@ -2658,6 +2663,26 @@ impl Player {
                 graph.add_root(node_id);
                 avm2_shared_object_records.push(Avm2SharedObjectArchiveRecord { key, node_id });
             }
+            let mut avm2_orphan_roots = Vec::new();
+            let mut orphan_capture_error = None;
+            OrphanManager::each_orphan_obj(context, |display_object, context| {
+                let Some(stage_object) = display_object.object2() else {
+                    orphan_capture_error =
+                        Some(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode);
+                    return;
+                };
+                match crate::avm2::player_state::snapshot_object_root(
+                    crate::avm2::Object::StageObject(stage_object),
+                    context,
+                    &mut graph,
+                ) {
+                    Ok(node_id) => avm2_orphan_roots.push(node_id),
+                    Err(error) => orphan_capture_error = Some(error),
+                }
+            });
+            if let Some(error) = orphan_capture_error {
+                return Err(error.into());
+            }
             for global_id in crate::avm2::player_state::snapshot_loaded_script_globals(
                 context, &mut graph, &header,
             )? {
@@ -2696,6 +2721,7 @@ impl Player {
             let mut archive = graph.finish()?;
             archive.avm1_shared_objects = avm1_shared_objects;
             archive.avm2_shared_objects = avm2_shared_object_records;
+            archive.avm2_orphan_roots = avm2_orphan_roots;
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
             let mouse_data = crate::player_state::MouseDataSnapshot::capture(context.mouse_data);
@@ -3771,6 +3797,7 @@ impl Player {
                 || context.drag_object.is_some()
                 || !context.avm1_shared_objects.is_empty()
                 || !context.avm2_shared_objects.is_empty()
+                || context.orphan_manager.has_orphans()
         });
         if has_existing_unsupported_runtime {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
@@ -4993,6 +5020,18 @@ impl Player {
                     context
                         .avm2_shared_objects
                         .insert(shared_object.key.clone(), object);
+                }
+                for orphan_root in &archive_for_restore.avm2_orphan_roots {
+                    let crate::avm2::Object::StageObject(stage_object) =
+                        crate::avm2::player_state::restore_object_root(&graph, *orphan_root)?
+                    else {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    };
+                    context
+                        .orphan_manager
+                        .add_orphan_obj(stage_object.display_object());
                 }
                 rebind_restored_text_field_variables(context);
                 if let Some(timers) = &archive_for_restore.timers {
@@ -10080,6 +10119,13 @@ mod player_state_tests {
             .expect("empty completed LoadBytes root should snapshot");
         assert_eq!(archive.movie_loaders.len(), 1);
         assert!(archive.loader_callbacks.is_empty());
+        assert!(!archive.avm2_orphan_roots.is_empty());
+        let mut invalid_orphan_root = serde_json::to_value(&archive).unwrap();
+        invalid_orphan_root["avm2_orphan_roots"][0] = serde_json::json!(u32::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&invalid_orphan_root).unwrap())
+                .is_err()
+        );
         assert_eq!(
             archive.movie_loaders[0].status,
             crate::player_state::MovieLoaderArchiveStatus::Succeeded
@@ -10117,6 +10163,7 @@ mod player_state_tests {
             assert!(root.playing());
             assert_eq!(root.iter_render_list().count(), 0);
             assert_eq!(context.post_frame_callbacks.len(), 0);
+            assert!(context.orphan_manager.has_orphans());
             let loader_display = loader_info.loader().unwrap().display_object();
             let child = loader_display
                 .as_container()

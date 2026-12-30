@@ -125,6 +125,11 @@ impl Default for NetConnections<'_> {
 }
 
 impl<'gc> NetConnections<'gc> {
+    /// Whether any live local or remoting connection needs restore support.
+    pub fn has_runtime_state(&self) -> bool {
+        !self.connections.is_empty()
+    }
+
     pub fn connect_to_local<O: Into<NetConnectionObject<'gc>>>(
         context: &mut UpdateContext<'gc>,
         target: O,

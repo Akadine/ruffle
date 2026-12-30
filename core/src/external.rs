@@ -416,6 +416,12 @@ impl<'gc> ExternalInterface<'gc> {
         self.provider.is_some()
     }
 
+    /// Whether callbacks or a host provider require external-interface state
+    /// that is not currently represented in PlayerStateArchive.
+    pub fn has_runtime_state(&self) -> bool {
+        self.provider.is_some() || !self.callbacks.is_empty()
+    }
+
     pub fn get_id(&self) -> Option<String> {
         self.provider.as_ref().and_then(|p| p.get_id())
     }

@@ -74,7 +74,7 @@ directories. These replay files are not runtime save states. Pass Ruffle's file
 back as `--ruffle-route-file` and NSR's matching file as `--route-file` to
 resume a side-by-side route.
 
-Core's current full-runtime archive is schema version 42, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
+Core's current full-runtime archive is schema version 43, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
 cursor, and wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with typed node
 records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
 Production codecs cover AVM1 `MovieClipReference`, values, plain script objects/Array markers, `SuperObject` (`this`
@@ -113,7 +113,7 @@ The headless worker now supports `stateSlot`, `saveState`, `restore`, and `--sta
 Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects, preserving
 their dimensions, identity, dynamic properties, and slots. Embedded SWF video
 streams, NetStream-backed videos, and decoded/attached stream state remain
-fail-closed. Active AudioManager instances and StreamManager NetStreams also fail closed until backend/decoder cursors are portable. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
+fail-closed. Active AudioManager/StreamManager state, LocalConnection/NetConnection registrations, sockets, context menus, and host ExternalInterface callbacks/providers fail closed until their state is portable. Schema 43 preserves weak AVM2 OrphanManager MovieClip/LoaderDisplay roots. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
 current state, tracking/flags, all four state-child references, and child
 display transforms. Custom subclasses and unsupported child graphs remain
 fail-closed. A full-Player cold-restore regression roots a live button from an

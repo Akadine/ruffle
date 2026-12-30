@@ -21,6 +21,11 @@ pub struct OrphanManager<'gc> {
 }
 
 impl<'gc> OrphanManager<'gc> {
+    /// Whether detached AVM2 display objects may still advance independently.
+    pub fn has_orphans(&self) -> bool {
+        !self.orphans.is_empty()
+    }
+
     fn orphans_mut(&mut self) -> &mut Vec<DisplayObjectWeak<'gc>> {
         Rc::make_mut(&mut self.orphans)
     }
