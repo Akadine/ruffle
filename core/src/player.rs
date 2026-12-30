@@ -9424,6 +9424,54 @@ mod player_state_tests {
             .with_autoplay(false)
             .build();
         let mut restored = player.lock().unwrap();
+        let mut invalid_clip_exec_path_json = serde_json::to_value(&decoded).unwrap();
+        let clip_exec_entries = invalid_clip_exec_path_json["avm1_runtime"]["clip_exec_entries"]
+            .as_array_mut()
+            .unwrap();
+        let display_path = clip_exec_entries
+            .iter_mut()
+            .find_map(|entry| entry.get_mut("DisplayPath"))
+            .expect("root clip should have a display-path execution entry");
+        *display_path = serde_json::json!([u32::MAX]);
+        let invalid_clip_exec_path: PlayerStateArchive =
+            serde_json::from_value(invalid_clip_exec_path_json).unwrap();
+        let before_invalid_clip_exec_path = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert!(matches!(
+            restored.restore_avm1_runtime_archive(&invalid_clip_exec_path, &swf_hash),
+            Err(PlayerStateOperationError::Archive(
+                crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData
+            ))
+        ));
+        let after_invalid_clip_exec_path = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert_eq!(after_invalid_clip_exec_path, before_invalid_clip_exec_path);
         restored
             .restore_avm1_runtime_archive(&decoded, &swf_hash)
             .unwrap();
@@ -10770,6 +10818,45 @@ mod player_state_tests {
             )
         });
         assert_eq!(after_invalid_script, before_invalid_script);
+
+        let mut invalid_action_path_json = serde_json::to_value(&archive).unwrap();
+        let actions = invalid_action_path_json["avm1_runtime"]["action_queue"]
+            .as_array_mut()
+            .unwrap();
+        let action_path = actions
+            .iter_mut()
+            .find_map(|action| {
+                action
+                    .get_mut("clip_target")
+                    .and_then(|target| target.get_mut("DisplayPath"))
+            })
+            .expect("queued stage actions should have a display-path target");
+        *action_path = serde_json::json!([u32::MAX]);
+        let invalid_action_path: PlayerStateArchive =
+            serde_json::from_value(invalid_action_path_json).unwrap();
+        assert!(matches!(
+            restored.restore_runtime_archive(&invalid_action_path, &swf_hash),
+            Err(PlayerStateOperationError::Archive(
+                crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData
+            ))
+        ));
+        let after_invalid_action_path = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert_eq!(after_invalid_action_path, before_invalid_script);
+
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .unwrap();

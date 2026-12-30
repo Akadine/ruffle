@@ -780,11 +780,10 @@ impl PlayerStateArchive {
             .iter()
             .map(|node| (node.id, node.type_tag.as_str()))
             .collect::<HashMap<_, _>>();
-        if self
-            .avm1_runtime
-            .as_ref()
-            .is_some_and(|runtime| !runtime.validate_root_node_types(&node_types))
-        {
+        if self.avm1_runtime.as_ref().is_some_and(|runtime| {
+            !runtime.validate_root_node_types(&node_types)
+                || !runtime.validate_display_path_dependencies()
+        }) {
             return Err(PlayerStateArchiveError::InvalidSwfMovieData);
         }
         if self.root_nodes.is_empty() && !(self.avm1_runtime.is_some() && self.nodes.is_empty()) {

@@ -25,7 +25,7 @@ use crate::tag_utils::SwfSlice;
 use crate::vminterface::Instantiator;
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use swf::CharacterId;
 use swf::avm1::read::Reader;
 use tracing::instrument;
@@ -1051,6 +1051,49 @@ impl Avm1RuntimeSnapshot {
                 .get(&id)
                 .is_none_or(|tag| tag.starts_with("avm1."))
         })
+    }
+
+    /// Validate every on-tree clip/action path against the archived display
+    /// manifest before restore mutates the target tree or runtime queues.
+    pub(crate) fn validate_display_path_dependencies(&self) -> bool {
+        let manifest_paths = self
+            .display_tree
+            .iter()
+            .map(|node| node.path.clone())
+            .collect::<HashSet<_>>();
+        if manifest_paths.len() != self.display_tree.len() || !manifest_paths.contains(&Vec::new())
+        {
+            return false;
+        }
+        if self.display_tree.iter().any(|node| {
+            !node.path.is_empty() && !manifest_paths.contains(&node.path[..node.path.len() - 1])
+        }) {
+            return false;
+        }
+
+        let movie_clip_paths = self
+            .display_tree
+            .iter()
+            .filter(|node| node.movie_clip.is_some())
+            .map(|node| node.path.clone())
+            .collect::<HashSet<_>>();
+        if self
+            .clip_exec_paths
+            .iter()
+            .any(|path| !movie_clip_paths.contains(path))
+            || self.clip_exec_entries.iter().any(|entry| {
+                matches!(entry, ClipExecEntrySnapshot::DisplayPath(path) if !movie_clip_paths.contains(path))
+            })
+        {
+            return false;
+        }
+
+        self.action_queue
+            .iter()
+            .all(|action| match &action.clip_target {
+                ActionTargetSnapshot::DisplayPath(path) => manifest_paths.contains(path),
+                ActionTargetSnapshot::ClipExecIndex(_) => true,
+            })
     }
 
     /// Restore these values after all referenced graph shells have been allocated.
