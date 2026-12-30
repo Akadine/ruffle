@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 pub enum KeyCodeMappingType {
     // TODO Make this configurable, it's not
     //   yet possible to use this mapping type.
-    #[expect(dead_code)]
     Physical,
     Logical,
 }
@@ -94,6 +93,144 @@ pub struct InputManager {
     key_code_mapping_type: KeyCodeMappingType,
 }
 
+/// Lossless checkpoint state for the input manager's future event behavior.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InputManagerSnapshot {
+    keys_down_phys_loc: Vec<(u8, u8)>,
+    keys_down: Vec<u32>,
+    keys_toggled: Vec<u32>,
+    last_key: u32,
+    last_char: Option<char>,
+    last_click: Option<InputClickSnapshot>,
+    gamepad_button_mapping: Vec<(u8, u32)>,
+    key_code_mapping_type: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct InputClickSnapshot {
+    x: f64,
+    y: f64,
+    timestamp_micros: i64,
+    index: u64,
+}
+
+impl InputManagerSnapshot {
+    pub(crate) fn is_valid(&self) -> bool {
+        let physical_keys_valid = self.keys_down_phys_loc.iter().all(|(key, location)| {
+            <PhysicalKey as num_traits::FromPrimitive>::from_u8(*key).is_some()
+                && <KeyLocation as num_traits::FromPrimitive>::from_u8(*location).is_some()
+        });
+        let key_codes_valid = |values: &[u32]| {
+            values
+                .iter()
+                .all(|value| KeyCode::from_snapshot_value(*value).is_some())
+                && values.iter().copied().collect::<HashSet<_>>().len() == values.len()
+        };
+        let mut gamepad_buttons = HashSet::new();
+        let gamepad_mapping_valid = self.gamepad_button_mapping.iter().all(|(button, key)| {
+            <GamepadButton as num_traits::FromPrimitive>::from_u8(*button).is_some()
+                && KeyCode::from_snapshot_value(*key).is_some()
+                && gamepad_buttons.insert(*button)
+        });
+        physical_keys_valid
+            && key_codes_valid(&self.keys_down)
+            && key_codes_valid(&self.keys_toggled)
+            && KeyCode::from_snapshot_value(self.last_key).is_some()
+            && self.key_code_mapping_type <= 1
+            && gamepad_mapping_valid
+            && self.last_click.is_none_or(|click| {
+                click.x.is_finite()
+                    && click.y.is_finite()
+                    && DateTime::<Utc>::from_timestamp_micros(click.timestamp_micros).is_some()
+                    && usize::try_from(click.index).is_ok()
+            })
+            && self
+                .keys_down_phys_loc
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>()
+                .len()
+                == self.keys_down_phys_loc.len()
+    }
+
+    fn configured_gamepad_mapping(manager: &InputManager) -> Vec<(u8, u32)> {
+        let mut mapping = manager
+            .gamepad_button_mapping
+            .iter()
+            .map(|(button, key)| (*button as u8, key.snapshot_value()))
+            .collect::<Vec<_>>();
+        mapping.sort_unstable();
+        mapping
+    }
+
+    pub(crate) fn can_restore_into(&self, manager: &InputManager) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        let mut archived_mapping = self.gamepad_button_mapping.clone();
+        archived_mapping.sort_unstable();
+        archived_mapping == Self::configured_gamepad_mapping(manager)
+    }
+
+    pub(crate) fn restore_into(&self, manager: &mut InputManager) -> bool {
+        if !self.can_restore_into(manager) {
+            return false;
+        }
+        let Some(keys_down_phys_loc) = self
+            .keys_down_phys_loc
+            .iter()
+            .map(|(key, location)| {
+                Some((
+                    <PhysicalKey as num_traits::FromPrimitive>::from_u8(*key)?,
+                    <KeyLocation as num_traits::FromPrimitive>::from_u8(*location)?,
+                ))
+            })
+            .collect::<Option<HashSet<_>>>()
+        else {
+            return false;
+        };
+        let Some(keys_down) = self
+            .keys_down
+            .iter()
+            .map(|key| KeyCode::from_snapshot_value(*key))
+            .collect::<Option<HashSet<_>>>()
+        else {
+            return false;
+        };
+        let Some(keys_toggled) = self
+            .keys_toggled
+            .iter()
+            .map(|key| KeyCode::from_snapshot_value(*key))
+            .collect::<Option<HashSet<_>>>()
+        else {
+            return false;
+        };
+        let Some(last_key) = KeyCode::from_snapshot_value(self.last_key) else {
+            return false;
+        };
+        manager.keys_down_phys_loc = keys_down_phys_loc;
+        manager.keys_down = keys_down;
+        manager.keys_toggled = keys_toggled;
+        manager.last_key = last_key;
+        manager.last_char = self.last_char;
+        manager.last_click = self.last_click.map(|click| ClickEventData {
+            x: click.x,
+            y: click.y,
+            time: DateTime::<Utc>::from_timestamp_micros(click.timestamp_micros)
+                .expect("validated click timestamp"),
+            index: usize::try_from(click.index).expect("validated click index"),
+        });
+        manager.key_code_mapping_type = if self.key_code_mapping_type == 0 {
+            KeyCodeMappingType::Physical
+        } else {
+            KeyCodeMappingType::Logical
+        };
+        true
+    }
+}
+
 impl InputManager {
     pub fn new(gamepad_button_mapping: HashMap<GamepadButton, KeyCode>) -> Self {
         Self {
@@ -105,6 +242,47 @@ impl InputManager {
             last_click: None,
             gamepad_button_mapping,
             key_code_mapping_type: KeyCodeMappingType::Logical,
+        }
+    }
+
+    pub(crate) fn snapshot_state(&self) -> InputManagerSnapshot {
+        let mut keys_down_phys_loc = self
+            .keys_down_phys_loc
+            .iter()
+            .map(|(key, location)| (*key as u8, *location as u8))
+            .collect::<Vec<_>>();
+        keys_down_phys_loc.sort_unstable();
+        let mut keys_down = self
+            .keys_down
+            .iter()
+            .map(|key| key.snapshot_value())
+            .collect::<Vec<_>>();
+        keys_down.sort_unstable();
+        let mut keys_toggled = self
+            .keys_toggled
+            .iter()
+            .map(|key| key.snapshot_value())
+            .collect::<Vec<_>>();
+        keys_toggled.sort_unstable();
+        let mut gamepad_button_mapping = InputManagerSnapshot::configured_gamepad_mapping(self);
+        gamepad_button_mapping.sort_unstable();
+        InputManagerSnapshot {
+            keys_down_phys_loc,
+            keys_down,
+            keys_toggled,
+            last_key: self.last_key.snapshot_value(),
+            last_char: self.last_char,
+            last_click: self.last_click.as_ref().map(|click| InputClickSnapshot {
+                x: click.x,
+                y: click.y,
+                timestamp_micros: click.time.timestamp_micros(),
+                index: click.index as u64,
+            }),
+            gamepad_button_mapping,
+            key_code_mapping_type: match self.key_code_mapping_type {
+                KeyCodeMappingType::Physical => 0,
+                KeyCodeMappingType::Logical => 1,
+            },
         }
     }
 
@@ -637,5 +815,57 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn input_checkpoint_restores_held_keys_toggle_and_double_click_history() {
+        let mapping = HashMap::from([(GamepadButton::South, KeyCode::A)]);
+        let mut source = InputManager::new(mapping.clone());
+        source.process_event(PlayerEvent::KeyDown {
+            key: key('a', PhysicalKey::KeyA),
+        });
+        source.process_event(PlayerEvent::MouseDown {
+            x: 18.0,
+            y: 27.0,
+            button: MouseButton::Left,
+            index: None,
+        });
+
+        let snapshot = source.snapshot_state();
+        assert!(snapshot.is_valid());
+        let mut invalid = snapshot.clone();
+        invalid.keys_down.push(u32::MAX);
+        assert!(!invalid.is_valid());
+        let mut restored = InputManager::new(mapping);
+        assert!(snapshot.can_restore_into(&restored));
+        assert!(snapshot.restore_into(&mut restored));
+
+        assert!(restored.is_key_down(KeyCode::A));
+        assert!(restored.is_key_toggled(KeyCode::A));
+        assert!(restored.is_mouse_down(MouseButton::Left));
+        assert_eq!(restored.last_key_code(), KeyCode::MOUSE_LEFT);
+        assert_eq!(restored.last_key_char(), Some('a'));
+        assert!(matches!(
+            restored.process_event(PlayerEvent::KeyUp {
+                key: key('a', PhysicalKey::KeyA),
+            }),
+            Some(InputEvent::KeyUp {
+                key_code: KeyCode::A,
+                ..
+            })
+        ));
+        assert!(!restored.is_key_down(KeyCode::A));
+        assert!(matches!(
+            restored.process_event(PlayerEvent::MouseDown {
+                x: 18.0,
+                y: 27.0,
+                button: MouseButton::Left,
+                index: None,
+            }),
+            Some(InputEvent::MouseDown { index: 1, .. })
+        ));
+
+        let incompatible = InputManager::new(HashMap::new());
+        assert!(!snapshot.can_restore_into(&incompatible));
     }
 }

@@ -526,6 +526,14 @@ pub enum ImeEvent {
 pub struct KeyCode(u32);
 
 impl KeyCode {
+    pub(crate) const fn snapshot_value(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) fn from_snapshot_value(value: u32) -> Option<Self> {
+        (value <= u8::MAX.into()).then_some(Self(value))
+    }
+
     pub const UNKNOWN: KeyCode = KeyCode(0);
     pub const MOUSE_LEFT: KeyCode = KeyCode(1);
     pub const MOUSE_RIGHT: KeyCode = KeyCode(2);
@@ -841,6 +849,8 @@ impl ButtonKeyCode {
 
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[derive(Debug, PartialEq, Eq, Copy, Clone, Hash)]
+#[repr(u8)]
+#[derive(num_derive::FromPrimitive)]
 pub enum GamepadButton {
     South,
     East,
@@ -901,6 +911,8 @@ pub struct KeyDescriptor {
 ///
 /// See <https://w3c.github.io/uievents-code/#code-value-tables>.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+#[derive(num_derive::FromPrimitive)]
 pub enum PhysicalKey {
     Unknown = 0,
 
@@ -1176,6 +1188,8 @@ pub enum NamedKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+#[derive(num_derive::FromPrimitive)]
 pub enum KeyLocation {
     Standard = 0,
     Left = 1,

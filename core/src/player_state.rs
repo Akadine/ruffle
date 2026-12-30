@@ -5,6 +5,7 @@
 //! its semantic fields and reference edges explicitly.
 
 use crate::avm1::Avm1RuntimeSnapshot;
+use crate::input::InputManagerSnapshot;
 use crate::tag_utils::{SwfMovieData, SwfMovieDataSnapshot};
 use gc_arena::{Gc, GcWeak, Mutation};
 use ruffle_wstr::{Units, WStr, WString};
@@ -355,6 +356,9 @@ pub struct PlayerStateArchive {
     /// Player timer heap, deadlines, callback values, and callback arguments.
     #[cfg_attr(feature = "serde", serde(default))]
     pub timers: Option<crate::timer::TimersSnapshot>,
+    /// Stateful keyboard/mouse bookkeeping that affects future input events.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub input: Option<InputManagerSnapshot>,
     /// Parsed dynamic SWFs referenced by runtime roots such as Loader state.
     /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -375,7 +379,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 37;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 38;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -656,6 +660,7 @@ impl PlayerStateArchive {
             avm2_domains: Vec::new(),
             avm2_translation_units: Vec::new(),
             timers: None,
+            input: None,
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             loader_infos: Vec::new(),
@@ -701,6 +706,7 @@ impl PlayerStateArchive {
                     | 34
                     | 35
                     | 36
+                    | 37
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -716,6 +722,9 @@ impl PlayerStateArchive {
             || (self.header.rng.seed.is_none() && self.header.rng.draw_count != 0)
         {
             return Err(PlayerStateArchiveError::InvalidRngState);
+        }
+        if self.input.as_ref().is_some_and(|input| !input.is_valid()) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
         }
 
         if !self.avm2_domains.is_empty() {

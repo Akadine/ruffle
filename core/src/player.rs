@@ -2593,6 +2593,7 @@ impl Player {
         swf_sha256: &str,
     ) -> Result<PlayerStateArchive, PlayerStateOperationError> {
         let header = self.snapshot_state_header()?;
+        let input_snapshot = self.input.snapshot_state();
         self.mutate_with_update_context(|context| {
             // Frame-script cleanup work is scoped to UpdateContext and drained
             // before a frame returns to Idle. AVM1 MovieLoader state remains
@@ -2659,6 +2660,7 @@ impl Player {
             graph.set_avm1_runtime(avm1_runtime);
             let mut archive = graph.finish()?;
             archive.timers = Some(timers);
+            archive.input = Some(input_snapshot);
             context.load_manager.append_snapshot_records(
                 context.avm2,
                 context.gc_context,
@@ -3717,6 +3719,13 @@ impl Player {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         archive.validate_swf(swf_sha256)?;
+        if archive
+            .input
+            .as_ref()
+            .is_some_and(|input| !input.can_restore_into(&self.input))
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         self.validate_state_header_for_restore(&archive.header)?;
         // Validate scalar Loader node payloads before domain or ABC bootstrap.
         // The graph archive validator checks IDs/edges but does not know each
@@ -4906,6 +4915,11 @@ impl Player {
             result
         })?;
         self.restore_state_header(&archive.header)?;
+        if let Some(input) = &archive.input
+            && !input.restore_into(&mut self.input)
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         Ok(())
     }
 
@@ -13256,20 +13270,42 @@ mod player_state_tests {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/textfield_text/test.swf");
         let swf_hash = "d".repeat(64);
-        let make_player = || {
+        let input_mapping = std::collections::HashMap::from([(
+            crate::events::GamepadButton::South,
+            crate::events::KeyCode::A,
+        )]);
+        let make_player = |mapping| {
             let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
             PlayerBuilder::new()
                 .with_movie(movie)
                 .with_autoplay(false)
+                .with_gamepad_button_mapping(mapping)
                 .build()
         };
 
-        let source_player = make_player();
+        let source_player = make_player(input_mapping.clone());
         let mut source = source_player.lock().unwrap();
         while !source.preload(&mut ExecutionLimit::none()) {}
         source.set_is_playing(true);
         source.run_frame();
         source.set_is_playing(false);
+        source
+            .input
+            .process_event(crate::events::PlayerEvent::KeyDown {
+                key: crate::events::KeyDescriptor {
+                    physical_key: crate::events::PhysicalKey::KeyA,
+                    logical_key: crate::events::LogicalKey::Character('a'),
+                    key_location: crate::events::KeyLocation::Standard,
+                },
+            });
+        source
+            .input
+            .process_event(crate::events::PlayerEvent::MouseDown {
+                x: 18.0,
+                y: 27.0,
+                button: crate::events::MouseButton::Left,
+                index: None,
+            });
         let source_character_id = source.mutate_with_update_context(|context| {
             fn find_edit_text(
                 display: DisplayObject<'_>,
@@ -13327,6 +13363,7 @@ mod player_state_tests {
         });
 
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert!(archive.input.is_some());
         let edit_text_node = archive
             .nodes
             .iter()
@@ -13357,7 +13394,17 @@ mod player_state_tests {
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
 
-        let restored_player = make_player();
+        let incompatible_player = make_player(std::collections::HashMap::new());
+        let mut incompatible = incompatible_player.lock().unwrap();
+        assert!(
+            incompatible
+                .restore_runtime_archive(&archive, &swf_hash)
+                .is_err()
+        );
+        assert!(!incompatible.input.is_key_down(crate::events::KeyCode::A));
+        drop(incompatible);
+
+        let restored_player = make_player(input_mapping);
         let mut restored = restored_player.lock().unwrap();
         while !restored.preload(&mut ExecutionLimit::none()) {}
         restored.set_is_playing(true);
@@ -13366,6 +13413,14 @@ mod player_state_tests {
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .unwrap();
+        assert!(restored.input.is_key_down(crate::events::KeyCode::A));
+        assert!(restored.input.is_key_toggled(crate::events::KeyCode::A));
+        assert!(
+            restored
+                .input
+                .is_mouse_down(crate::events::MouseButton::Left)
+        );
+        assert_eq!(restored.input.last_key_char(), Some('a'));
         let restored_edit_text_matches = restored.mutate_with_update_context(|context| {
             let Value::Object(object) = context.avm1.pop() else {
                 return false;
