@@ -2852,9 +2852,29 @@ impl Player {
         &mut self,
         archive: &PlayerStateArchive,
     ) -> Result<(), PlayerStateOperationError> {
+        Self::preflight_display_child_node_types(archive)?;
         self.mutate_with_update_context(|context| -> Result<(), PlayerStateOperationError> {
             let mut target_movies = HashMap::new();
             let mut archived_movie_characters = HashMap::new();
+            for node in &archive.nodes {
+                match node.type_tag.as_str() {
+                    "ruffle.avm2.loader_stage_object.v1" => {
+                        crate::avm2::player_state::validate_loader_content_root_payload(
+                            &node.payload,
+                        )?;
+                    }
+                    "ruffle.avm2.movie_clip_stage_object.v1" => {
+                        let children = node.payload["children"].as_array();
+                        if archive.version >= 14 && children.is_none() {
+                            return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                        }
+                        if let Some(children) = children {
+                            crate::avm2::player_state::validate_display_child_records(children)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if let Some(runtime) = &archive.avm1_runtime {
                 let node_types = archive
                     .nodes
@@ -3026,6 +3046,75 @@ impl Player {
             }
             Ok(())
         })?;
+        Ok(())
+    }
+
+    /// Reject child records whose declared display kind disagrees with the
+    /// referenced graph node before StageObject restoration allocates shells.
+    fn preflight_display_child_node_types(
+        archive: &PlayerStateArchive,
+    ) -> Result<(), PlayerStateRestoreError> {
+        let nodes = archive
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<HashMap<_, _>>();
+        let validate_children = |children: &[serde_json::Value]| {
+            for child in children {
+                let child_id = child["node_id"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let child_node = nodes
+                    .get(&child_id)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let display_kind = child["display_kind"].as_str().unwrap_or("loader_display");
+                let matches_kind = match display_kind {
+                    "loader_display" => child_node.type_tag == "ruffle.avm2.loader_stage_object.v1",
+                    "movie_clip" => child_node.type_tag == "ruffle.avm2.movie_clip_stage_object.v1",
+                    "simple_button" => {
+                        child_node.type_tag == "ruffle.avm2.simple_button_stage_object.v1"
+                    }
+                    "bitmap" | "graphic" | "morph_shape" | "text" | "edit_text" | "video" => {
+                        child_node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                            && child_node.payload["display_kind"] == display_kind
+                    }
+                    _ => false,
+                };
+                if !matches_kind {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                }
+            }
+            Ok(())
+        };
+
+        for node in &archive.nodes {
+            match node.type_tag.as_str() {
+                "ruffle.avm2.movie_clip_stage_object.v1" => {
+                    if let Some(children) = node.payload["children"].as_array() {
+                        validate_children(children)?;
+                    }
+                }
+                "ruffle.avm2.loader_stage_object.v1" => {
+                    if let Some(children) =
+                        node.payload["content_root_state"]["children"].as_array()
+                    {
+                        validate_children(children)?;
+                    }
+                }
+                "ruffle.avm2.simple_button_stage_object.v1" => {
+                    for state in ["up", "over", "down", "hit_test"] {
+                        if node.payload["states"][state].is_object() {
+                            validate_children(std::slice::from_ref(
+                                &node.payload["states"][state],
+                            ))?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -5811,6 +5900,122 @@ mod player_state_tests {
         assert_eq!(
             after_cross_movie_collision, target_before,
             "character defined only by another SWF must fail before target mutation"
+        );
+
+        let mut duplicate_child_depth_json = serde_json::to_value(&captured).unwrap();
+        let loader_with_multiple_content_children = duplicate_child_depth_json["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| {
+                node["type_tag"] == "ruffle.avm2.loader_stage_object.v1"
+                    && node["payload"]["content_root_state"]["children"]
+                        .as_array()
+                        .is_some_and(|children| children.len() > 1)
+            })
+            .expect("completed LoadBytes root should have multiple content children");
+        let children =
+            loader_with_multiple_content_children["payload"]["content_root_state"]["children"]
+                .as_array_mut()
+                .unwrap();
+        children[1]["depth"] = children[0]["depth"].clone();
+        let duplicate_child_depth_archive: PlayerStateArchive =
+            serde_json::from_value(duplicate_child_depth_json).unwrap();
+        assert!(
+            duplicate_child_depth_archive
+                .validate_swf(&"b".repeat(64))
+                .is_ok()
+        );
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&duplicate_child_depth_archive),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
+        assert!(matches!(
+            cold_player.restore_runtime_archive(&duplicate_child_depth_archive, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
+        let after_duplicate_child_depth = cold_player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert_eq!(
+            after_duplicate_child_depth, target_before,
+            "duplicate child depths must fail before target mutation"
+        );
+
+        let mut mismatched_child_node_type_json = serde_json::to_value(&captured).unwrap();
+        let loader_with_content_child = mismatched_child_node_type_json["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| {
+                node["type_tag"] == "ruffle.avm2.loader_stage_object.v1"
+                    && node["payload"]["content_root_state"]["children"]
+                        .as_array()
+                        .is_some_and(|children| {
+                            children
+                                .iter()
+                                .any(|child| child["depth"].as_i64() == Some(100))
+                        })
+            })
+            .expect("completed LoadBytes content root should have the checkpoint child");
+        let checkpoint_child_record =
+            loader_with_content_child["payload"]["content_root_state"]["children"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|child| child["depth"].as_i64() == Some(100))
+                .unwrap();
+        checkpoint_child_record["display_kind"] = serde_json::json!("bitmap");
+        let mismatched_child_node_type: PlayerStateArchive =
+            serde_json::from_value(mismatched_child_node_type_json).unwrap();
+        assert!(
+            mismatched_child_node_type
+                .validate_swf(&"b".repeat(64))
+                .is_ok()
+        );
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&mismatched_child_node_type),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::InvalidNodeData
+            ))
+        ));
+        assert!(
+            cold_player
+                .restore_runtime_archive(&mismatched_child_node_type, &"b".repeat(64))
+                .is_err()
+        );
+        let after_mismatched_child_node_type = cold_player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert_eq!(
+            after_mismatched_child_node_type, target_before,
+            "child kind/node mismatches must fail before target mutation"
         );
 
         let mut invalid_loader_parent_path_json = serde_json::to_value(&captured).unwrap();

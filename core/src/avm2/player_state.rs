@@ -47,7 +47,7 @@ use crate::player_state::{
 use crate::string::{AvmString, WStr};
 use crate::tag_utils::{SwfMovie, SwfMovieData};
 use gc_arena::{DynamicRoot, DynamicRootSet, Gc, Mutation, Rootable};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.script_object.v1";
 const ARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.array_object.v1";
@@ -3764,6 +3764,7 @@ pub(crate) fn validate_loader_content_root_payload(
 pub(crate) fn validate_display_child_records(
     children: &[serde_json::Value],
 ) -> Result<(), PlayerStateRestoreError> {
+    let mut depths = HashSet::with_capacity(children.len());
     for child in children {
         let node_id = child["node_id"]
             .as_u64()
@@ -3771,6 +3772,9 @@ pub(crate) fn validate_display_child_records(
             .and_then(NodeId::from_u32);
         let matrix = child["matrix"].as_array();
         let color = child["color_transform"].as_array();
+        let depth = child["depth"]
+            .as_i64()
+            .and_then(|depth| i32::try_from(depth).ok());
         if node_id.is_none()
             || !matches!(
                 child["display_kind"].as_str().or(Some("loader_display")),
@@ -3786,9 +3790,7 @@ pub(crate) fn validate_display_child_records(
                         | "simple_button"
                 )
             )
-            || child["depth"]
-                .as_i64()
-                .is_none_or(|depth| i32::try_from(depth).is_err())
+            || depth.is_none_or(|depth| !depths.insert(depth))
             || child["visible"].as_bool().is_none()
             || (!child["name"].is_null()
                 && SnapshotString::from_json_value(&child["name"]).is_none())
