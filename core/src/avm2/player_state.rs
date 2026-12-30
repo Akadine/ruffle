@@ -28,7 +28,8 @@ use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::TDisplayObjectContainer as _;
 use crate::display_object::{
-    Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _, TextLine, Video,
+    Avm2Button, Bitmap, ButtonState, ButtonTracking, DisplayObject, EditText, LoaderDisplay,
+    MovieClip, TDisplayObject as _, TextLine, Video,
 };
 use crate::fte::{
     BreakOpportunityValue, CffHintingValue, DigitCaseValue, DigitWidthValue, FontLookupValue,
@@ -56,6 +57,7 @@ const LOADER_INFO_OBJECT_TYPE_TAG: &str = "ruffle.avm2.loader_info_object.v1";
 const LOADER_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.loader_stage_object.v1";
 const MOVIE_CLIP_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.movie_clip_stage_object.v1";
 const CHARACTER_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.character_stage_object.v1";
+const SIMPLE_BUTTON_STAGE_OBJECT_TYPE_TAG: &str = "ruffle.avm2.simple_button_stage_object.v1";
 const FUNCTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.function_object.v1";
 const CUSTOM_SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.custom_script_object.v1";
 const CLASS_OBJECT_TYPE_TAG: &str = "ruffle.avm2.class_object.v1";
@@ -1562,6 +1564,12 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                     StageObject(Gc::cast(graph.get_erased(id)?))
                 }))
             }
+            Some(SIMPLE_BUTTON_STAGE_OBJECT_TYPE_TAG) => {
+                // SAFETY: the SimpleButton StageObject tag is allocated by its node codec.
+                Ok(Object::StageObject(unsafe {
+                    StageObject(Gc::cast(graph.get_erased(id)?))
+                }))
+            }
             Some(CUSTOM_SCRIPT_OBJECT_TYPE_TAG) => {
                 // SAFETY: the custom-object tag also allocates ScriptObjectData.
                 let object = unsafe {
@@ -2712,6 +2720,247 @@ struct CharacterStageObjectNodeCodec<'gc> {
     video_class: ClassObject<'gc>,
 }
 
+struct SimpleButtonStageObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+    movies: Vec<SwfMovie<'gc>>,
+    buttons: HashMap<(usize, u16), Avm2Button<'gc>>,
+}
+
+fn button_state_name(state: ButtonState) -> &'static str {
+    match state {
+        ButtonState::Up => "up",
+        ButtonState::Over => "over",
+        ButtonState::Down => "down",
+    }
+}
+
+fn button_state_from_payload(value: &serde_json::Value) -> Option<ButtonState> {
+    match value.as_str()? {
+        "up" => Some(ButtonState::Up),
+        "over" => Some(ButtonState::Over),
+        "down" => Some(ButtonState::Down),
+        _ => None,
+    }
+}
+
+fn button_tracking_name(tracking: ButtonTracking) -> &'static str {
+    match tracking {
+        ButtonTracking::Push => "push",
+        ButtonTracking::Menu => "menu",
+    }
+}
+
+fn button_tracking_from_payload(value: &serde_json::Value) -> Option<ButtonTracking> {
+    match value.as_str()? {
+        "push" => Some(ButtonTracking::Push),
+        "menu" => Some(ButtonTracking::Menu),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_simple_button_stage_object_state(payload: &serde_json::Value) -> bool {
+    payload["kind"].as_str() == Some("simple_button_stage_object")
+        && payload["class"]["kind"].as_str() == Some("builtin")
+        && payload["character_id"]
+            .as_u64()
+            .is_some_and(|id| id > 0 && id <= u16::MAX as u64)
+        && button_state_from_payload(&payload["state"]).is_some()
+        && button_tracking_from_payload(&payload["tracking"]).is_some()
+        && payload["enabled"].as_bool().is_some()
+        && payload["use_hand_cursor"].as_bool().is_some()
+        && payload["skip_current_frame"].as_bool().is_some()
+        && payload["weird_framescript_order"].as_bool().is_some()
+        && payload["states"].is_object()
+        && ["up", "over", "down", "hit_test"].iter().all(|field| {
+            payload["states"].get(*field).is_some_and(|child| {
+                child.is_null()
+                    || child.is_object()
+                        && child["node_id"]
+                            .as_u64()
+                            .is_some_and(|id| u32::try_from(id).is_ok())
+                        && validate_display_child_records(std::slice::from_ref(child)).is_ok()
+            })
+        })
+        && payload["properties"].as_array().is_some_and(|properties| {
+            properties.iter().all(|property| {
+                let key_valid = match property["key"]["kind"].as_str() {
+                    Some("string") => SnapshotString::from_json_value(&property["key"]).is_some(),
+                    Some("uint") => property["key"]["value"].as_u64().is_some(),
+                    _ => false,
+                };
+                key_valid
+                    && Avm2ValueSnapshot::from_json_value(&property["value"]).is_ok()
+                    && property["enumerable"].as_bool().is_some()
+            })
+        })
+        && validate_avm2_slots(payload)
+}
+
+pub(crate) fn validate_simple_button_stage_object_edges(
+    payload: &serde_json::Value,
+    strong_refs: &[NodeId],
+    weak_refs: &[NodeId],
+) -> bool {
+    if !weak_refs.is_empty() || !validate_simple_button_stage_object_state(payload) {
+        return false;
+    }
+    let mut expected_refs = Vec::new();
+    for field in ["up", "over", "down", "hit_test"] {
+        if let Some(id) = payload["states"][field]["node_id"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+        {
+            expected_refs.push(id);
+        }
+    }
+    for property in payload["properties"].as_array().into_iter().flatten() {
+        if let Ok(Avm2ValueSnapshot::Object(id)) =
+            Avm2ValueSnapshot::from_json_value(&property["value"])
+        {
+            expected_refs.push(id);
+        }
+    }
+    expected_refs.extend(slots_strong_refs(payload).unwrap_or_default());
+    expected_refs.as_slice() == strong_refs
+}
+
+fn snapshot_simple_button_stage_object<'gc>(
+    stage_object: StageObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let DisplayObject::Avm2Button(button) = stage_object.display_object() else {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    };
+    let class = context.avm2.classes().simplebutton;
+    let base = ScriptObjectWrapper(stage_object.gc_base());
+    let character_id = button.id();
+    if !button.is_restorable_state()
+        || character_id == 0
+        || base.instance_class() != class.inner_class_definition()
+        || !base
+            .proto()
+            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || !context
+            .library
+            .library_for_movie(button.movie())
+            .and_then(|library| library.character_by_id(character_id))
+            .is_some_and(|character| matches!(character, Character::Avm2Button(_)))
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let movie_data = graph.add_swf_movie_data(
+        button
+            .movie()
+            .snapshot()
+            .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?,
+    )?;
+    let (id, is_new) = graph.begin_node(stage_object.0, SIMPLE_BUTTON_STAGE_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+
+    let mut strong_refs = Vec::new();
+    let mut states = serde_json::Map::new();
+    for (field, swf_state) in [
+        ("up", swf::ButtonState::UP),
+        ("over", swf::ButtonState::OVER),
+        ("down", swf::ButtonState::DOWN),
+        ("hit_test", swf::ButtonState::HIT_TEST),
+    ] {
+        let state = if let Some(child) = button.get_state_child(swf_state) {
+            let display_kind = match child {
+                DisplayObject::LoaderDisplay(_) => "loader_display",
+                DisplayObject::MovieClip(_) => "movie_clip",
+                DisplayObject::Bitmap(_) => "bitmap",
+                DisplayObject::Graphic(_) => "graphic",
+                DisplayObject::MorphShape(_) => "morph_shape",
+                DisplayObject::Text(_) => "text",
+                DisplayObject::EditText(_) => "edit_text",
+                DisplayObject::Video(_) => "video",
+                DisplayObject::Avm2Button(_) => "simple_button",
+                _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+            };
+            let child_stage = child
+                .object2()
+                .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            let child_node = snapshot_object_root(child_stage.into(), context, graph)?;
+            strong_refs.push(child_node);
+            let matrix = child.base().matrix();
+            let color = child.base().color_transform();
+            serde_json::json!({
+                "node_id":child_node.get(),
+                "display_kind":display_kind,
+                "depth":child.depth(),
+                "name":child.name().map(|name| SnapshotString::from_wstr(name.as_wstr()).to_json_value()),
+                "visible":child.visible(),
+                "matrix":[matrix.a,matrix.b,matrix.c,matrix.d,matrix.tx.get(),matrix.ty.get()],
+                "color_transform":[color.r_multiply.get(),color.g_multiply.get(),color.b_multiply.get(),color.a_multiply.get(),color.r_add,color.g_add,color.b_add,color.a_add],
+            })
+        } else {
+            serde_json::Value::Null
+        };
+        states.insert(field.to_owned(), state);
+    }
+
+    let mut properties = Vec::new();
+    for (key, property) in base.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string","wide":name.wide,"units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint","value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let mut slots = Vec::new();
+    for index in 0..base.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(base.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(serde_json::json!({"index":index,"value":value.to_json_value()}));
+    }
+    let (skip_current_frame, weird_framescript_order) = button.checkpoint_frame_flags();
+
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"simple_button_stage_object",
+            "class":{"kind":"builtin"},
+            "movie_data":movie_data.get(),
+            "character_id":character_id,
+            "state":button_state_name(button.state()),
+            "tracking":button_tracking_name(button.button_tracking()),
+            "enabled":button.enabled(),
+            "use_hand_cursor":button.use_hand_cursor(),
+            "skip_current_frame":skip_current_frame,
+            "weird_framescript_order":weird_framescript_order,
+            "states":states,
+            "properties":properties,
+            "slots":slots,
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 fn snapshot_movie_clip_stage_object<'gc>(
     stage_object: StageObject<'gc>,
     context: &mut UpdateContext<'gc>,
@@ -2825,6 +3074,7 @@ fn snapshot_movie_clip_stage_object<'gc>(
             DisplayObject::Text(_) => "text",
             DisplayObject::EditText(_) => "edit_text",
             DisplayObject::Video(_) => "video",
+            DisplayObject::Avm2Button(_) => "simple_button",
             _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
         let child_stage = child
@@ -3321,6 +3571,70 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
     Ok(())
 }
 
+pub(crate) fn restore_simple_button_stage_object_runtime_state<'gc>(
+    context: &mut UpdateContext<'gc>,
+    stage_object: StageObject<'gc>,
+    payload: &serde_json::Value,
+    graph: &RestoredPlayerGraph<'gc>,
+) -> Result<(), PlayerStateRestoreError> {
+    if !validate_simple_button_stage_object_state(payload) {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    let DisplayObject::Avm2Button(button) = stage_object.display_object() else {
+        return Err(PlayerStateRestoreError::NodeTypeMismatch);
+    };
+    for field in ["up", "over", "down", "hit_test"] {
+        let Some(child_id) = payload["states"][field]["node_id"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+        else {
+            continue;
+        };
+        let child_stage = Avm2ObjectNodeCodec::object_from_graph(graph, child_id)?
+            .as_stage_object()
+            .ok_or(PlayerStateRestoreError::NodeTypeMismatch)?;
+        let child = child_stage.display_object();
+        child.set_visible(
+            context,
+            payload["states"][field]["visible"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        );
+        let name = if payload["states"][field]["name"].is_null() {
+            None
+        } else {
+            Some(
+                SnapshotString::from_json_value(&payload["states"][field]["name"])
+                    .and_then(|value| value.to_wstring())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )
+        };
+        if let Some(name) = name {
+            child.set_name(context.gc_context, AvmString::new(context.gc_context, name));
+        }
+        match child {
+            DisplayObject::LoaderDisplay(loader) => {
+                loader.restore_avm2_object(context.gc_context, child_stage);
+            }
+            DisplayObject::MovieClip(movie_clip) => movie_clip.set_object2(context, child_stage),
+            DisplayObject::Bitmap(bitmap) => bitmap.set_object2(context, child_stage),
+            DisplayObject::Graphic(graphic) => graphic.set_object2(context, child_stage),
+            DisplayObject::MorphShape(morph_shape) => morph_shape.set_object2(context, child_stage),
+            DisplayObject::Text(text) => text.set_object2(context, child_stage),
+            DisplayObject::EditText(edit_text) => edit_text.set_object2(context, child_stage),
+            DisplayObject::Video(video) => {
+                video.restore_avm2_stage_object(child_stage, context.gc_context)
+            }
+            DisplayObject::TextLine(text_line) => text_line.set_object2(context, child_stage),
+            DisplayObject::Avm2Button(_) => {}
+            _ => return Err(PlayerStateRestoreError::UnsupportedRuntimeNode),
+        }
+    }
+    button.restore_state_child_parents(context);
+    Ok(())
+}
+
 pub(crate) fn restore_text_line_stage_object_runtime_state<'gc>(
     context: &mut UpdateContext<'gc>,
     stage_object: StageObject<'gc>,
@@ -3469,6 +3783,7 @@ pub(crate) fn validate_display_child_records(
                         | "text"
                         | "edit_text"
                         | "video"
+                        | "simple_button"
                 )
             )
             || child["depth"]
@@ -3608,6 +3923,7 @@ fn snapshot_loader_stage_object<'gc>(
                 DisplayObject::MovieClip(_) => "movie_clip",
                 DisplayObject::Bitmap(_) => "bitmap",
                 DisplayObject::Video(_) => "video",
+                DisplayObject::Avm2Button(_) => "simple_button",
                 _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
             };
             let child_stage_object = child
@@ -3876,6 +4192,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for LoaderStageObjectNodeCodec<'gc> {
                     Some("bitmap") => {
                         matches!(child.display_object(), DisplayObject::Bitmap(_))
                     }
+                    Some("simple_button") => {
+                        matches!(child.display_object(), DisplayObject::Avm2Button(_))
+                    }
                     _ => false,
                 };
                 if !kind_matches {
@@ -4083,6 +4402,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
                 }
                 Some("video") => {
                     matches!(child_stage.display_object(), DisplayObject::Video(_))
+                }
+                Some("simple_button") => {
+                    matches!(child_stage.display_object(), DisplayObject::Avm2Button(_))
                 }
                 _ => false,
             };
@@ -4335,6 +4657,236 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
+        Ok(())
+    }
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for SimpleButtonStageObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        SIMPLE_BUTTON_STAGE_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if !validate_simple_button_stage_object_state(payload) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let movie_id = payload["movie_data"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let character_id = payload["character_id"]
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok())
+            .filter(|id| *id != 0)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let movie = *self
+            .movies
+            .get(movie_id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let button = self
+            .buttons
+            .get(&(movie_id, character_id))
+            .copied()
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?
+            .instantiate(mc);
+        let stage_object = StageObject::for_display_object(mc, button.into(), self.class);
+        button.restore_player_state(
+            mc,
+            stage_object,
+            button_state_from_payload(&payload["state"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            button_tracking_from_payload(&payload["tracking"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            payload["enabled"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            payload["use_hand_cursor"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            payload["skip_current_frame"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            payload["weird_framescript_order"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            [None; 4],
+        );
+        if button.movie() != movie || button.id() != character_id {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(stage_object.0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !validate_simple_button_stage_object_edges(
+            &record.payload,
+            &record.strong_refs,
+            &record.weak_refs,
+        ) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        // SAFETY: this codec allocates StageObject shells for built-in SimpleButtons.
+        let stage_object = unsafe { StageObject(Gc::cast(shell)) };
+        if stage_object.base().instance_class() != self.class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let DisplayObject::Avm2Button(button) = stage_object.display_object() else {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        };
+        let mut expected_refs = Vec::new();
+        let mut children = [None; 4];
+        for (index, field) in ["up", "over", "down", "hit_test"].into_iter().enumerate() {
+            let Some(child_id) = record.payload["states"][field]["node_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+            else {
+                continue;
+            };
+            let child_stage = Avm2ObjectNodeCodec::object_from_graph(graph, child_id)?
+                .as_stage_object()
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            let child_record = &record.payload["states"][field];
+            let child_display = child_stage.display_object();
+            let display_kind_matches = match child_record["display_kind"].as_str() {
+                Some("loader_display") => matches!(child_display, DisplayObject::LoaderDisplay(_)),
+                Some("movie_clip") => matches!(child_display, DisplayObject::MovieClip(_)),
+                Some("bitmap") => matches!(child_display, DisplayObject::Bitmap(_)),
+                Some("graphic") => matches!(child_display, DisplayObject::Graphic(_)),
+                Some("morph_shape") => matches!(child_display, DisplayObject::MorphShape(_)),
+                Some("text") => matches!(child_display, DisplayObject::Text(_)),
+                Some("edit_text") => matches!(child_display, DisplayObject::EditText(_)),
+                Some("video") => matches!(child_display, DisplayObject::Video(_)),
+                Some("simple_button") => matches!(child_display, DisplayObject::Avm2Button(_)),
+                _ => false,
+            };
+            if !display_kind_matches {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            }
+            let matrix = child_record["matrix"]
+                .as_array()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let translation = |index: usize| {
+                matrix[index]
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)
+            };
+            child_display.set_depth(
+                child_record["depth"]
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .into(),
+            );
+            child_display.set_matrix(ruffle_render::matrix::Matrix {
+                a: matrix[0]
+                    .as_f64()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)? as f32,
+                b: matrix[1]
+                    .as_f64()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)? as f32,
+                c: matrix[2]
+                    .as_f64()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)? as f32,
+                d: matrix[3]
+                    .as_f64()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)? as f32,
+                tx: swf::Twips::new(translation(4)?),
+                ty: swf::Twips::new(translation(5)?),
+            });
+            let color = child_record["color_transform"]
+                .as_array()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let color_value = |index: usize| {
+                color[index]
+                    .as_i64()
+                    .and_then(|value| i16::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)
+            };
+            child_display.set_color_transform(swf::ColorTransform {
+                r_multiply: swf::Fixed8::from_bits(color_value(0)?),
+                g_multiply: swf::Fixed8::from_bits(color_value(1)?),
+                b_multiply: swf::Fixed8::from_bits(color_value(2)?),
+                a_multiply: swf::Fixed8::from_bits(color_value(3)?),
+                r_add: color_value(4)?,
+                g_add: color_value(5)?,
+                b_add: color_value(6)?,
+                a_add: color_value(7)?,
+            });
+            expected_refs.push(child_id);
+            children[index] = Some(child_display);
+        }
+        let class_descriptor = &record.payload["class"];
+        if class_descriptor["kind"].as_str() != Some("builtin") {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+        }
+        if record.payload["character_id"].as_u64() != Some(button.id() as u64) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let base = stage_object.gc_base();
+        restore_script_properties(
+            mc,
+            base,
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let object = ScriptObjectWrapper(base);
+        if slots.len() != object.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (slot_id, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(slot_id as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            object.set_slot(
+                slot_id,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        button.restore_player_state(
+            mc,
+            stage_object,
+            button_state_from_payload(&record.payload["state"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            button_tracking_from_payload(&record.payload["tracking"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            record.payload["enabled"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            record.payload["use_hand_cursor"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            record.payload["skip_current_frame"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            record.payload["weird_framescript_order"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            children,
+        );
         Ok(())
     }
 }
@@ -7308,6 +7860,36 @@ pub(crate) fn player_state_node_codecs<'gc>(
         character_stage_objects.insert((movie_id, character_id, kind), template);
     }
 
+    let mut simple_button_templates = HashMap::new();
+    for record in archive
+        .nodes
+        .iter()
+        .filter(|node| node.type_tag == SIMPLE_BUTTON_STAGE_OBJECT_TYPE_TAG)
+    {
+        let movie_id = record.payload["movie_data"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let character_id = record.payload["character_id"]
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok())
+            .filter(|id| *id != 0)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let movie = *movies
+            .get(movie_id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let template = context
+            .library
+            .library_for_movie(movie)
+            .and_then(|library| library.character_by_id(character_id))
+            .and_then(|character| match character {
+                Character::Avm2Button(button) => Some(button),
+                _ => None,
+            })
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+        simple_button_templates.insert((movie_id, character_id), template);
+    }
+
     let domain_records = context.avm2.snapshot_domain_registry(context.gc_context);
     let mut domains = HashMap::new();
     for domain in domain_records.iter().filter(|domain| domain.live) {
@@ -7548,6 +8130,11 @@ pub(crate) fn player_state_node_codecs<'gc>(
             textfield_class: context.avm2.classes().textfield,
             video_class: context.avm2.classes().video,
         }),
+        Box::new(SimpleButtonStageObjectNodeCodec {
+            class: context.avm2.classes().simplebutton,
+            movies: movies.clone(),
+            buttons: simple_button_templates,
+        }),
         Box::new(LoaderInfoNodeCodec {
             class: context.avm2.classes().loaderinfo,
             movies,
@@ -7620,6 +8207,9 @@ pub(crate) fn snapshot_object_root<'gc>(
             | DisplayObject::Text(_)
             | DisplayObject::EditText(_)
             | DisplayObject::Video(_) => snapshot_character_stage_object(loader, context, graph),
+            DisplayObject::Avm2Button(_) => {
+                snapshot_simple_button_stage_object(loader, context, graph)
+            }
             _ => Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
     }

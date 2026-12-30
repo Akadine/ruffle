@@ -148,6 +148,7 @@ fn restore_display_child_records<'gc>(
             (Some("video"), DisplayObject::Video(video)) => {
                 video.restore_avm2_stage_object(child_stage, context.gc_context);
             }
+            (Some("simple_button"), DisplayObject::Avm2Button(_)) => {}
             _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
         }
         let matrix = child["matrix"]
@@ -2921,16 +2922,19 @@ impl Player {
                             .and_then(|id| u32::try_from(id).ok())
                             .and_then(NodeId::from_u32)
                             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-                        let expected_type =
-                            match child["display_kind"].as_str().or(Some("loader_display")) {
-                                Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
-                                Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
-                                Some(
-                                    "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap"
-                                    | "video",
-                                ) => "ruffle.avm2.character_stage_object.v1",
-                                _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
-                            };
+                        let expected_type = match child["display_kind"]
+                            .as_str()
+                            .or(Some("loader_display"))
+                        {
+                            Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
+                            Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
+                            Some(
+                                "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap"
+                                | "video",
+                            ) => "ruffle.avm2.character_stage_object.v1",
+                            Some("simple_button") => "ruffle.avm2.simple_button_stage_object.v1",
+                            _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
+                        };
                         if !archive.nodes.iter().any(|candidate| {
                             candidate.id == child_id && candidate.type_tag == expected_type
                         }) {
@@ -3057,6 +3061,49 @@ impl Player {
                         || !node.weak_refs.is_empty()
                     {
                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                }
+                "ruffle.avm2.simple_button_stage_object.v1" => {
+                    let payload = &node.payload;
+                    let movie_id = payload["movie_data"]
+                        .as_u64()
+                        .and_then(|id| usize::try_from(id).ok());
+                    if archive.version < 28
+                        || movie_id.is_none_or(|id| id >= archive.swf_movies.len())
+                        || payload["class"]["kind"] != "builtin"
+                        || !crate::avm2::player_state::validate_simple_button_stage_object_edges(
+                            payload,
+                            &node.strong_refs,
+                            &node.weak_refs,
+                        )
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                    for field in ["up", "over", "down", "hit_test"] {
+                        let Some(child_id) = payload["states"][field]["node_id"]
+                            .as_u64()
+                            .and_then(|id| u32::try_from(id).ok())
+                            .and_then(NodeId::from_u32)
+                        else {
+                            continue;
+                        };
+                        let expected_type = match payload["states"][field]["display_kind"].as_str()
+                        {
+                            Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
+                            Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
+                            Some(
+                                "bitmap" | "graphic" | "morph_shape" | "text" | "edit_text"
+                                | "video",
+                            ) => "ruffle.avm2.character_stage_object.v1",
+                            Some("simple_button") => "ruffle.avm2.simple_button_stage_object.v1",
+                            _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
+                        };
+                        let child_is_stage_object = archive.nodes.iter().any(|candidate| {
+                            candidate.id == child_id && candidate.type_tag == expected_type
+                        });
+                        if !child_is_stage_object {
+                            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                        }
                     }
                 }
                 "ruffle.avm2.stylesheet_object.v1" => {
@@ -3204,6 +3251,7 @@ impl Player {
                                             "ruffle.avm2.loader_stage_object.v1"
                                                 | "ruffle.avm2.movie_clip_stage_object.v1"
                                                 | "ruffle.avm2.character_stage_object.v1"
+                                                | "ruffle.avm2.simple_button_stage_object.v1"
                                                 | "ruffle.avm2.text_line_stage_object.v1"
                                         )
                                 })
@@ -3352,6 +3400,9 @@ impl Player {
                                         "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap"
                                         | "video",
                                     ) => "ruffle.avm2.character_stage_object.v1",
+                                    Some("simple_button") => {
+                                        "ruffle.avm2.simple_button_stage_object.v1"
+                                    }
                                     _ => {
                                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
                                     }
@@ -3636,6 +3687,7 @@ impl Player {
                 )?;
                 for node in archive_for_restore.nodes.iter().filter(|node| {
                     node.type_tag == "ruffle.avm2.text_line_stage_object.v1"
+                        || node.type_tag == "ruffle.avm2.simple_button_stage_object.v1"
                         || (node.type_tag == "ruffle.avm2.character_stage_object.v1"
                             && matches!(
                                 node.payload["display_kind"].as_str(),
@@ -3654,6 +3706,13 @@ impl Player {
                             context,
                             stage_object,
                             &node.payload,
+                        )?;
+                    } else if node.type_tag == "ruffle.avm2.simple_button_stage_object.v1" {
+                        crate::avm2::player_state::restore_simple_button_stage_object_runtime_state(
+                            context,
+                            stage_object,
+                            &node.payload,
+                            &graph,
                         )?;
                     } else {
                         crate::avm2::player_state::restore_character_stage_object_runtime_state(
@@ -5904,6 +5963,177 @@ mod player_state_tests {
                 restored_video.object2().unwrap(),
                 restored_video_stage
             ));
+        });
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn simple_button_cold_restores_state_children_and_identity() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/button_hittest/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let header = player.snapshot_state_header().unwrap();
+        player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .expect("button fixture should have a root MovieClip");
+            let button = root
+                .as_movie_clip()
+                .expect("button fixture root should be a MovieClip")
+                .iter_render_list()
+                .find_map(|child| child.as_avm2_button())
+                .expect("button fixture should place an AVM2 SimpleButton");
+            button.set_state(context, crate::display_object::ButtonState::Over);
+            button.set_button_tracking(crate::display_object::ButtonTracking::Menu);
+            button.set_use_hand_cursor(false);
+            let button_stage = button
+                .object2()
+                .expect("SimpleButton should have an AVM2 StageObject");
+            assert!(button.is_restorable_state());
+            assert_ne!(button.id(), 0);
+            assert_eq!(
+                button_stage.base().instance_class(),
+                context.avm2.classes().simplebutton.inner_class_definition()
+            );
+            assert!(button_stage.base().proto().is_some_and(|prototype| {
+                crate::avm2::object::Object::ptr_eq(
+                    prototype,
+                    context.avm2.classes().simplebutton.prototype(),
+                )
+            }));
+            let mut builder = PlayerStateGraphBuilder::new("f".repeat(64), header.clone());
+            let root_node = crate::avm2::player_state::snapshot_object_root(
+                button_stage.into(),
+                context,
+                &mut builder,
+            )
+            .unwrap();
+            builder.add_root(root_node);
+            let archive = builder.finish().unwrap();
+            assert_eq!(
+                archive.version,
+                crate::player_state::PLAYER_STATE_ARCHIVE_VERSION
+            );
+            let button_record = archive
+                .nodes
+                .iter()
+                .find(|node| node.id == root_node)
+                .expect("archive should contain its SimpleButton root");
+            assert!(
+                crate::avm2::player_state::validate_simple_button_stage_object_edges(
+                    &button_record.payload,
+                    &button_record.strong_refs,
+                    &button_record.weak_refs,
+                )
+            );
+            let mut malformed_payload = button_record.payload.clone();
+            malformed_payload["states"]["up"]["node_id"] = serde_json::json!(u32::MAX as u64 + 1);
+            assert!(
+                !crate::avm2::player_state::validate_simple_button_stage_object_edges(
+                    &malformed_payload,
+                    &button_record.strong_refs,
+                    &button_record.weak_refs,
+                )
+            );
+            let codecs =
+                crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = Vec::new();
+            let graph = restore_player_state_graph(
+                &archive,
+                context.gc_context,
+                &mut restore_shells,
+                &codec_refs,
+            )
+            .unwrap();
+            let restored_button = crate::avm2::player_state::restore_object_root(&graph, root_node)
+                .unwrap()
+                .as_stage_object()
+                .expect("SimpleButton should cold-restore as a StageObject");
+            let restored_button_display = restored_button
+                .display_object()
+                .as_avm2_button()
+                .expect("restored display object should be a SimpleButton");
+            crate::avm2::player_state::restore_simple_button_stage_object_runtime_state(
+                context,
+                restored_button,
+                &button_record.payload,
+                &graph,
+            )
+            .unwrap();
+            assert_eq!(
+                restored_button_display.state(),
+                crate::display_object::ButtonState::Over
+            );
+            assert_eq!(
+                restored_button_display.button_tracking(),
+                crate::display_object::ButtonTracking::Menu
+            );
+            assert!(restored_button_display.enabled());
+            assert!(!restored_button_display.use_hand_cursor());
+            for (field, state) in [
+                ("up", swf::ButtonState::UP),
+                ("over", swf::ButtonState::OVER),
+                ("down", swf::ButtonState::DOWN),
+                ("hit_test", swf::ButtonState::HIT_TEST),
+            ] {
+                let child_id = button_record.payload["states"][field]["node_id"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .expect("button state should have an archived child node");
+                let expected = crate::avm2::player_state::restore_object_root(&graph, child_id)
+                    .unwrap()
+                    .as_stage_object()
+                    .expect("button state node should restore as a StageObject");
+                let restored = restored_button_display
+                    .get_state_child(state)
+                    .and_then(|child| child.object2())
+                    .expect("restored SimpleButton should retain each state child");
+                assert!(crate::avm2::object::Object::ptr_eq(restored, expected));
+                let restored_display = restored.display_object();
+                let state_record = &button_record.payload["states"][field];
+                assert_eq!(
+                    restored_display.depth(),
+                    state_record["depth"].as_i64().unwrap() as i32
+                );
+                assert_eq!(
+                    restored_display.visible(),
+                    state_record["visible"].as_bool().unwrap()
+                );
+                let restored_matrix = restored_display.base().matrix();
+                let saved_matrix = state_record["matrix"].as_array().unwrap();
+                assert_eq!(restored_matrix.a, saved_matrix[0].as_f64().unwrap() as f32);
+                assert_eq!(restored_matrix.b, saved_matrix[1].as_f64().unwrap() as f32);
+                assert_eq!(restored_matrix.c, saved_matrix[2].as_f64().unwrap() as f32);
+                assert_eq!(restored_matrix.d, saved_matrix[3].as_f64().unwrap() as f32);
+                assert_eq!(
+                    restored_matrix.tx.get(),
+                    saved_matrix[4].as_i64().unwrap() as i32
+                );
+                assert_eq!(
+                    restored_matrix.ty.get(),
+                    saved_matrix[5].as_i64().unwrap() as i32
+                );
+                if state == swf::ButtonState::OVER {
+                    assert!(restored_display.parent().is_some_and(|parent| {
+                        DisplayObject::ptr_eq(parent, restored_button_display.into())
+                    }));
+                }
+            }
         });
     }
 

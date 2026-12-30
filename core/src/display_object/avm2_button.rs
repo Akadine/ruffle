@@ -414,6 +414,54 @@ impl<'gc> Avm2Button<'gc> {
     pub fn set_avm2_class(self, mc: &Mutation<'gc>, class: Avm2ClassObject<'gc>) {
         unlock!(Gc::write(mc, self.0), Avm2ButtonData, class).set(class);
     }
+
+    /// Whether this button has completed its one-time state construction and
+    /// is at a stable frame boundary suitable for a cold save-state.
+    pub(crate) fn is_restorable_state(self) -> bool {
+        !self.0.needs_frame_construction.get()
+    }
+
+    pub(crate) fn checkpoint_frame_flags(self) -> (bool, bool) {
+        (
+            self.0.skip_current_frame.get(),
+            self.0.weird_framescript_order.get(),
+        )
+    }
+
+    /// Restore the button's non-container state without running constructors,
+    /// state setters, or frame scripts.
+    pub(crate) fn restore_player_state(
+        self,
+        mc: &Mutation<'gc>,
+        stage_object: Avm2StageObject<'gc>,
+        state: ButtonState,
+        tracking: ButtonTracking,
+        enabled: bool,
+        use_hand_cursor: bool,
+        skip_current_frame: bool,
+        weird_framescript_order: bool,
+        children: [Option<DisplayObject<'gc>>; 4],
+    ) {
+        self.0.state.set(state);
+        self.0.tracking.set(tracking);
+        self.0.enabled.set(enabled);
+        self.0.use_hand_cursor.set(use_hand_cursor);
+        self.0.needs_frame_construction.set(false);
+        self.0.skip_current_frame.set(skip_current_frame);
+        self.0.weird_framescript_order.set(weird_framescript_order);
+        let write = Gc::write(mc, self.0);
+        unlock!(write, Avm2ButtonData, object).set(Some(stage_object));
+        unlock!(write, Avm2ButtonData, up_state).set(children[0]);
+        unlock!(write, Avm2ButtonData, over_state).set(children[1]);
+        unlock!(write, Avm2ButtonData, down_state).set(children[2]);
+        unlock!(write, Avm2ButtonData, hit_area).set(children[3]);
+    }
+
+    /// Rebuild parent pointers for the active state without dispatching events
+    /// or running the state's frame scripts.
+    pub(crate) fn restore_state_child_parents(self, context: &mut UpdateContext<'gc>) {
+        self.set_state(context, self.0.state.get());
+    }
 }
 
 impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
