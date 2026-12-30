@@ -353,6 +353,18 @@ pub(crate) struct DisplayTreeNodeSnapshot {
     name: Option<SnapshotString>,
     visible: bool,
     matrix: DisplayMatrixSnapshot,
+    /// Raw twip bounds for DisplayObject.scale9Grid; None is legacy state.
+    #[cfg_attr(feature = "serde", serde(default))]
+    scale9_grid: Option<[i32; 4]>,
+    /// Rectangle clipping state, stored as raw twips when active.
+    #[cfg_attr(feature = "serde", serde(default))]
+    scroll_rect: Option<[i32; 4]>,
+    /// Per-display-object sound mixer transform.
+    #[cfg_attr(feature = "serde", serde(default))]
+    sound_transform: Option<[i32; 5]>,
+    /// Prevents timeline transforms from overwriting script-set state.
+    #[cfg_attr(feature = "serde", serde(default))]
+    transformed_by_script: Option<bool>,
     movie_clip: Option<MovieClipTimelineSnapshot>,
     /// AVM1 Button visual state (Up/Over/Down), absent for other display nodes.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -787,6 +799,35 @@ fn snapshot_display_tree_impl<'gc>(
                 .map(|name| SnapshotString::from_wstr(name.as_wstr())),
             visible: display_object.visible(),
             matrix: DisplayMatrixSnapshot::from_matrix(display_object.base().matrix()),
+            scale9_grid: {
+                let grid = display_object.scaling_grid();
+                Some([
+                    grid.x_min.get(),
+                    grid.y_min.get(),
+                    grid.x_max.get(),
+                    grid.y_max.get(),
+                ])
+            },
+            scroll_rect: display_object.has_scroll_rect().then(|| {
+                let rect = display_object.next_scroll_rect();
+                [
+                    rect.x_min.get(),
+                    rect.y_min.get(),
+                    rect.x_max.get(),
+                    rect.y_max.get(),
+                ]
+            }),
+            sound_transform: {
+                let transform = display_object.base().sound_transform();
+                Some([
+                    transform.volume,
+                    transform.left_to_left,
+                    transform.left_to_right,
+                    transform.right_to_left,
+                    transform.right_to_right,
+                ])
+            },
+            transformed_by_script: Some(display_object.transformed_by_script()),
             movie_clip,
             button_state,
             edit_text,
@@ -1030,6 +1071,46 @@ fn restore_display_tree<'gc>(
         DisplayObjectBase::set_name_state(&base_write, name);
         base.set_visible_state(saved.visible);
         base.set_matrix(saved.matrix.to_matrix());
+        if let Some([x_min, y_min, x_max, y_max]) = saved.scale9_grid {
+            display_object.set_scaling_grid(swf::Rectangle {
+                x_min: swf::Twips::new(x_min),
+                y_min: swf::Twips::new(y_min),
+                x_max: swf::Twips::new(x_max),
+                y_max: swf::Twips::new(y_max),
+            });
+        }
+        if let Some([x_min, y_min, x_max, y_max]) = saved.scroll_rect {
+            display_object.set_next_scroll_rect(swf::Rectangle {
+                x_min: swf::Twips::new(x_min),
+                y_min: swf::Twips::new(y_min),
+                x_max: swf::Twips::new(x_max),
+                y_max: swf::Twips::new(y_max),
+            });
+            display_object.set_has_scroll_rect(true);
+        } else {
+            display_object.set_has_scroll_rect(false);
+        }
+        if let Some(
+            [
+                volume,
+                left_to_left,
+                left_to_right,
+                right_to_left,
+                right_to_right,
+            ],
+        ) = saved.sound_transform
+        {
+            base.set_sound_transform(crate::display_object::SoundTransform {
+                volume,
+                left_to_left,
+                left_to_right,
+                right_to_left,
+                right_to_right,
+            });
+        }
+        if let Some(transformed_by_script) = saved.transformed_by_script {
+            display_object.set_transformed_by_script(transformed_by_script);
+        }
         if let Some(timeline) = saved.movie_clip {
             let clip = display_object
                 .as_movie_clip()
@@ -4032,6 +4113,10 @@ mod player_state_snapshot_tests {
                     tx: 0,
                     ty: 0,
                 },
+                scale9_grid: None,
+                scroll_rect: None,
+                sound_transform: None,
+                transformed_by_script: None,
                 movie_clip: None,
                 button_state,
                 edit_text: None,

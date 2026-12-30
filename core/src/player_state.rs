@@ -380,6 +380,9 @@ pub struct PlayerStateArchive {
     /// Weak AVM2 orphan display-object roots retained by OrphanManager.
     #[cfg_attr(feature = "serde", serde(default))]
     pub avm2_orphan_roots: Vec<NodeId>,
+    /// AudioManager transform and buffering configuration.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub audio_manager: Option<AudioManagerSnapshot>,
     /// Parsed dynamic SWFs referenced by runtime roots such as Loader state.
     /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -400,7 +403,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 43;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 45;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -570,6 +573,27 @@ pub struct Avm2SharedObjectArchiveRecord {
     pub key: String,
     /// Graph node for the SharedObject wrapper and its data object.
     pub node_id: NodeId,
+}
+
+/// AudioManager settings that affect future sound mixing and timeline streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AudioManagerSnapshot {
+    /// Global AVM1/AVM2 channel transform.
+    pub global_transform: SoundTransformSnapshot,
+    /// Flash `SoundMixer.bufferTime` / `_soundbuftime` setting.
+    pub stream_buffer_time: i32,
+}
+
+/// Lossless integer representation of a display-object SoundTransform.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SoundTransformSnapshot {
+    pub volume: i32,
+    pub left_to_left: i32,
+    pub left_to_right: i32,
+    pub right_to_left: i32,
+    pub right_to_right: i32,
 }
 
 /// Anchor used by a structural display-object path.
@@ -966,6 +990,7 @@ impl PlayerStateArchive {
             avm1_shared_objects: Vec::new(),
             avm2_shared_objects: Vec::new(),
             avm2_orphan_roots: Vec::new(),
+            audio_manager: None,
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             loader_infos: Vec::new(),
@@ -1017,6 +1042,8 @@ impl PlayerStateArchive {
                     | 40
                     | 41
                     | 42
+                    | 43
+                    | 44
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -2001,6 +2028,9 @@ mod tests {
             let mut schema27 = archive.clone();
             schema27.version = 27;
             assert!(schema27.validate().is_ok());
+            let mut schema44 = archive.clone();
+            schema44.version = 44;
+            assert!(schema44.validate().is_ok());
         });
     }
 

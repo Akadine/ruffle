@@ -53,10 +53,10 @@ use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
 use crate::player_state::{
-    Avm1SharedObjectArchiveRecord, Avm2SharedObjectArchiveRecord, NodeId,
+    AudioManagerSnapshot, Avm1SharedObjectArchiveRecord, Avm2SharedObjectArchiveRecord, NodeId,
     PLAYER_STATE_HEADER_VERSION, PlayerStateArchive, PlayerStateGraphBuilder, PlayerStateHeader,
     PlayerStateHeaderError, PlayerStateOperationError, PlayerStateRestoreError,
-    restore_player_state_graph,
+    SoundTransformSnapshot, restore_player_state_graph,
 };
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
@@ -2722,6 +2722,17 @@ impl Player {
             archive.avm1_shared_objects = avm1_shared_objects;
             archive.avm2_shared_objects = avm2_shared_object_records;
             archive.avm2_orphan_roots = avm2_orphan_roots;
+            let global_transform = context.audio_manager.global_sound_transform();
+            archive.audio_manager = Some(AudioManagerSnapshot {
+                global_transform: SoundTransformSnapshot {
+                    volume: global_transform.volume,
+                    left_to_left: global_transform.left_to_left,
+                    left_to_right: global_transform.left_to_right,
+                    right_to_left: global_transform.right_to_left,
+                    right_to_right: global_transform.right_to_right,
+                },
+                stream_buffer_time: context.audio_manager.stream_buffer_time(),
+            });
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
             let mouse_data = crate::player_state::MouseDataSnapshot::capture(context.mouse_data);
@@ -3811,12 +3822,28 @@ impl Player {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         if let Some(mouse_data) = &archive.mouse_data
-            && !self.mutate_with_update_context(|context| mouse_data.can_restore_in(context))
+            && (!mouse_data.is_valid()
+                || (self.mutate_with_update_context(|context| {
+                    context
+                        .stage
+                        .root_clip()
+                        .and_then(DisplayObject::as_movie_clip)
+                        .is_some_and(|root| root.iter_render_list().next().is_some())
+                }) && !self
+                    .mutate_with_update_context(|context| mouse_data.can_restore_in(context))))
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         if let Some(drag_object) = &archive.drag_object
-            && !self.mutate_with_update_context(|context| drag_object.can_restore_in(context))
+            && (!drag_object.is_valid()
+                || (self.mutate_with_update_context(|context| {
+                    context
+                        .stage
+                        .root_clip()
+                        .and_then(DisplayObject::as_movie_clip)
+                        .is_some_and(|root| root.iter_render_list().next().is_some())
+                }) && !self
+                    .mutate_with_update_context(|context| drag_object.can_restore_in(context))))
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
@@ -4080,9 +4107,35 @@ impl Player {
                     let movie_id = payload["movie_data"]
                         .as_u64()
                         .and_then(|id| usize::try_from(id).ok());
+                    let class_descriptor_valid = match payload["class"]["kind"].as_str() {
+                        Some("builtin") => payload["class"]["node_id"].is_null(),
+                        Some("abc") => {
+                            let class_node = payload["class"]["node_id"]
+                                .as_u64()
+                                .and_then(|id| u32::try_from(id).ok())
+                                .and_then(NodeId::from_u32);
+                            payload["class"]["unit_id"]
+                                .as_u64()
+                                .and_then(|id| u32::try_from(id).ok())
+                                .is_some()
+                                && payload["class"]["class_index"]
+                                    .as_u64()
+                                    .and_then(|id| u32::try_from(id).ok())
+                                    .is_some()
+                                && class_node.is_some_and(|class_node| {
+                                    node.strong_refs.first() == Some(&class_node)
+                                        && archive.nodes.iter().any(|candidate| {
+                                            candidate.id == class_node
+                                                && candidate.type_tag
+                                                    == "ruffle.avm2.class_object.v1"
+                                        })
+                                })
+                        }
+                        _ => false,
+                    };
                     if archive.version < 28
                         || movie_id.is_none_or(|id| id >= archive.swf_movies.len())
-                        || payload["class"]["kind"] != "builtin"
+                        || !class_descriptor_valid
                         || !crate::avm2::player_state::validate_simple_button_stage_object_edges(
                             payload,
                             &node.strong_refs,
@@ -5032,6 +5085,20 @@ impl Player {
                     context
                         .orphan_manager
                         .add_orphan_obj(stage_object.display_object());
+                }
+                if let Some(audio_manager) = archive_for_restore.audio_manager {
+                    context.audio_manager.set_global_sound_transform(
+                        crate::display_object::SoundTransform {
+                            volume: audio_manager.global_transform.volume,
+                            left_to_left: audio_manager.global_transform.left_to_left,
+                            left_to_right: audio_manager.global_transform.left_to_right,
+                            right_to_left: audio_manager.global_transform.right_to_left,
+                            right_to_right: audio_manager.global_transform.right_to_right,
+                        },
+                    );
+                    context
+                        .audio_manager
+                        .set_stream_buffer_time(audio_manager.stream_buffer_time);
                 }
                 rebind_restored_text_field_variables(context);
                 if let Some(timers) = &archive_for_restore.timers {
@@ -8048,6 +8115,16 @@ mod player_state_tests {
                 .iter()
                 .find(|node| node.id == root_node)
                 .expect("archive should contain its SimpleButton root");
+            let state_child_kinds = ["up", "over", "down", "hit_test"]
+                .into_iter()
+                .filter_map(|field| button_record.payload["states"][field]["display_kind"].as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                state_child_kinds
+                    .iter()
+                    .any(|kind| matches!(*kind, "graphic" | "morph_shape")),
+                "button fixture should exercise shape-backed state children: {state_child_kinds:?}"
+            );
             assert!(
                 crate::avm2::player_state::validate_simple_button_stage_object_edges(
                     &button_record.payload,
@@ -8447,6 +8524,92 @@ mod player_state_tests {
             button.is_restorable_state()
         });
         assert!(restored_button_checks_pass);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_cold_restores_custom_simple_button_subclass() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/simplebutton_symbolclass/test.swf");
+        let swf_hash = "d".repeat(64);
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let button = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .unwrap()
+                .iter_render_list()
+                .find_map(|child| child.as_avm2_button())
+                .expect("SymbolClass fixture should place its custom SimpleButton");
+            let stage_object = button.object2().unwrap();
+            let class = stage_object.base().instance_class();
+            assert!(
+                class.has_class_in_chain(
+                    context.avm2.classes().simplebutton.inner_class_definition()
+                )
+            );
+            assert_ne!(
+                class,
+                context.avm2.classes().simplebutton.inner_class_definition()
+            );
+        });
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let button_record = archive
+            .nodes
+            .iter()
+            .find(|node| node.type_tag == "ruffle.avm2.simple_button_stage_object.v1")
+            .expect("archive should contain its custom SimpleButton");
+        assert_eq!(button_record.payload["class"]["kind"], "abc");
+        assert_eq!(
+            button_record.strong_refs.first().copied(),
+            button_record.payload["class"]["node_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+        );
+        let mut malformed_class = archive.clone();
+        let malformed_button = malformed_class
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.simple_button_stage_object.v1")
+            .unwrap();
+        malformed_button.payload["class"]["node_id"] = serde_json::json!(u32::MAX);
+        assert!(
+            !crate::avm2::player_state::validate_simple_button_stage_object_edges(
+                &malformed_button.payload,
+                &malformed_button.strong_refs,
+                &malformed_button.weak_refs,
+            )
+        );
+        for field in ["up", "over", "down", "hit_test"] {
+            let child_id = button_record.payload["states"][field]["node_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .unwrap_or_else(|| panic!("custom button should archive its {field} child"));
+            assert!(archive.nodes.iter().any(|node| node.id == child_id));
+        }
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
     }
 
     #[cfg(feature = "serde")]
@@ -13540,6 +13703,137 @@ mod player_state_tests {
         });
 
         assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_audio_manager_configuration() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "f".repeat(64);
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            context.audio_manager.set_global_sound_transform(
+                crate::display_object::SoundTransform {
+                    volume: 73,
+                    left_to_left: 91,
+                    left_to_right: -12,
+                    right_to_left: 8,
+                    right_to_right: 84,
+                },
+            );
+            context.audio_manager.set_stream_buffer_time(23);
+        });
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(
+            archive.version,
+            crate::player_state::PLAYER_STATE_ARCHIVE_VERSION
+        );
+        assert_eq!(
+            archive.header.version,
+            crate::player_state::PLAYER_STATE_HEADER_VERSION
+        );
+        assert_eq!(
+            archive.format,
+            crate::player_state::PLAYER_STATE_ARCHIVE_FORMAT
+        );
+        assert!(archive.audio_manager.is_some());
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_matches = restored.mutate_with_update_context(|context| {
+            *context.audio_manager.global_sound_transform()
+                == crate::display_object::SoundTransform {
+                    volume: 73,
+                    left_to_left: 91,
+                    left_to_right: -12,
+                    right_to_left: 8,
+                    right_to_right: 84,
+                }
+                && context.audio_manager.stream_buffer_time() == 23
+        });
+        assert!(restored_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_scale9_grid_and_script_transform_flag() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "e".repeat(64);
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .build()
+        };
+        let grid = swf::Rectangle {
+            x_min: swf::Twips::new(-31),
+            y_min: swf::Twips::new(47),
+            x_max: swf::Twips::new(911),
+            y_max: swf::Twips::new(1207),
+        };
+        let object_sound_transform = crate::display_object::SoundTransform {
+            volume: 64,
+            left_to_left: 83,
+            left_to_right: -6,
+            right_to_left: 11,
+            right_to_right: 92,
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip().unwrap();
+            root.set_scaling_grid(grid);
+            root.set_next_scroll_rect(grid);
+            root.set_has_scroll_rect(true);
+            root.base().set_sound_transform(object_sound_transform);
+            root.set_transformed_by_script(true);
+        });
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_matches = restored.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip().unwrap();
+            root.scaling_grid() == grid
+                && root.has_scroll_rect()
+                && root.next_scroll_rect() == grid
+                && root.base().sound_transform() == object_sound_transform
+                && root.transformed_by_script()
+        });
+        assert!(restored_matches);
     }
 
     #[test]
