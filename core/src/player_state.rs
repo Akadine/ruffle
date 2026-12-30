@@ -775,6 +775,18 @@ impl PlayerStateArchive {
                 return Err(PlayerStateArchiveError::InvalidNodeTypeTag);
             }
         }
+        let node_types = self
+            .nodes
+            .iter()
+            .map(|node| (node.id, node.type_tag.as_str()))
+            .collect::<HashMap<_, _>>();
+        if self
+            .avm1_runtime
+            .as_ref()
+            .is_some_and(|runtime| !runtime.validate_root_node_types(&node_types))
+        {
+            return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+        }
         if self.root_nodes.is_empty() && !(self.avm1_runtime.is_some() && self.nodes.is_empty()) {
             return Err(PlayerStateArchiveError::MissingRoot);
         }
@@ -845,11 +857,6 @@ impl PlayerStateArchive {
             return Err(PlayerStateArchiveError::InvalidSwfMovieData);
         }
         if let Some(timers) = &self.timers {
-            let node_types = self
-                .nodes
-                .iter()
-                .map(|node| (node.id, node.type_tag.as_str()))
-                .collect::<HashMap<_, _>>();
             if !timers.validate_archive_edges(&node_types) {
                 return Err(PlayerStateArchiveError::InvalidSwfMovieData);
             }

@@ -4025,6 +4025,11 @@ impl Player {
                                     && callback.display_path.as_ref().is_some_and(|path| {
                                         path.anchor
                                             == crate::player_state::DisplayObjectPathAnchor::DetachedRoot
+                                            && path.segments.len() == 1
+                                            && path.segments[0].kind
+                                                == crate::player_state::DisplayObjectPathKind::MovieClip
+                                            && path.segments[0].depth == 0
+                                            && path.segments[0].name.is_none()
                                     })
                             })
                     }
@@ -8885,6 +8890,80 @@ mod player_state_tests {
                     .current_frame(),
             )
         });
+        let mut invalid_callback_path_archive = archive.clone();
+        invalid_callback_path_archive.loader_callbacks[0]
+            .display_path
+            .as_mut()
+            .unwrap()
+            .segments
+            .push(crate::player_state::DisplayObjectPathSegment {
+                depth: 1,
+                name: None,
+                kind: crate::player_state::DisplayObjectPathKind::MovieClip,
+            });
+        assert!(matches!(
+            malformed_target
+                .restore_runtime_archive(&invalid_callback_path_archive, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let after_callback_path_failure = malformed_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        assert_eq!(after_callback_path_failure, before_failure);
+
+        let mut invalid_avm1_root_archive = archive.clone();
+        let avm1_root = invalid_avm1_root_archive
+            .avm1_runtime
+            .as_ref()
+            .unwrap()
+            .root_node_ids()
+            .next()
+            .unwrap();
+        invalid_avm1_root_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == avm1_root)
+            .unwrap()
+            .type_tag = "ruffle.avm2.date_object.v1".to_owned();
+        assert!(matches!(
+            malformed_target.restore_runtime_archive(&invalid_avm1_root_archive, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Archive(
+                crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData
+            ))
+        ));
+        let after_avm1_root_failure = malformed_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        assert_eq!(after_avm1_root_failure, before_failure);
+
         let mut invalid_loader_domain_archive = archive.clone();
         invalid_loader_domain_archive.movie_loaders[0].movie_domain_id = Some(u32::MAX);
         assert!(invalid_loader_domain_archive.validate().is_err());

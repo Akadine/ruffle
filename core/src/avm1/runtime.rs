@@ -1043,6 +1043,16 @@ impl Avm1RuntimeSnapshot {
             )
     }
 
+    /// Ensure every archived AVM1 runtime root resolves to an AVM1-owned node
+    /// shell. Missing IDs are left to the archive's dangling-edge validation.
+    pub(crate) fn validate_root_node_types(&self, node_types: &HashMap<NodeId, &str>) -> bool {
+        self.root_node_ids().all(|id| {
+            node_types
+                .get(&id)
+                .is_none_or(|tag| tag.starts_with("avm1."))
+        })
+    }
+
     /// Restore these values after all referenced graph shells have been allocated.
     pub(crate) fn restore_into<'gc>(
         &self,
