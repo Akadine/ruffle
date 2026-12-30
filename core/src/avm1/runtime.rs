@@ -3363,3 +3363,68 @@ pub fn skip_actions(reader: &mut Reader<'_>, num_actions_to_skip: u8) {
         }
     }
 }
+
+#[cfg(test)]
+mod player_state_snapshot_tests {
+    use super::*;
+
+    fn make_snapshot(button_state: Option<u8>) -> Avm1RuntimeSnapshot {
+        Avm1RuntimeSnapshot {
+            stack: Vec::new(),
+            registers: Vec::new(),
+            constant_pool: Vec::new(),
+            global_case_sensitive: Vec::new(),
+            global_case_insensitive: Vec::new(),
+            display_tree: vec![DisplayTreeNodeSnapshot {
+                path: Vec::new(),
+                character_id: "0".to_owned(),
+                depth: "0".to_owned(),
+                avm1_object: None,
+                pending_removal: false,
+                name: None,
+                visible: true,
+                matrix: DisplayMatrixSnapshot {
+                    a: 1.0_f32.to_bits(),
+                    b: 0.0_f32.to_bits(),
+                    c: 0.0_f32.to_bits(),
+                    d: 1.0_f32.to_bits(),
+                    tx: 0,
+                    ty: 0,
+                },
+                movie_clip: None,
+                button_state,
+            }],
+            clip_exec_paths: Vec::new(),
+            clip_exec_entries: Vec::new(),
+            action_queue: Vec::new(),
+            function_object_ids: Vec::new(),
+            external_callable_bindings: Vec::new(),
+            native_callable_aliases: Vec::new(),
+            halted: false,
+            max_recursion_depth: 255,
+            has_mouse_listener: false,
+            use_new_invalid_bounds_value: false,
+        }
+    }
+
+    #[test]
+    fn display_tree_button_state_round_trips_and_rejects_invalid_codes() {
+        let snapshot = make_snapshot(Some(2));
+        let encoded = serde_json::to_value(&snapshot).unwrap();
+        let decoded: Avm1RuntimeSnapshot = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.display_tree[0].button_state, Some(2));
+        assert!(decoded.validate_display_path_dependencies());
+
+        let invalid = make_snapshot(Some(3));
+        assert!(!invalid.validate_display_path_dependencies());
+
+        let mut legacy = serde_json::to_value(make_snapshot(None)).unwrap();
+        legacy["display_tree"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("button_state");
+        let legacy: Avm1RuntimeSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.display_tree[0].button_state, None);
+        assert!(legacy.validate_display_path_dependencies());
+    }
+}
