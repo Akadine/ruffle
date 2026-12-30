@@ -22,11 +22,11 @@ pub struct SharedObject {
 }
 
 impl SharedObject {
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         self.name.clone().unwrap_or_default()
     }
 
-    fn set_name(&mut self, name: String) {
+    pub(crate) fn set_name(&mut self, name: String) {
         self.name = Some(name);
     }
 }

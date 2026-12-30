@@ -53,9 +53,9 @@ use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
 use crate::player_state::{
-    NodeId, PLAYER_STATE_HEADER_VERSION, PlayerStateArchive, PlayerStateGraphBuilder,
-    PlayerStateHeader, PlayerStateHeaderError, PlayerStateOperationError, PlayerStateRestoreError,
-    restore_player_state_graph,
+    Avm1SharedObjectArchiveRecord, NodeId, PLAYER_STATE_HEADER_VERSION, PlayerStateArchive,
+    PlayerStateGraphBuilder, PlayerStateHeader, PlayerStateHeaderError, PlayerStateOperationError,
+    PlayerStateRestoreError, restore_player_state_graph,
 };
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
@@ -2623,6 +2623,17 @@ impl Player {
             for id in avm1_runtime.root_node_ids() {
                 graph.add_root(id);
             }
+            let mut shared_objects = context.avm1_shared_objects.iter().collect::<Vec<_>>();
+            shared_objects.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let mut avm1_shared_objects = Vec::with_capacity(shared_objects.len());
+            for (key, object) in shared_objects {
+                let node_id = object.snapshot_node(context.gc_context, &mut graph)?;
+                graph.add_root(node_id);
+                avm1_shared_objects.push(Avm1SharedObjectArchiveRecord {
+                    key: key.clone(),
+                    node_id,
+                });
+            }
             for global_id in crate::avm2::player_state::snapshot_loaded_script_globals(
                 context, &mut graph, &header,
             )? {
@@ -2659,6 +2670,7 @@ impl Player {
             avm1_runtime.refresh_native_callable_aliases(&graph)?;
             graph.set_avm1_runtime(avm1_runtime);
             let mut archive = graph.finish()?;
+            archive.avm1_shared_objects = avm1_shared_objects;
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
             let mouse_data = crate::player_state::MouseDataSnapshot::capture(context.mouse_data);
@@ -3732,6 +3744,7 @@ impl Player {
             !context.load_manager.loader_handles().is_empty()
                 || !context.post_frame_callbacks.is_empty()
                 || context.drag_object.is_some()
+                || !context.avm1_shared_objects.is_empty()
         });
         if has_existing_unsupported_runtime {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
@@ -4929,6 +4942,17 @@ impl Player {
                     .as_ref()
                     .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
                     .restore_into(context, &graph)?;
+                for shared_object in &archive_for_restore.avm1_shared_objects {
+                    let object = Object::from_snapshot_node(&graph, shared_object.node_id)?;
+                    if !matches!(object.native(), crate::avm1::NativeObject::SharedObject(_)) {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    }
+                    context
+                        .avm1_shared_objects
+                        .insert(shared_object.key.clone(), object);
+                }
                 rebind_restored_text_field_variables(context);
                 if let Some(timers) = &archive_for_restore.timers {
                     crate::timer::restore_timers(context, timers, &graph)?;
@@ -13161,6 +13185,116 @@ mod player_state_tests {
                     .unwrap()
                     .get_snapshot_property(AvmString::new_utf8(mc, property_name)),
                 Some(Value::Number(43.25))
+            )
+        });
+        assert!(restored_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_avm1_shared_object_registry() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "e".repeat(64);
+        let key = "localhost/test.swf/checkpoint";
+        let marker = "pendingSharedObjectValue";
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let data = Object::new(&context.strings, None::<Value<'_>>);
+            data.define_value(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "checkpoint"),
+                Value::String(AvmString::new_utf8(context.gc_context, marker)),
+                Attribute::empty(),
+            );
+            let shared_object = Object::new(&context.strings, None::<Value<'_>>);
+            shared_object.set_native(
+                context.gc_context,
+                crate::avm1::NativeObject::SharedObject(Gc::new(
+                    context.gc_context,
+                    std::cell::RefCell::new(Default::default()),
+                )),
+            );
+            if let crate::avm1::NativeObject::SharedObject(native) = shared_object.native() {
+                native.borrow_mut().set_name(key.to_string());
+            }
+            shared_object.define_value(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "data"),
+                Value::Object(data),
+                Attribute::DONT_DELETE,
+            );
+            context
+                .avm1_shared_objects
+                .insert(key.to_string(), shared_object);
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.avm1_shared_objects.len(), 1);
+        assert_eq!(archive.avm1_shared_objects[0].key, key);
+        let shared_node = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["native"] == "shared_object")
+            .expect("archive should preserve the SharedObject native wrapper");
+        assert_eq!(shared_node.payload["native_value"]["name"], key);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let mut invalid_shared_object = serde_json::to_value(&archive).unwrap();
+        invalid_shared_object["avm1_shared_objects"][0]["node_id"] = serde_json::json!(u32::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&invalid_shared_object).unwrap())
+                .is_err()
+        );
+        let mut mismatched_shared_object_key = serde_json::to_value(&archive).unwrap();
+        mismatched_shared_object_key["avm1_shared_objects"][0]["key"] =
+            serde_json::json!("localhost/test.swf/other");
+        assert!(
+            PlayerStateArchive::from_json(
+                &serde_json::to_vec(&mismatched_shared_object_key).unwrap()
+            )
+            .is_err()
+        );
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_matches = restored.mutate_with_update_context(|context| {
+            let Some(object) = context.avm1_shared_objects.get(key).copied() else {
+                return false;
+            };
+            if !matches!(object.native(), crate::avm1::NativeObject::SharedObject(_)) {
+                return false;
+            }
+            let Some(Value::Object(data)) =
+                object.get_snapshot_property(AvmString::new_utf8(context.gc_context, "data"))
+            else {
+                return false;
+            };
+            matches!(
+                data.get_snapshot_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "checkpoint",
+                )),
+                Some(Value::String(value)) if value.to_utf8_lossy() == marker
             )
         });
         assert!(restored_matches);

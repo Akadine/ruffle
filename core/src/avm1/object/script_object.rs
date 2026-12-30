@@ -20,7 +20,7 @@ use gc_arena::lock::RefLock;
 use gc_arena::{Collect, DynamicRoot, DynamicRootSet, Gc, GcWeak, Mutation, Rootable};
 use ruffle_macros::istr;
 use serde_json::json;
-use std::cell::{Cell, Ref};
+use std::cell::{Cell, Ref, RefCell};
 
 use super::super_object::SuperObject;
 
@@ -326,6 +326,13 @@ impl<'gc> Object<'gc> {
                     true,
                     None,
                     json!({"bits":value.snapshot_bits()}),
+                ),
+                NativeObject::SharedObject(shared_object) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "shared_object",
+                    true,
+                    None,
+                    json!({"name":shared_object.borrow().name()}),
                 ),
                 NativeObject::MovieClip(clip) => (
                     DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
@@ -1725,6 +1732,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("shared_object") if payload["native_value"]["name"].as_str().is_some() => {
+                NativeObject::None
+            }
             Some("string")
                 if SnapshotString::from_json_value(&payload["native_value"])
                     .and_then(|value| value.to_wstring())
@@ -1796,6 +1806,18 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 mc,
                 &record.payload["native_value"],
             )?)),
+            Some("shared_object") => {
+                let name = record.payload["native_value"]["name"]
+                    .as_str()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let mut shared_object =
+                    crate::avm1::globals::shared_object::SharedObject::default();
+                shared_object.set_name(name.to_string());
+                Some(NativeObject::SharedObject(Gc::new(
+                    mc,
+                    RefCell::new(shared_object),
+                )))
+            }
             _ if record.payload["native_value"].is_null() => None,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };

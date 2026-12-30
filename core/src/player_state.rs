@@ -371,6 +371,9 @@ pub struct PlayerStateArchive {
     /// Active AVM1 drag target and pointer/constraint state.
     #[cfg_attr(feature = "serde", serde(default))]
     pub drag_object: Option<DragObjectSnapshot>,
+    /// AVM1 SharedObject cache entries and their graph roots.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avm1_shared_objects: Vec<Avm1SharedObjectArchiveRecord>,
     /// Parsed dynamic SWFs referenced by runtime roots such as Loader state.
     /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -391,7 +394,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 40;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 41;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -541,6 +544,16 @@ pub struct LoaderCallbackArchiveRecord {
     /// Stable structural identity for callback data until display nodes have IDs.
     #[cfg_attr(feature = "serde", serde(default))]
     pub display_path: Option<DisplayObjectPathSnapshot>,
+}
+
+/// One AVM1 `SharedObject` retained in the Player's getLocal identity cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Avm1SharedObjectArchiveRecord {
+    /// Storage key used by `SharedObject.getLocal`.
+    pub key: String,
+    /// Graph node for the AVM1 SharedObject wrapper and its `data` object.
+    pub node_id: NodeId,
 }
 
 /// Anchor used by a structural display-object path.
@@ -934,6 +947,7 @@ impl PlayerStateArchive {
             input: None,
             mouse_data: None,
             drag_object: None,
+            avm1_shared_objects: Vec::new(),
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             loader_infos: Vec::new(),
@@ -982,6 +996,7 @@ impl PlayerStateArchive {
                     | 37
                     | 38
                     | 39
+                    | 40
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1013,6 +1028,21 @@ impl PlayerStateArchive {
             .as_ref()
             .is_some_and(|drag_object| !drag_object.is_valid())
         {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        let mut shared_object_keys = std::collections::HashSet::new();
+        if self.avm1_shared_objects.iter().any(|shared_object| {
+            shared_object.key.is_empty()
+                || !shared_object_keys.insert(shared_object.key.as_str())
+                || !self.root_nodes.contains(&shared_object.node_id)
+                || !self.nodes.iter().any(|node| {
+                    node.id == shared_object.node_id
+                        && node.type_tag == crate::avm1::OBJECT_SNAPSHOT_TYPE_TAG
+                        && node.payload["native"] == "shared_object"
+                        && node.payload["native_value"]["name"].as_str()
+                            == Some(shared_object.key.as_str())
+                })
+        }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
 
