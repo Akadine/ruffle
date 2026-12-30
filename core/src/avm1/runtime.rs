@@ -1275,11 +1275,14 @@ impl Avm1RuntimeSnapshot {
     /// Validate detached subtree character references against the movie that
     /// owns each saved parent. Existing target Loaders supply their loaded
     /// movie; newly materialized ordinary clips inherit their parent's movie.
+    /// An absent nested LoaderDisplay can switch ownership only through one
+    /// exact, strongly reachable detached-root path in the archive.
     pub(crate) fn preflight_detached_clip_exec_character_templates<'gc>(
         &self,
         stage: DisplayObject<'gc>,
         mut target_clip_exec_list: Option<MovieClip<'gc>>,
         node_types: &HashMap<NodeId, &str>,
+        archived_detached_loader_movies: &[(DisplayObjectPathSnapshot, usize)],
         mut archived_movie_for_root: impl FnMut(CharacterId) -> Option<usize>,
         mut has_character: impl FnMut(DetachedCharacterMovie<'gc>, CharacterId, &'static str) -> bool,
     ) -> bool {
@@ -1325,6 +1328,49 @@ impl Avm1RuntimeSnapshot {
                 None if node.movie_clip.is_some() => Some("movie_clip"),
                 None => Some("any"),
             }
+        }
+
+        fn detached_loader_path_matches(
+            display_tree: &[DisplayTreeNodeSnapshot],
+            loader_path: &DisplayObjectPathSnapshot,
+            loader_node_path: &[u32],
+            node_types: &HashMap<NodeId, &str>,
+        ) -> bool {
+            if loader_path.anchor != DisplayObjectPathAnchor::DetachedRoot
+                || loader_path.segments.len() != loader_node_path.len() + 1
+                || loader_path
+                    .segments
+                    .last()
+                    .is_none_or(|segment| segment.kind != DisplayObjectPathKind::LoaderDisplay)
+            {
+                return false;
+            }
+            loader_path
+                .segments
+                .iter()
+                .enumerate()
+                .all(|(index, segment)| {
+                    let path = &loader_node_path[..index];
+                    let Some(saved) = display_tree.iter().find(|node| node.path == path) else {
+                        return false;
+                    };
+                    let has_children = display_tree.iter().any(|child| {
+                        child.path.len() == saved.path.len() + 1
+                            && child.path[..saved.path.len()] == saved.path
+                    });
+                    let kind_matches = match character_kind(saved, node_types) {
+                        Some("movie_clip") => segment.kind == DisplayObjectPathKind::MovieClip,
+                        Some("button") => segment.kind == DisplayObjectPathKind::Button,
+                        Some("edit_text") => segment.kind == DisplayObjectPathKind::Text,
+                        Some("any") if saved.character_id == "0" && has_children => {
+                            segment.kind == DisplayObjectPathKind::LoaderDisplay
+                        }
+                        _ => false,
+                    };
+                    kind_matches
+                        && saved.depth.parse::<i32>().ok() == Some(segment.depth)
+                        && saved.name == segment.name
+                })
         }
 
         let mut used_target_clips = Vec::new();
@@ -1410,9 +1456,6 @@ impl Avm1RuntimeSnapshot {
                             })
                         })
                     });
-                let child_movie = target_child.map_or(parent_movie, |child| {
-                    DetachedCharacterMovie::Target(child.movie())
-                });
                 let Some(kind) = character_kind(node, node_types) else {
                     return false;
                 };
@@ -1426,20 +1469,59 @@ impl Avm1RuntimeSnapshot {
                     "any" => true,
                     _ => false,
                 });
+                let has_children = display_tree.iter().any(|child| {
+                    child.path.len() == node.path.len() + 1
+                        && child.path[..node.path.len()] == node.path
+                });
+                let child_movie = if let Some(child) = target_child {
+                    DetachedCharacterMovie::Target(child.movie())
+                } else if character_id == 0 && kind == "any" && has_children {
+                    let nested_loader_movies = archived_detached_loader_movies
+                        .iter()
+                        .filter(|(path, _)| {
+                            if !detached_loader_path_matches(
+                                display_tree,
+                                path,
+                                &node.path,
+                                node_types,
+                            ) {
+                                return false;
+                            }
+                            self.clip_exec_entries
+                                .iter()
+                                .filter_map(|entry| match entry {
+                                    ClipExecEntrySnapshot::DetachedClip { display_tree } => {
+                                        Some(display_tree)
+                                    }
+                                    _ => None,
+                                })
+                                .filter(|other_tree| {
+                                    other_tree.iter().any(|candidate| {
+                                        detached_loader_path_matches(
+                                            other_tree,
+                                            path,
+                                            &candidate.path,
+                                            node_types,
+                                        )
+                                    })
+                                })
+                                .count()
+                                == 1
+                        })
+                        .map(|(_, movie_id)| *movie_id)
+                        .collect::<Vec<_>>();
+                    let [movie_id] = nested_loader_movies.as_slice() else {
+                        return false;
+                    };
+                    DetachedCharacterMovie::ArchivedLoadBytes(*movie_id)
+                } else {
+                    parent_movie
+                };
                 if !target_kind_matches
                     || (character_id != 0
                         && target_child.is_none()
                         && !has_character(parent_movie, character_id, kind))
                 {
-                    return false;
-                }
-                let has_children = display_tree.iter().any(|child| {
-                    child.path.len() == node.path.len() + 1
-                        && child.path[..node.path.len()] == node.path
-                });
-                if character_id == 0 && kind == "any" && has_children && target_child.is_none() {
-                    // A detached LoaderDisplay's loaded movie cannot be inferred
-                    // from its zero ID when the target has no matching instance.
                     return false;
                 }
                 owners.insert(node.path.clone(), (child_movie, target_child));

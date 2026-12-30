@@ -2907,6 +2907,7 @@ impl Player {
                     }
                 }
                 let mut archived_loader_movie_ids = FnvHashSet::default();
+                let mut archived_detached_loader_movies = Vec::new();
                 for node in archive.nodes.iter().filter(|node| {
                     node.type_tag == "ruffle.avm2.loader_stage_object.v1"
                         && node.payload["has_load_bytes_content"].as_bool() == Some(true)
@@ -2918,6 +2919,17 @@ impl Player {
                         .filter(|id| *id < archive.swf_movies.len())
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
                     archived_loader_movie_ids.insert(movie_id);
+                    if node.payload["content_root_state"]["kind"] == "movie_clip"
+                        && let Some(path) =
+                            crate::player_state::DisplayObjectPathSnapshot::from_json_value(
+                                &node.payload["display_path"],
+                            )
+                    {
+                        if path.anchor == crate::player_state::DisplayObjectPathAnchor::DetachedRoot
+                        {
+                            archived_detached_loader_movies.push((path, movie_id));
+                        }
+                    }
                 }
                 for movie_id in archived_loader_movie_ids.iter().copied() {
                     if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -2976,6 +2988,7 @@ impl Player {
                     DisplayObject::Stage(context.stage),
                     context.avm1.clip_exec_list_head(),
                     &node_types,
+                    &archived_detached_loader_movies,
                     |character_id| {
                         let target_has_character = context
                             .library
@@ -5979,12 +5992,13 @@ mod player_state_tests {
         let mut detached_root = detached_runtime["display_tree"]
             .as_array()
             .and_then(|nodes| {
-                nodes
-                    .iter()
-                    .find(|node| node["path"].as_array().is_some_and(Vec::is_empty))
+                nodes.iter().find(|node| {
+                    node["path"].as_array().is_some_and(|path| !path.is_empty())
+                        && !node["movie_clip"].is_null()
+                })
             })
             .cloned()
-            .expect("AVM1 runtime archive should have a display-tree root");
+            .expect("AVM1 runtime archive should have a MovieClip display child");
         detached_root["path"] = serde_json::json!([]);
         detached_root["character_id"] = serde_json::json!(detached_loadbytes_character.to_string());
         detached_root["depth"] = serde_json::json!("4242");
@@ -6091,6 +6105,253 @@ mod player_state_tests {
             )
         });
         assert_eq!(detached_loadbytes_after, detached_loadbytes_before);
+
+        let mut nested_loadbytes_swf = Vec::new();
+        swf::write::write_swf(
+            &swf::Header::default_with_swf_version(10),
+            &[
+                swf::Tag::DefineSprite(swf::Sprite {
+                    id: 60_001,
+                    num_frames: 1,
+                    tags: vec![swf::Tag::ShowFrame],
+                }),
+                swf::Tag::ShowFrame,
+            ],
+            &mut nested_loadbytes_swf,
+        )
+        .unwrap();
+        let mut nested_loader_json = serde_json::to_value(&detached_loadbytes_archive).unwrap();
+        nested_loader_json["avm1_runtime"]["clip_exec_entries"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let nested_movie_data = nested_loader_json["swf_movies"].as_array().unwrap().len();
+        let mut nested_movie_record = nested_loader_json["swf_movies"][0].clone();
+        nested_movie_record["swf_data"] = serde_json::json!(nested_loadbytes_swf);
+        nested_loader_json["swf_movies"]
+            .as_array_mut()
+            .unwrap()
+            .push(nested_movie_record);
+        let nested_loader_node_id = next_node_id + 1;
+        let nested_loader_node = {
+            let nodes = nested_loader_json["nodes"].as_array_mut().unwrap();
+            let mut node = nodes
+                .iter()
+                .find(|node| {
+                    node["type_tag"] == "ruffle.avm2.loader_stage_object.v1"
+                        && node["payload"]["has_load_bytes_content"] == true
+                })
+                .cloned()
+                .expect("archive should have a LoadBytes Loader node to model the nested one");
+            node["id"] = serde_json::json!(nested_loader_node_id);
+            node["payload"]["movie_data"] = serde_json::json!(nested_movie_data);
+            node["payload"]["display_path"] = serde_json::json!({
+                "anchor": "detached_root",
+                "segments": [
+                    {"depth": 4242, "name": null, "kind": "movie_clip"},
+                    {"depth": 4243, "name": null, "kind": "loader_display"}
+                ]
+            });
+            node["payload"]["content_root_state"] = serde_json::json!({
+                "kind": "movie_clip",
+                "current_frame": 1,
+                "playing": false,
+                "tag_stream_position": 0,
+                "child_count": 0,
+                "children": []
+            });
+            let loader_info = node["payload"]["loader_info"].clone();
+            node["strong_refs"] = serde_json::json!([loader_info]);
+            nodes.push(node.clone());
+            node
+        };
+        nested_loader_json["root_nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(nested_loader_node_id));
+        let nested_runtime = &mut nested_loader_json["avm1_runtime"];
+        let mut nested_root = nested_runtime["display_tree"]
+            .as_array()
+            .and_then(|nodes| {
+                nodes.iter().find(|node| {
+                    node["path"].as_array().is_some_and(|path| !path.is_empty())
+                        && !node["movie_clip"].is_null()
+                })
+            })
+            .cloned()
+            .expect("AVM1 runtime archive should have a MovieClip display child");
+        nested_root["path"] = serde_json::json!([]);
+        nested_root["character_id"] = serde_json::json!(detached_loadbytes_character.to_string());
+        nested_root["depth"] = serde_json::json!("4242");
+        nested_root["name"] = serde_json::Value::Null;
+        nested_root["avm1_object"] = serde_json::Value::Null;
+        let mut nested_loader_display = nested_root.clone();
+        nested_loader_display["path"] = serde_json::json!([0]);
+        nested_loader_display["character_id"] = serde_json::json!("0");
+        nested_loader_display["depth"] = serde_json::json!("4243");
+        nested_loader_display["movie_clip"] = serde_json::Value::Null;
+        let mut nested_loader_child = nested_root.clone();
+        nested_loader_child["path"] = serde_json::json!([0, 0]);
+        nested_loader_child["character_id"] = serde_json::json!("60001");
+        nested_loader_child["depth"] = serde_json::json!("4244");
+        nested_runtime["clip_exec_entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "DetachedClip": {
+                    "display_tree": [nested_root, nested_loader_display, nested_loader_child]
+                }
+            }));
+        let nested_loader_archive: PlayerStateArchive =
+            serde_json::from_value(nested_loader_json).unwrap();
+        assert!(nested_loader_archive.validate_swf(&"b".repeat(64)).is_ok());
+        let nested_loader_preflight =
+            cold_player.preflight_target_display_characters(&nested_loader_archive);
+        assert!(
+            nested_loader_preflight.is_ok(),
+            "nested LoaderDisplay children should resolve against that Loader's archived SWF: {nested_loader_preflight:?}"
+        );
+        let mut orphaned_nested_loader_json = serde_json::to_value(&nested_loader_archive).unwrap();
+        orphaned_nested_loader_json["root_nodes"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|node_id| node_id.as_u64() != Some(u64::from(nested_loader_node_id)));
+        let orphaned_nested_loader_archive: PlayerStateArchive =
+            serde_json::from_value(orphaned_nested_loader_json).unwrap();
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&orphaned_nested_loader_archive),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+
+        let mut missing_nested_loader_json = serde_json::to_value(&nested_loader_archive).unwrap();
+        let nested_tree = missing_nested_loader_json["avm1_runtime"]["clip_exec_entries"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .and_then(|entry| entry.get_mut("DetachedClip"))
+            .and_then(|entry| entry["display_tree"].as_array_mut())
+            .unwrap();
+        nested_tree
+            .iter_mut()
+            .find(|node| node["path"] == serde_json::json!([0, 0]))
+            .expect("nested Loader subtree should contain its loaded child")["character_id"] =
+            serde_json::json!("60002");
+        let missing_nested_loader_archive: PlayerStateArchive =
+            serde_json::from_value(missing_nested_loader_json).unwrap();
+        assert!(
+            missing_nested_loader_archive
+                .validate_swf(&"b".repeat(64))
+                .is_ok()
+        );
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&missing_nested_loader_archive),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(
+            cold_player
+                .restore_runtime_archive(&missing_nested_loader_archive, &"b".repeat(64))
+                .is_err()
+        );
+
+        let mut ambiguous_nested_loader_json =
+            serde_json::to_value(&nested_loader_archive).unwrap();
+        let ambiguous_movie_data = ambiguous_nested_loader_json["swf_movies"]
+            .as_array()
+            .unwrap()
+            .len();
+        let ambiguous_movie_record =
+            ambiguous_nested_loader_json["swf_movies"][nested_movie_data].clone();
+        ambiguous_nested_loader_json["swf_movies"]
+            .as_array_mut()
+            .unwrap()
+            .push(ambiguous_movie_record);
+        let ambiguous_loader_node_id = nested_loader_node_id + 1;
+        let mut ambiguous_loader_node = nested_loader_node;
+        ambiguous_loader_node["id"] = serde_json::json!(ambiguous_loader_node_id);
+        ambiguous_loader_node["payload"]["movie_data"] = serde_json::json!(ambiguous_movie_data);
+        ambiguous_nested_loader_json["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(ambiguous_loader_node);
+        ambiguous_nested_loader_json["root_nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(ambiguous_loader_node_id));
+        let ambiguous_nested_loader_archive: PlayerStateArchive =
+            serde_json::from_value(ambiguous_nested_loader_json).unwrap();
+        assert!(
+            ambiguous_nested_loader_archive
+                .validate_swf(&"b".repeat(64))
+                .is_ok()
+        );
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&ambiguous_nested_loader_archive),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+
+        let mut ambiguous_root_json = serde_json::to_value(&nested_loader_archive).unwrap();
+        let duplicate_root_movie_data = ambiguous_root_json["swf_movies"].as_array().unwrap().len();
+        let duplicate_root_movie =
+            ambiguous_root_json["swf_movies"][detached_loadbytes_movie_id].clone();
+        ambiguous_root_json["swf_movies"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate_root_movie);
+        let ambiguous_root_loader_id = nested_loader_node_id + 2;
+        let mut ambiguous_root_loader = ambiguous_root_json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"].as_u64() == Some(u64::from(next_node_id)))
+            .cloned()
+            .expect("archive should have the outer LoadBytes Loader node");
+        ambiguous_root_loader["id"] = serde_json::json!(ambiguous_root_loader_id);
+        ambiguous_root_loader["payload"]["movie_data"] =
+            serde_json::json!(duplicate_root_movie_data);
+        ambiguous_root_json["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(ambiguous_root_loader);
+        ambiguous_root_json["root_nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(ambiguous_root_loader_id));
+        let ambiguous_root_archive: PlayerStateArchive =
+            serde_json::from_value(ambiguous_root_json).unwrap();
+        assert!(ambiguous_root_archive.validate_swf(&"b".repeat(64)).is_ok());
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&ambiguous_root_archive),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(
+            cold_player
+                .restore_runtime_archive(&ambiguous_root_archive, &"b".repeat(64))
+                .is_err()
+        );
+        let after_ambiguous_root = cold_player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                context.post_frame_callbacks.len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert_eq!(after_ambiguous_root, detached_loadbytes_before);
 
         let mut other_movie = Vec::new();
         swf::write::write_swf(
