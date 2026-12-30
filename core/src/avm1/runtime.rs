@@ -11,10 +11,11 @@ use crate::avm1::{
 };
 use crate::context::{ActionQueue, ActionType, UpdateContext};
 use crate::display_object::{
-    ButtonState, DisplayObject, DisplayObjectBase, MovieClip, TDisplayObject,
+    BoundsMode, ButtonState, DisplayObject, DisplayObjectBase, EditText, MovieClip, TDisplayObject,
     TDisplayObjectContainer, TInteractiveObject,
 };
 use crate::frame_lifecycle::FramePhase;
+use crate::html::{TextDisplay, TextFormat};
 use crate::logger;
 use crate::player_state::{
     DisplayObjectPathAnchor, DisplayObjectPathKind, DisplayObjectPathSnapshot, NodeId,
@@ -340,12 +341,12 @@ impl Avm1GlobalBindingSnapshot {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-struct DisplayTreeNodeSnapshot {
+pub(crate) struct DisplayTreeNodeSnapshot {
     path: Vec<u32>,
     character_id: String,
     depth: String,
     #[cfg_attr(feature = "serde", serde(default))]
-    avm1_object: Option<NodeId>,
+    pub(crate) avm1_object: Option<NodeId>,
     /// AVM1 delayed removal is still present in the render list for one frame.
     #[cfg_attr(feature = "serde", serde(default))]
     pending_removal: bool,
@@ -356,6 +357,236 @@ struct DisplayTreeNodeSnapshot {
     /// AVM1 Button visual state (Up/Over/Down), absent for other display nodes.
     #[cfg_attr(feature = "serde", serde(default))]
     button_state: Option<u8>,
+    /// Runtime AVM1 EditText state; absent in legacy archives.
+    #[cfg_attr(feature = "serde", serde(default))]
+    edit_text: Option<EditTextDisplaySnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct EditTextDisplaySnapshot {
+    width_bits: u64,
+    height_bits: u64,
+    text: SnapshotString,
+    html_text: SnapshotString,
+    is_html: bool,
+    editable: bool,
+    multiline: bool,
+    password: bool,
+    selectable: bool,
+    word_wrap: bool,
+    condense_white: bool,
+    device_font: bool,
+    autosize: u8,
+    has_background: bool,
+    has_border: bool,
+    always_show_selection: bool,
+    mouse_wheel_enabled: bool,
+    max_chars: i32,
+    scroll: u64,
+    hscroll_bits: u64,
+    selection: Option<(u64, u64)>,
+    /// Default format used for text inserted after this checkpoint.
+    #[cfg_attr(feature = "serde", serde(default))]
+    default_text_format: Option<TextFormatSnapshot>,
+    /// Effective formatting spans. Inline images remain explicitly unsupported.
+    #[cfg_attr(feature = "serde", serde(default))]
+    text_format_spans: Vec<TextFormatSpanSnapshot>,
+    /// Zero identifies legacy pre-format snapshots.
+    #[cfg_attr(feature = "serde", serde(default))]
+    text_format_state_version: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct TextFormatSnapshot {
+    font: Option<SnapshotString>,
+    size_bits: Option<u64>,
+    color: Option<[u8; 4]>,
+    align: Option<u8>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    left_margin_bits: Option<u64>,
+    right_margin_bits: Option<u64>,
+    indent_bits: Option<u64>,
+    block_indent_bits: Option<u64>,
+    kerning: Option<bool>,
+    leading_bits: Option<u64>,
+    letter_spacing_bits: Option<u64>,
+    tab_stops_bits: Option<Vec<u64>>,
+    bullet: Option<bool>,
+    url: Option<SnapshotString>,
+    target: Option<SnapshotString>,
+    display: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct TextFormatSpanSnapshot {
+    start: u64,
+    end: u64,
+    format: TextFormatSnapshot,
+    #[cfg_attr(feature = "serde", serde(default))]
+    unsupported_inline_image: bool,
+}
+
+impl TextFormatSnapshot {
+    fn from_format(format: &TextFormat) -> Self {
+        Self {
+            font: format
+                .font
+                .as_ref()
+                .map(|font| SnapshotString::from_wstr(font.as_wstr())),
+            size_bits: format.size.map(f64::to_bits),
+            color: format
+                .color
+                .map(|color| [color.r, color.g, color.b, color.a]),
+            align: format.align.map(|align| align as u8),
+            bold: format.bold,
+            italic: format.italic,
+            underline: format.underline,
+            left_margin_bits: format.left_margin.map(f64::to_bits),
+            right_margin_bits: format.right_margin.map(f64::to_bits),
+            indent_bits: format.indent.map(f64::to_bits),
+            block_indent_bits: format.block_indent.map(f64::to_bits),
+            kerning: format.kerning,
+            leading_bits: format.leading.map(f64::to_bits),
+            letter_spacing_bits: format.letter_spacing.map(f64::to_bits),
+            tab_stops_bits: format
+                .tab_stops
+                .as_ref()
+                .map(|stops| stops.iter().map(|stop| stop.to_bits()).collect()),
+            bullet: format.bullet,
+            url: format
+                .url
+                .as_ref()
+                .map(|url| SnapshotString::from_wstr(url.as_wstr())),
+            target: format
+                .target
+                .as_ref()
+                .map(|target| SnapshotString::from_wstr(target.as_wstr())),
+            display: format.display.map(|display| match display {
+                TextDisplay::Block => 0,
+                TextDisplay::Inline => 1,
+                TextDisplay::None => 2,
+            }),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.font
+            .as_ref()
+            .is_none_or(|value| value.to_wstring().is_some())
+            && self
+                .url
+                .as_ref()
+                .is_none_or(|value| value.to_wstring().is_some())
+            && self
+                .target
+                .as_ref()
+                .is_none_or(|value| value.to_wstring().is_some())
+            && self.align.is_none_or(|align| align <= 3)
+            && self.display.is_none_or(|display| display <= 2)
+            && [
+                self.size_bits,
+                self.left_margin_bits,
+                self.right_margin_bits,
+                self.indent_bits,
+                self.block_indent_bits,
+                self.leading_bits,
+                self.letter_spacing_bits,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|bits| f64::from_bits(bits).is_finite())
+            && self
+                .tab_stops_bits
+                .as_ref()
+                .is_none_or(|stops| stops.iter().all(|bits| f64::from_bits(*bits).is_finite()))
+    }
+
+    fn to_format(&self) -> Option<TextFormat> {
+        if !self.is_valid() {
+            return None;
+        }
+        Some(TextFormat {
+            font: self.font.as_ref().map(SnapshotString::to_wstring).flatten(),
+            size: self.size_bits.map(f64::from_bits),
+            color: self.color.map(|color| swf::Color {
+                r: color[0],
+                g: color[1],
+                b: color[2],
+                a: color[3],
+            }),
+            align: self.align.map(swf::TextAlign::from_u8).flatten(),
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            left_margin: self.left_margin_bits.map(f64::from_bits),
+            right_margin: self.right_margin_bits.map(f64::from_bits),
+            indent: self.indent_bits.map(f64::from_bits),
+            block_indent: self.block_indent_bits.map(f64::from_bits),
+            kerning: self.kerning,
+            leading: self.leading_bits.map(f64::from_bits),
+            letter_spacing: self.letter_spacing_bits.map(f64::from_bits),
+            tab_stops: self
+                .tab_stops_bits
+                .as_ref()
+                .map(|stops| stops.iter().map(|bits| f64::from_bits(*bits)).collect()),
+            bullet: self.bullet,
+            url: self.url.as_ref().map(SnapshotString::to_wstring).flatten(),
+            target: self
+                .target
+                .as_ref()
+                .map(SnapshotString::to_wstring)
+                .flatten(),
+            display: self.display.map(|display| match display {
+                0 => TextDisplay::Block,
+                1 => TextDisplay::Inline,
+                _ => TextDisplay::None,
+            }),
+        })
+    }
+}
+
+impl EditTextDisplaySnapshot {
+    fn is_valid(&self) -> bool {
+        let text_length = self.text.units.len() as u64;
+        let format_spans_valid = self
+            .text_format_spans
+            .iter()
+            .try_fold(0, |expected_start, span| {
+                (span.start == expected_start
+                    && span.end >= span.start
+                    && span.end <= text_length
+                    && !span.unsupported_inline_image
+                    && span.format.is_valid())
+                .then_some(span.end)
+            })
+            .is_some_and(|end| end == text_length);
+        self.text.to_wstring().is_some()
+            && self.html_text.to_wstring().is_some()
+            && self
+                .default_text_format
+                .as_ref()
+                .is_none_or(TextFormatSnapshot::is_valid)
+            && match self.text_format_state_version {
+                0 => self.default_text_format.is_none() && self.text_format_spans.is_empty(),
+                1 => format_spans_valid,
+                _ => false,
+            }
+            && self.autosize <= 3
+            && self.scroll > 0
+            && usize::try_from(self.scroll).is_ok()
+            && f64::from_bits(self.width_bits).is_finite()
+            && f64::from_bits(self.height_bits).is_finite()
+            && f64::from_bits(self.width_bits) >= 0.0
+            && f64::from_bits(self.height_bits) >= 0.0
+            && self.selection.is_none_or(|(from, to)| {
+                usize::try_from(from).is_ok() && usize::try_from(to).is_ok()
+            })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -423,12 +654,28 @@ fn snapshot_display_tree(
     snapshot_display_tree_impl(stage, None, None)
 }
 
-fn snapshot_display_tree_with_avm1<'gc>(
+pub(crate) fn snapshot_display_tree_with_avm1<'gc>(
     stage: DisplayObject<'gc>,
     mc: &Mutation<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<Vec<DisplayTreeNodeSnapshot>, PlayerStateGraphError> {
     snapshot_display_tree_impl(stage, Some(mc), Some(graph))
+}
+
+#[cfg(feature = "serde")]
+pub(crate) fn display_tree_snapshot_object_ids(
+    payload: &serde_json::Value,
+) -> Result<Vec<NodeId>, PlayerStateRestoreError> {
+    let nodes: Vec<DisplayTreeNodeSnapshot> = serde_json::from_value(payload.clone())
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+    if nodes.iter().any(|node| {
+        node.edit_text
+            .as_ref()
+            .is_some_and(|edit_text| !edit_text.is_valid())
+    }) {
+        return Err(PlayerStateRestoreError::InvalidNodeData);
+    }
+    Ok(nodes.iter().filter_map(|node| node.avm1_object).collect())
 }
 
 fn snapshot_display_tree_impl<'gc>(
@@ -468,6 +715,57 @@ fn snapshot_display_tree_impl<'gc>(
                 ButtonState::Over => 1,
                 ButtonState::Down => 2,
             });
+        let edit_text = display_object.as_edit_text().map(|edit_text| {
+            let text = edit_text.text();
+            let html_text = edit_text.html_text();
+            let text_spans = edit_text.spans();
+            let default_text_format =
+                Some(TextFormatSnapshot::from_format(text_spans.default_format()));
+            let text_format_spans = text_spans
+                .iter_spans()
+                .map(|(start, end, _, span)| TextFormatSpanSnapshot {
+                    start: start as u64,
+                    end: end as u64,
+                    format: TextFormatSnapshot::from_format(&span.get_text_format()),
+                    unsupported_inline_image: span.image.is_some(),
+                })
+                .collect();
+            let local_bounds = DisplayObject::from(edit_text).local_bounds(BoundsMode::Script);
+            let autosize = match edit_text.autosize() {
+                crate::display_object::AutoSizeMode::None => 0,
+                crate::display_object::AutoSizeMode::Left => 1,
+                crate::display_object::AutoSizeMode::Center => 2,
+                crate::display_object::AutoSizeMode::Right => 3,
+            };
+            EditTextDisplaySnapshot {
+                width_bits: local_bounds.width().to_pixels().to_bits(),
+                height_bits: local_bounds.height().to_pixels().to_bits(),
+                text: SnapshotString::from_wstr(text.as_wstr()),
+                html_text: SnapshotString::from_wstr(html_text.as_wstr()),
+                is_html: edit_text.is_html(),
+                editable: edit_text.is_editable(),
+                multiline: edit_text.is_multiline(),
+                password: edit_text.is_password(),
+                selectable: edit_text.is_selectable(),
+                word_wrap: edit_text.is_word_wrap(),
+                condense_white: edit_text.condense_white(),
+                device_font: edit_text.is_device_font(),
+                autosize,
+                has_background: edit_text.has_background(),
+                has_border: edit_text.has_border(),
+                always_show_selection: edit_text.always_show_selection(),
+                mouse_wheel_enabled: edit_text.is_mouse_wheel_enabled(),
+                max_chars: edit_text.max_chars(),
+                scroll: edit_text.scroll() as u64,
+                hscroll_bits: edit_text.hscroll().to_bits(),
+                selection: edit_text
+                    .selection()
+                    .map(|selection| (selection.from() as u64, selection.to() as u64)),
+                default_text_format,
+                text_format_spans,
+                text_format_state_version: 1,
+            }
+        });
         let has_supported_avm1_wrapper = display_object.as_movie_clip().is_some()
             || display_object.as_avm1_button().is_some()
             || display_object.as_edit_text().is_some();
@@ -491,6 +789,7 @@ fn snapshot_display_tree_impl<'gc>(
             matrix: DisplayMatrixSnapshot::from_matrix(display_object.base().matrix()),
             movie_clip,
             button_state,
+            edit_text,
         });
         if let Some(container) = display_object.as_container() {
             for (index, child) in container.iter_render_list().enumerate() {
@@ -655,17 +954,31 @@ fn restore_display_tree<'gc>(
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
         }
         let movie = parent.movie();
-        let library = context.library.library_for_movie_mut(movie);
-        let child = library
-            .instantiate_by_id(character_id, context.gc_context)
-            .ok_or_else(|| {
-                tracing::warn!(
-                    path = ?saved.path,
-                    character_id,
-                    "state display-tree character is unavailable in the movie library"
-                );
-                PlayerStateRestoreError::UnsupportedRuntimeNode
-            })?;
+        let child = if character_id == 0
+            && let Some(edit_text) = &saved.edit_text
+        {
+            DisplayObject::from(EditText::new(
+                context,
+                movie,
+                0.0,
+                0.0,
+                f64::from_bits(edit_text.width_bits),
+                f64::from_bits(edit_text.height_bits),
+            ))
+        } else {
+            context
+                .library
+                .library_for_movie_mut(movie)
+                .instantiate_by_id(character_id, context.gc_context)
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        path = ?saved.path,
+                        character_id,
+                        "state display-tree character is unavailable in the movie library"
+                    );
+                    PlayerStateRestoreError::UnsupportedRuntimeNode
+                })?
+        };
         parent_container.replace_at_depth(context, child, depth);
         child.post_instantiation(context, None, Instantiator::Movie, false);
         resolved.insert(saved.path.clone(), child);
@@ -738,6 +1051,87 @@ fn restore_display_tree<'gc>(
             }
         } else if display_object.as_movie_clip().is_some() {
             return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        if let Some(saved_edit_text) = &saved.edit_text {
+            let edit_text = display_object
+                .as_edit_text()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let text = saved_edit_text
+                .text
+                .to_wstring()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let html_text = saved_edit_text
+                .html_text
+                .to_wstring()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            edit_text.set_is_html(saved_edit_text.is_html);
+            if let Some(format) = saved_edit_text
+                .default_text_format
+                .as_ref()
+                .and_then(TextFormatSnapshot::to_format)
+            {
+                edit_text.set_new_text_format(format);
+            }
+            if saved_edit_text.is_html {
+                edit_text.set_html_text(html_text.as_wstr(), context);
+            } else {
+                edit_text.set_text(text.as_wstr(), context);
+            }
+            for span in &saved_edit_text.text_format_spans {
+                let from = usize::try_from(span.start)
+                    .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                let to = usize::try_from(span.end)
+                    .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                let format = span
+                    .format
+                    .to_format()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                edit_text.set_text_format(from, to, format, context);
+            }
+            edit_text.set_editable(saved_edit_text.editable);
+            edit_text.set_multiline(saved_edit_text.multiline, context);
+            edit_text.set_password(saved_edit_text.password, context);
+            edit_text.set_selectable(saved_edit_text.selectable);
+            edit_text.set_word_wrap(saved_edit_text.word_wrap, context);
+            edit_text.set_condense_white(saved_edit_text.condense_white);
+            edit_text.set_is_device_font(context, saved_edit_text.device_font);
+            edit_text.set_autosize(
+                match saved_edit_text.autosize {
+                    0 => crate::display_object::AutoSizeMode::None,
+                    1 => crate::display_object::AutoSizeMode::Left,
+                    2 => crate::display_object::AutoSizeMode::Center,
+                    3 => crate::display_object::AutoSizeMode::Right,
+                    _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+                },
+                context,
+            );
+            edit_text.set_width(context, f64::from_bits(saved_edit_text.width_bits));
+            edit_text.set_height(context, f64::from_bits(saved_edit_text.height_bits));
+            edit_text.set_has_background(saved_edit_text.has_background);
+            edit_text.set_has_border(saved_edit_text.has_border);
+            edit_text.set_always_show_selection(saved_edit_text.always_show_selection);
+            edit_text.set_mouse_wheel_enabled(saved_edit_text.mouse_wheel_enabled);
+            edit_text.set_max_chars(saved_edit_text.max_chars);
+            let scroll = usize::try_from(saved_edit_text.scroll)
+                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+            edit_text.restore_checkpoint_scroll_state(
+                scroll,
+                f64::from_bits(saved_edit_text.hscroll_bits),
+            );
+            let selection = saved_edit_text
+                .selection
+                .map(|(from, to)| -> Result<_, PlayerStateRestoreError> {
+                    Ok(crate::display_object::TextSelection::for_range(
+                        usize::try_from(from)
+                            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?,
+                        usize::try_from(to)
+                            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?,
+                    ))
+                })
+                .transpose()?;
+            edit_text.set_selection(selection);
+        } else if display_object.as_edit_text().is_some() {
+            // Schema-35 and earlier snapshots retain target EditText data.
         }
         if let Some(object_id) = saved.avm1_object {
             let native = match graph.type_tag(object_id) {
@@ -927,6 +1321,9 @@ pub struct Avm1RuntimeSnapshot {
     /// current display tree.
     #[cfg_attr(feature = "serde", serde(default))]
     clip_exec_entries: Vec<ClipExecEntrySnapshot>,
+    /// AVM1 Button/EditText display roots held only by a script-object graph.
+    #[cfg_attr(feature = "serde", serde(default))]
+    detached_display_roots: Vec<DetachedDisplayRootSnapshot>,
     /// AVM1 action work waiting at the frame boundary.
     #[cfg_attr(feature = "serde", serde(default))]
     action_queue: Vec<QueuedActionSnapshot>,
@@ -1004,6 +1401,11 @@ impl Avm1RuntimeSnapshot {
         let global_case_insensitive = avm1.env_case_insensitive.snapshot_user_globals(mc, graph)?;
         let display_tree = snapshot_display_tree_with_avm1(stage, mc, graph)?;
         let clip_exec_entries = snapshot_clip_exec_entries(avm1, stage, mc, graph)?;
+        #[cfg(feature = "serde")]
+        let detached_display_roots =
+            snapshot_detached_display_roots(graph, &display_tree, &clip_exec_entries)?;
+        #[cfg(not(feature = "serde"))]
+        let detached_display_roots = Vec::new();
         let action_queue = snapshot_action_queue(avm1, action_queue, stage, mc, graph)?;
         let function_object_ids =
             graph.node_ids_with_type_tag(crate::avm1::object::FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG);
@@ -1026,6 +1428,7 @@ impl Avm1RuntimeSnapshot {
             global_case_sensitive,
             global_case_insensitive,
             display_tree,
+            detached_display_roots,
             function_object_ids,
             external_callable_bindings,
             native_callable_aliases,
@@ -1055,6 +1458,10 @@ impl Avm1RuntimeSnapshot {
                         .collect::<Vec<_>>(),
                     _ => Vec::new(),
                 }
+            }))
+            .chain(self.detached_display_roots.iter().flat_map(|root| {
+                std::iter::once(root.object_id)
+                    .chain(root.display_tree.iter().filter_map(|node| node.avm1_object))
             }))
             .chain(self.function_object_ids.iter().copied())
             .chain(
@@ -1106,7 +1513,26 @@ impl Avm1RuntimeSnapshot {
                 == Some(crate::avm1::object::NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG)
                 && node_types.get(&alias.code_node).copied()
                     == Some(crate::avm1::object::EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG)
-        })
+        }) && self
+            .detached_display_roots
+            .iter()
+            .all(|root| node_types.get(&root.object_id).copied() == Some(root.type_tag.as_str()))
+            && self
+                .display_tree
+                .iter()
+                .chain(
+                    self.detached_display_roots
+                        .iter()
+                        .flat_map(|root| root.display_tree.iter()),
+                )
+                .all(|node| {
+                    node.edit_text.as_ref().is_none_or(|_| {
+                        node.avm1_object.is_some_and(|id| {
+                            node_types.get(&id).copied()
+                                == Some(crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG)
+                        })
+                    })
+                })
     }
 
     /// Validate every on-tree clip/action path against the archived display
@@ -1127,6 +1553,10 @@ impl Avm1RuntimeSnapshot {
             node.path.len() > 512
                 || node.depth.parse::<i32>().is_err()
                 || node.button_state.is_some_and(|state| state > 2)
+                || node
+                    .edit_text
+                    .as_ref()
+                    .is_some_and(|edit_text| !edit_text.is_valid())
                 || node
                     .name
                     .as_ref()
@@ -1187,6 +1617,10 @@ impl Avm1RuntimeSnapshot {
                     || node.character_id.parse::<u16>().is_err()
                     || node.button_state.is_some_and(|state| state > 2)
                     || node
+                        .edit_text
+                        .as_ref()
+                        .is_some_and(|edit_text| !edit_text.is_valid())
+                    || node
                         .name
                         .as_ref()
                         .is_some_and(|name| name.to_wstring().is_none())
@@ -1223,6 +1657,17 @@ impl Avm1RuntimeSnapshot {
         };
         if self.clip_exec_entries.iter().any(|entry| {
             matches!(entry, ClipExecEntrySnapshot::DetachedClip { display_tree } if !valid_detached_display_tree(display_tree))
+        }) || self.detached_display_roots.iter().any(|root| {
+            !matches!(
+                root.type_tag.as_str(),
+                crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG
+                    | crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
+            ) || root
+                .display_tree
+                .iter()
+                .find(|node| node.path.is_empty())
+                .is_none_or(|node| node.avm1_object != Some(root.object_id))
+                || !valid_detached_display_tree(&root.display_tree)
         }) || self.action_queue.iter().any(|action| {
             matches!(
                 action.clip_target,
@@ -1301,6 +1746,68 @@ impl Avm1RuntimeSnapshot {
                 .ok()
                 .filter(|character_id| *character_id != 0)
                 .is_some_and(&mut can_instantiate)
+        })
+    }
+
+    /// Preflight standalone AVM1 Button/EditText templates against the cold
+    /// Player's root movie before any display or graph state is restored.
+    pub(crate) fn preflight_detached_display_roots(
+        &self,
+        node_types: &HashMap<NodeId, &str>,
+        mut has_character: impl FnMut(CharacterId, &'static str) -> bool,
+    ) -> bool {
+        fn node_kind(
+            node: &DisplayTreeNodeSnapshot,
+            node_types: &HashMap<NodeId, &str>,
+            root_kind: Option<&'static str>,
+        ) -> Option<&'static str> {
+            if node.path.is_empty() {
+                return root_kind;
+            }
+            match node.avm1_object {
+                Some(id) => match node_types.get(&id).copied()? {
+                    crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG
+                        if node.movie_clip.is_some() =>
+                    {
+                        Some("movie_clip")
+                    }
+                    crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG if node.movie_clip.is_none() => {
+                        Some("button")
+                    }
+                    crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
+                        if node.movie_clip.is_none() =>
+                    {
+                        Some("edit_text")
+                    }
+                    _ => None,
+                },
+                None if node.movie_clip.is_some() => Some("movie_clip"),
+                None => Some("any"),
+            }
+        }
+
+        self.detached_display_roots.iter().all(|root| {
+            let root_kind = match root.type_tag.as_str() {
+                crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG => "button",
+                crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG => "edit_text",
+                _ => return false,
+            };
+            if node_types.get(&root.object_id).copied() != Some(root.type_tag.as_str()) {
+                return false;
+            }
+            root.display_tree.iter().all(|node| {
+                let Some(character_id) = node.character_id.parse::<CharacterId>().ok() else {
+                    return false;
+                };
+                let Some(kind) = node_kind(node, node_types, Some(root_kind)) else {
+                    return false;
+                };
+                if character_id == 0 {
+                    kind == "edit_text" && node.edit_text.is_some()
+                } else {
+                    has_character(character_id, kind)
+                }
+            })
         })
     }
 
@@ -1550,6 +2057,7 @@ impl Avm1RuntimeSnapshot {
                     parent_movie
                 };
                 if !target_kind_matches
+                    || (character_id == 0 && kind == "edit_text" && node.edit_text.is_none())
                     || (character_id != 0
                         && target_child.is_none()
                         && !has_character(parent_movie, character_id, kind))
@@ -1599,10 +2107,10 @@ impl Avm1RuntimeSnapshot {
                 continue;
             };
             let character_id = node.character_id.parse::<u16>().ok()?;
-            if character_id == 0 && kind == "movie_clip" {
-                continue;
-            }
             if character_id == 0 {
+                if kind == "movie_clip" || (kind == "edit_text" && node.edit_text.is_some()) {
+                    continue;
+                }
                 return None;
             }
             requirements.push(DisplayTreeCharacterRequirement {
@@ -2197,6 +2705,13 @@ impl Avm1RuntimeSnapshot {
             tracing::warn!(?error, "failed to restore AVM1 clip execution list");
             return Err(error);
         }
+        for detached_root in &self.detached_display_roots {
+            if graph.type_tag(detached_root.object_id) != Some(detached_root.type_tag.as_str()) {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            }
+            let display_object = instantiate_detached_display_root(context, stage, detached_root)?;
+            restore_display_tree(display_object, &detached_root.display_tree, context, graph)?;
+        }
         restore_action_queue(context, stage, &self.action_queue, graph)?;
         Ok(())
     }
@@ -2223,6 +2738,14 @@ struct ExternalCallableBindingSnapshot {
 struct NativeCallableAliasSnapshot {
     node_id: NodeId,
     code_node: NodeId,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct DetachedDisplayRootSnapshot {
+    object_id: NodeId,
+    type_tag: String,
+    display_tree: Vec<DisplayTreeNodeSnapshot>,
 }
 
 /// Serializable action work that was queued but had not started at checkpoint time.
@@ -2347,6 +2870,71 @@ enum ClipExecEntrySnapshot {
     /// Legacy schema-v5 archives used execution-list positions for detached clips.
     #[allow(dead_code)] // Read only when loading legacy schema-v5 state files.
     ExistingOrdinal(u32),
+}
+
+#[cfg(feature = "serde")]
+fn snapshot_detached_display_roots(
+    graph: &PlayerStateGraphBuilder,
+    display_tree: &[DisplayTreeNodeSnapshot],
+    clip_exec_entries: &[ClipExecEntrySnapshot],
+) -> Result<Vec<DetachedDisplayRootSnapshot>, PlayerStateGraphError> {
+    let mut connected_objects = display_tree
+        .iter()
+        .filter_map(|node| node.avm1_object)
+        .collect::<HashSet<_>>();
+    for entry in clip_exec_entries {
+        if let ClipExecEntrySnapshot::DetachedClip { display_tree } = entry {
+            connected_objects.extend(display_tree.iter().filter_map(|node| node.avm1_object));
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for type_tag in [
+        crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG,
+        crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+    ] {
+        for object_id in graph.node_ids_with_type_tag(type_tag) {
+            let payload = graph
+                .node_payload(object_id)
+                .ok_or(PlayerStateGraphError::UnknownNode)?;
+            let tree = payload["detached_display_tree"].clone();
+            if tree.is_null() {
+                continue;
+            }
+            let display_tree: Vec<DisplayTreeNodeSnapshot> = serde_json::from_value(tree)
+                .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            let Some(root) = display_tree.iter().find(|node| node.path.is_empty()) else {
+                return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+            };
+            let root_character_id = root.character_id.parse::<u16>().ok();
+            if root.avm1_object != Some(object_id)
+                || root_character_id.is_none()
+                || (root_character_id == Some(0)
+                    && (type_tag != crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
+                        || root.edit_text.is_none()))
+            {
+                return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+            }
+            candidates.push(DetachedDisplayRootSnapshot {
+                object_id,
+                type_tag: type_tag.to_owned(),
+                display_tree,
+            });
+        }
+    }
+    for candidate in &candidates {
+        connected_objects.extend(
+            candidate
+                .display_tree
+                .iter()
+                .filter_map(|node| node.avm1_object)
+                .filter(|id| *id != candidate.object_id),
+        );
+    }
+    Ok(candidates
+        .into_iter()
+        .filter(|candidate| !connected_objects.contains(&candidate.object_id))
+        .collect())
 }
 
 fn find_display_path<'gc>(
@@ -2691,6 +3279,59 @@ fn instantiate_detached_clip<'gc>(
     display_object
         .as_movie_clip()
         .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)
+}
+
+fn instantiate_detached_display_root<'gc>(
+    context: &mut UpdateContext<'gc>,
+    stage: DisplayObject<'gc>,
+    snapshot: &DetachedDisplayRootSnapshot,
+) -> Result<DisplayObject<'gc>, PlayerStateRestoreError> {
+    let root = snapshot
+        .display_tree
+        .iter()
+        .find(|node| node.path.is_empty())
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let character_id = root
+        .character_id
+        .parse::<CharacterId>()
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+    let depth = root
+        .depth
+        .parse::<i32>()
+        .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+    let display_object = if character_id == 0
+        && snapshot.type_tag == crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
+    {
+        let edit_text = root
+            .edit_text
+            .as_ref()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        DisplayObject::from(EditText::new(
+            context,
+            stage.movie(),
+            0.0,
+            0.0,
+            f64::from_bits(edit_text.width_bits),
+            f64::from_bits(edit_text.height_bits),
+        ))
+    } else {
+        context
+            .library
+            .library_for_movie_mut(stage.movie())
+            .instantiate_by_id(character_id, context.gc_context)
+            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?
+    };
+    display_object.post_instantiation(context, None, Instantiator::Movie, false);
+    display_object.set_depth(depth);
+    let type_matches = match snapshot.type_tag.as_str() {
+        crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG => display_object.as_avm1_button().is_some(),
+        crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG => display_object.as_edit_text().is_some(),
+        _ => false,
+    };
+    if !type_matches {
+        return Err(PlayerStateRestoreError::NodeTypeMismatch);
+    }
+    Ok(display_object)
 }
 
 impl<'gc> Avm1<'gc> {
@@ -3393,7 +4034,9 @@ mod player_state_snapshot_tests {
                 },
                 movie_clip: None,
                 button_state,
+                edit_text: None,
             }],
+            detached_display_roots: Vec::new(),
             clip_exec_paths: Vec::new(),
             clip_exec_entries: Vec::new(),
             action_queue: Vec::new(),
@@ -3423,8 +4066,13 @@ mod player_state_snapshot_tests {
             .as_object_mut()
             .unwrap()
             .remove("button_state");
+        legacy["display_tree"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("edit_text");
         let legacy: Avm1RuntimeSnapshot = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.display_tree[0].button_state, None);
+        assert_eq!(legacy.display_tree[0].edit_text, None);
         assert!(legacy.validate_display_path_dependencies());
     }
 }

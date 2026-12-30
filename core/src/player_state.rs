@@ -375,7 +375,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 35;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 37;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -699,6 +699,8 @@ impl PlayerStateArchive {
                     | 32
                     | 33
                     | 34
+                    | 35
+                    | 36
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -785,6 +787,16 @@ impl PlayerStateArchive {
             .iter()
             .map(|node| (node.id, node.type_tag.as_str()))
             .collect::<HashMap<_, _>>();
+        #[cfg(feature = "serde")]
+        if self.nodes.iter().any(|node| {
+            !node.payload["detached_display_tree"].is_null()
+                && crate::avm1::display_tree_snapshot_object_ids(
+                    &node.payload["detached_display_tree"],
+                )
+                .is_err()
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
         if self.avm1_runtime.as_ref().is_some_and(|runtime| {
             !runtime.validate_root_node_types(&node_types)
                 || !runtime.validate_display_path_dependencies()
@@ -1111,6 +1123,15 @@ impl PlayerStateGraphBuilder {
             .filter(|record| record.type_tag == type_tag)
             .map(|record| record.id)
             .collect()
+    }
+
+    /// Return a completed or in-progress node payload by stable ID.
+    #[cfg(feature = "serde")]
+    pub(crate) fn node_payload(&self, id: NodeId) -> Option<&serde_json::Value> {
+        self.node_positions
+            .get(&id)
+            .and_then(|position| self.archive.nodes.get(*position))
+            .map(|record| &record.payload)
     }
 
     /// Return the type tag already assigned to a pointer, if it is in this graph.

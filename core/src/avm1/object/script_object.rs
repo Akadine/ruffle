@@ -380,7 +380,37 @@ impl<'gc> Object<'gc> {
             return Ok(id);
         }
 
+        #[cfg(feature = "serde")]
+        let (detached_display_tree, detached_display_refs) = {
+            let display_object = match data.native {
+                NativeObject::Button(button) => Some(DisplayObject::from(button)),
+                NativeObject::EditText(edit_text) => Some(DisplayObject::from(edit_text)),
+                _ => None,
+            };
+            if let Some(display_object) = display_object {
+                let tree = crate::avm1::runtime::snapshot_display_tree_with_avm1(
+                    display_object,
+                    mc,
+                    graph,
+                )?;
+                let refs = tree
+                    .iter()
+                    .filter_map(|node| node.avm1_object)
+                    .collect::<Vec<_>>();
+                let payload = serde_json::to_value(tree)
+                    .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                (payload, refs)
+            } else {
+                (serde_json::Value::Null, Vec::new())
+            }
+        };
+
+        #[cfg(not(feature = "serde"))]
+        let (detached_display_tree, detached_display_refs) =
+            (serde_json::Value::Null, Vec::<NodeId>::new());
+
         let mut strong_refs = Vec::new();
+        strong_refs.extend(detached_display_refs);
         if let Some(code_node) = native_function_code {
             strong_refs.push(code_node);
         }
@@ -473,6 +503,7 @@ impl<'gc> Object<'gc> {
                 "function": function,
                 "function_code": native_function_code.map(NodeId::get),
                 "native_value": native_value,
+                "detached_display_tree": detached_display_tree,
             }),
             strong_refs,
             Vec::new(),
@@ -1769,6 +1800,20 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         let mut expected_refs = Vec::new();
+        if !record.payload["detached_display_tree"].is_null() {
+            if !matches!(
+                record.payload["native"].as_str(),
+                Some("button" | "edit_text")
+            ) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            #[cfg(feature = "serde")]
+            expected_refs.extend(crate::avm1::runtime::display_tree_snapshot_object_ids(
+                &record.payload["detached_display_tree"],
+            )?);
+            #[cfg(not(feature = "serde"))]
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
         let super_object = if record.payload["native"].as_str() == Some("super") {
             if !record.payload["function"].is_null()
                 || !record.payload["function_code"].is_null()

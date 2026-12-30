@@ -40,6 +40,8 @@ pub use property_map::PropertyMap;
 use ruffle_common::avm_string::AvmString;
 use ruffle_wstr::WStr;
 pub(crate) use runtime::DetachedCharacterMovie;
+#[cfg(feature = "serde")]
+pub(crate) use runtime::display_tree_snapshot_object_ids;
 pub use runtime::{Avm1, Avm1RuntimeSnapshot};
 pub use value::{Avm1ValueSnapshot, Value};
 

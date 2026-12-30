@@ -2968,6 +2968,27 @@ impl Player {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
                 let target_root_movie = context.stage.movie();
+                if !runtime.preflight_detached_display_roots(&node_types, |character_id, kind| {
+                    context
+                        .library
+                        .library_for_movie(target_root_movie)
+                        .and_then(|library| library.character_by_id(character_id))
+                        .is_some_and(|character| match kind {
+                            "movie_clip" => {
+                                matches!(character, crate::character::Character::MovieClip(_))
+                            }
+                            "button" => {
+                                matches!(character, crate::character::Character::Avm1Button(_))
+                            }
+                            "edit_text" => {
+                                matches!(character, crate::character::Character::EditText(_))
+                            }
+                            "any" => true,
+                            _ => false,
+                        })
+                }) {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
                 if !runtime.preflight_detached_clip_exec_roots(
                     DisplayObject::Stage(context.stage),
                     context.avm1.clip_exec_list_head(),
@@ -13091,6 +13112,385 @@ mod player_state_tests {
             )
         });
         assert!(restored_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_detached_avm1_button_root() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "c".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        let source_button_id = source.mutate_with_update_context(|context| {
+            fn find_button(
+                display: DisplayObject<'_>,
+            ) -> Option<crate::display_object::Avm1Button<'_>> {
+                if let Some(button) = display.as_avm1_button() {
+                    return Some(button);
+                }
+                let container = display.as_container()?;
+                container.iter_render_list().find_map(find_button)
+            }
+
+            let root = DisplayObject::Stage(context.stage);
+            let button = find_button(root).expect("fixture should contain an AVM1 Button");
+            let display_object = DisplayObject::from(button);
+            let mut parent = display_object
+                .parent()
+                .expect("fixture Button should initially be parented")
+                .as_container()
+                .expect("fixture Button parent should be a container");
+            let object = button
+                .object1()
+                .expect("AVM1 Button should have its wrapper object");
+            parent.remove_child(context, display_object);
+            button.set_state(context, crate::display_object::ButtonState::Down);
+            object.set_snapshot_property(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "detachedCheckpointMarker"),
+                Value::Number(73.5),
+                Attribute::empty(),
+            );
+            context.avm1.push(Value::Object(object));
+            button.id()
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let button_node = archive
+            .nodes
+            .iter()
+            .find(|node| {
+                node.type_tag == "avm1.button.v1"
+                    && !node.payload["detached_display_tree"].is_null()
+            })
+            .expect("archive should retain the detached Button's display tree");
+        assert_eq!(button_node.payload["native"], "button");
+        assert_eq!(
+            button_node.payload["detached_display_tree"][0]["character_id"]
+                .as_str()
+                .and_then(|id| id.parse::<u16>().ok()),
+            Some(source_button_id)
+        );
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        let mut invalid_json = serde_json::to_value(&archive).unwrap();
+        invalid_json["avm1_runtime"]["detached_display_roots"][0]["display_tree"][0]["character_id"] =
+            serde_json::json!(u16::MAX.to_string());
+        let invalid_bytes = serde_json::to_vec(&invalid_json).unwrap();
+        let invalid_archive = PlayerStateArchive::from_json(&invalid_bytes).unwrap();
+        let runtime_before_invalid_restore = restored.mutate_with_update_context(|context| {
+            (
+                context.avm1.stack_len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|clip| clip.current_frame()),
+            )
+        });
+        let invalid_result = restored.restore_runtime_archive(&invalid_archive, &swf_hash);
+        assert!(matches!(
+            invalid_result,
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert_eq!(
+            restored.mutate_with_update_context(|context| {
+                (
+                    context.avm1.stack_len(),
+                    context
+                        .stage
+                        .root_clip()
+                        .and_then(DisplayObject::as_movie_clip)
+                        .map(|clip| clip.current_frame()),
+                )
+            }),
+            runtime_before_invalid_restore
+        );
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_button_matches = restored.mutate_with_update_context(|context| {
+            let Value::Object(object) = context.avm1.pop() else {
+                return false;
+            };
+            let crate::avm1::NativeObject::Button(button) = object.native() else {
+                return false;
+            };
+            button.id() == source_button_id
+                && button.state() == Some(crate::display_object::ButtonState::Down)
+                && DisplayObject::from(button).parent().is_none()
+                && matches!(
+                    object.get_snapshot_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "detachedCheckpointMarker",
+                    )),
+                    Some(Value::Number(73.5))
+                )
+        });
+        assert!(restored_button_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_detached_avm1_edit_text_root() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/textfield_text/test.swf");
+        let swf_hash = "d".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        let source_character_id = source.mutate_with_update_context(|context| {
+            fn find_edit_text(
+                display: DisplayObject<'_>,
+            ) -> Option<crate::display_object::EditText<'_>> {
+                if let Some(edit_text) = display.as_edit_text() {
+                    return Some(edit_text);
+                }
+                let container = display.as_container()?;
+                container.iter_render_list().find_map(find_edit_text)
+            }
+
+            let root = DisplayObject::Stage(context.stage);
+            let edit_text = find_edit_text(root).expect("fixture should contain an AVM1 EditText");
+            let display_object = DisplayObject::from(edit_text);
+            let mut parent = display_object
+                .parent()
+                .expect("fixture EditText should initially be parented")
+                .as_container()
+                .expect("fixture EditText parent should be a container");
+            let object = edit_text
+                .object1()
+                .expect("AVM1 EditText should have its wrapper object");
+            edit_text.set_new_text_format(crate::html::TextFormat {
+                font: Some(crate::string::WString::from_utf8("Checkpoint Sans")),
+                size: Some(18.0),
+                bold: Some(false),
+                ..crate::html::TextFormat::default()
+            });
+            parent.remove_child(context, display_object);
+            let text_units = "detached field state".encode_utf16().collect::<Vec<_>>();
+            edit_text.set_text(
+                crate::string::WStr::from_units(text_units.as_slice()),
+                context,
+            );
+            edit_text.set_word_wrap(true, context);
+            edit_text.set_text_format(
+                2,
+                8,
+                crate::html::TextFormat {
+                    bold: Some(true),
+                    italic: Some(true),
+                    ..crate::html::TextFormat::empty()
+                },
+                context,
+            );
+            edit_text.set_selection(Some(crate::display_object::TextSelection::for_range(2, 8)));
+            object.set_snapshot_property(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "detachedCheckpointMarker"),
+                Value::Number(84.25),
+                Attribute::empty(),
+            );
+            context.avm1.push(Value::Object(object));
+            edit_text.id()
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let edit_text_node = archive
+            .nodes
+            .iter()
+            .find(|node| {
+                node.type_tag == "avm1.edit_text.v1"
+                    && !node.payload["detached_display_tree"].is_null()
+            })
+            .expect("archive should retain the detached EditText display tree");
+        assert_eq!(edit_text_node.payload["native"], "edit_text");
+        assert_eq!(
+            edit_text_node.payload["detached_display_tree"][0]["character_id"]
+                .as_str()
+                .and_then(|id| id.parse::<u16>().ok()),
+            Some(source_character_id)
+        );
+        let mut malformed_archive = archive.clone();
+        let malformed_edit_text = malformed_archive
+            .nodes
+            .iter_mut()
+            .find(|node| {
+                node.type_tag == "avm1.edit_text.v1"
+                    && !node.payload["detached_display_tree"].is_null()
+            })
+            .expect("archive should contain the EditText wrapper");
+        malformed_edit_text.payload["detached_display_tree"][0]["edit_text"]["text_format_spans"]
+            [0]["end"] = serde_json::json!(u64::MAX);
+        assert!(malformed_archive.validate().is_err());
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_edit_text_matches = restored.mutate_with_update_context(|context| {
+            let Value::Object(object) = context.avm1.pop() else {
+                return false;
+            };
+            let crate::avm1::NativeObject::EditText(edit_text) = object.native() else {
+                return false;
+            };
+            let default_format = edit_text.new_text_format();
+            let first_range = edit_text.text_format(0, 2);
+            let formatted_range = edit_text.text_format(2, 8);
+            edit_text.id() == source_character_id
+                && edit_text.text().to_string() == "detached field state"
+                && edit_text.is_word_wrap()
+                && default_format.size == Some(18.0)
+                && default_format
+                    .font
+                    .as_ref()
+                    .is_some_and(|font| font.as_wstr().to_string() == "Checkpoint Sans")
+                && first_range.bold == Some(false)
+                && formatted_range.bold == Some(true)
+                && formatted_range.italic == Some(true)
+                && edit_text
+                    .selection()
+                    .is_some_and(|selection| selection.from() == 2 && selection.to() == 8)
+                && DisplayObject::from(edit_text).parent().is_none()
+                && matches!(
+                    object.get_snapshot_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "detachedCheckpointMarker",
+                    )),
+                    Some(Value::Number(84.25))
+                )
+        });
+        assert!(restored_edit_text_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_detached_runtime_edit_text_root() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/textfield_text/test.swf");
+        let swf_hash = "e".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let mut root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("fixture should expose a root MovieClip");
+            let display_object: DisplayObject<'_> = crate::display_object::EditText::new(
+                context,
+                root.movie(),
+                14.0,
+                19.0,
+                125.0,
+                28.0,
+            )
+            .into();
+            root.replace_at_depth(context, display_object, 4700);
+            display_object.post_instantiation(
+                context,
+                None,
+                crate::vminterface::Instantiator::Avm1,
+                false,
+            );
+            let edit_text = display_object.as_edit_text().unwrap();
+            let object = display_object
+                .object1()
+                .expect("created TextField should have an AVM1 wrapper");
+            let text_units = "runtime edit state".encode_utf16().collect::<Vec<_>>();
+            edit_text.set_text(
+                crate::string::WStr::from_units(text_units.as_slice()),
+                context,
+            );
+            edit_text.set_word_wrap(true, context);
+            root.remove_child(context, display_object);
+            context.avm1.push(Value::Object(object));
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert!(archive.nodes.iter().any(|node| {
+            node.type_tag == "avm1.edit_text.v1"
+                && node.payload["detached_display_tree"][0]["character_id"] == "0"
+        }));
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_edit_text_matches = restored.mutate_with_update_context(|context| {
+            let Value::Object(object) = context.avm1.pop() else {
+                return false;
+            };
+            let crate::avm1::NativeObject::EditText(edit_text) = object.native() else {
+                return false;
+            };
+            let bounds = DisplayObject::from(edit_text)
+                .local_bounds(crate::display_object::BoundsMode::Script);
+            edit_text.id() == 0
+                && edit_text.text().to_string() == "runtime edit state"
+                && edit_text.is_word_wrap()
+                && bounds.width().to_pixels() == 125.0
+                && bounds.height().to_pixels() == 28.0
+                && DisplayObject::from(edit_text).parent().is_none()
+        });
+        assert!(restored_edit_text_matches);
     }
 
     #[test]
