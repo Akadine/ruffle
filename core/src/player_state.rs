@@ -8,6 +8,7 @@ use crate::avm1::Avm1RuntimeSnapshot;
 use crate::tag_utils::{SwfMovieData, SwfMovieDataSnapshot};
 use gc_arena::{Gc, GcWeak, Mutation};
 use ruffle_wstr::{Units, WStr, WString};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
@@ -299,7 +300,7 @@ pub struct Avm2DomainRecord {
 }
 
 /// Stable per-Player identity for a loaded AVM2 TranslationUnit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Avm2TranslationUnitRecord {
     /// Stable registry index within this Player.
@@ -311,6 +312,19 @@ pub struct Avm2TranslationUnitRecord {
     /// Exact number of class entries in this ABC file, when available.
     #[cfg_attr(feature = "serde", serde(default))]
     pub class_count: Option<u32>,
+    /// SHA-256 of the canonical ABC encoding, used to bind IDs across bootstrap.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub abc_sha256: Option<String>,
+}
+
+/// Encode an ABC in its canonical SWF representation and return its stable digest.
+pub(crate) fn abc_file_sha256(abc: &swf::avm2::types::AbcFile) -> Option<String> {
+    let mut bytes = Vec::new();
+    swf::avm2::write::Writer::new(&mut bytes)
+        .write(abc.clone())
+        .ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Versioned engine-native snapshot envelope. A complete archive contains all
@@ -730,7 +744,13 @@ impl PlayerStateArchive {
                     .enumerate()
                     .any(|(index, unit)| {
                         unit.id != index as u32
-                            || (self.version >= 29 && unit.live && unit.class_count.is_none())
+                            || (self.version >= 29
+                                && unit.live
+                                && (unit.class_count.is_none() || unit.abc_sha256.is_none()))
+                            || unit.abc_sha256.as_ref().is_some_and(|hash| {
+                                hash.len() != 64
+                                    || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            })
                             || (unit.live
                                 && !unit.domain_id.is_some_and(|domain_id| {
                                     self.avm2_domains
@@ -738,7 +758,9 @@ impl PlayerStateArchive {
                                         .is_some_and(|domain| domain.live)
                                 }))
                             || (!unit.live
-                                && (unit.domain_id.is_some() || unit.class_count.is_some()))
+                                && (unit.domain_id.is_some()
+                                    || unit.class_count.is_some()
+                                    || unit.abc_sha256.is_some()))
                     }))
         {
             return Err(PlayerStateArchiveError::InvalidTranslationUnitRegistry);

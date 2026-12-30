@@ -15,15 +15,12 @@ Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects with dimensions
 Embedded SWF video streams, NetStream-backed videos, and decoded/attached stream state remain fail-closed.
 Schema 28 adds built-in AVM2 `SimpleButton` StageObjects with current state, tracking/enabled/cursor flags, four state-child identities, and child transforms.
 Custom button subclasses and unsupported state-child graphs remain fail-closed.
-Schema 29 records each live AVM2 TranslationUnit's exact ABC class count, enabling per-record class-index bounds for units absent on the target; pre-v29 archives retain a conservative SWF-table fallback.
-Cold bootstrap may register extra root ABC units before Loader units, shifting archived unit IDs; remapping or fail-closed preflight of those bindings remains open.
+Schema 29 records an exact class count and canonical ABC SHA-256 per live TranslationUnit. Class-descriptor references are checked against the target or a predicted root-then-LoadBytes bootstrap sequence, and domain/count/hash mismatches fail before mutation. Pre-v29 archives retain a conservative SWF-table fallback. Method/script unit references and Loader domain/ABC dependencies remain open.
 A full `restore_runtime_archive` regression roots a live button through an application Script global and cold-restores it in a fresh Player.
 Restore checks known target-library MovieClip, Graphic, MorphShape, Text, EditText, Bitmap, and SimpleButton character types before domain/bootstrap mutation.
 If the referenced movie is archived LoadBytes data, it verifies the character definition in that SWF snapshot first.
 Missing or wrong-type characters are rejected with the Player unchanged.
-ABC class descriptors are checked against live archived TranslationUnit/domain records before bootstrap, and against domain/class-count metadata for TranslationUnits already present on the target.
-For absent units, indexes are checked against the exact per-TranslationUnit class count stored in schema 29.
-This does not yet remap IDs when cold root/Loader bootstrap produces a different unit order.
+For existing target units, each class descriptor verifies its archived domain, class count, and canonical ABC hash. For absent schema-29 units, preflight predicts current-frame root ABCs followed by each LoadBytes movie's frame-zero ABCs in registration order; a candidate ID is accepted only when domain, count, and hash all match. Shifted or unbound IDs fail before mutation rather than being remapped. Pre-v29 archives keep the conservative class-count fallback.
 Pre-v29 archives without that metadata retain the conservative domain-wide SWF class-count fallback.
 Regressions reject malformed unit references and out-of-range indexes for both loaded and bootstrap-only class dependencies while leaving target registries/frame unchanged.
 TextBlock scalar state, TextElement text/null state, rotation, ordered GroupElement children, and GraphicElement state restore through allocation-then-link passes, including cycles and shared display-object identity.

@@ -434,6 +434,7 @@ impl<'gc> Avm2<'gc> {
                         class_count: Some(
                             u32::try_from(unit.abc().classes.len()).unwrap_or(u32::MAX),
                         ),
+                        abc_sha256: crate::player_state::abc_file_sha256(unit.abc().as_ref()),
                     }
                 } else {
                     Avm2TranslationUnitRecord {
@@ -441,6 +442,7 @@ impl<'gc> Avm2<'gc> {
                         domain_id: None,
                         live: false,
                         class_count: None,
+                        abc_sha256: None,
                     }
                 }
             })
