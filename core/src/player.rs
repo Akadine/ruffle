@@ -2809,6 +2809,15 @@ impl Player {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
         self.validate_state_header_for_restore(&archive.header)?;
+        let avm1_dependencies_resolve = self.mutate_with_update_context(|context| {
+            archive.avm1_runtime.as_ref().is_some_and(|runtime| {
+                runtime.preflight_external_callable_paths(context)
+                    && runtime.preflight_display_tree_root(context)
+            })
+        });
+        if !avm1_dependencies_resolve {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
             let result = (|| {
@@ -2943,6 +2952,15 @@ impl Player {
         &mut self,
         archive: &PlayerStateArchive,
     ) -> Result<(), PlayerStateOperationError> {
+        let avm1_dependencies_resolve = self.mutate_with_update_context(|context| {
+            archive.avm1_runtime.as_ref().is_none_or(|runtime| {
+                runtime.preflight_external_callable_paths(context)
+                    && runtime.preflight_display_tree_root(context)
+            })
+        });
+        if !avm1_dependencies_resolve {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         if !archive.avm2_domains.is_empty() {
             let target_domains = self.mutate_with_update_context(|context| {
                 context.avm2.snapshot_domain_registry(context.gc_context)
@@ -9424,6 +9442,94 @@ mod player_state_tests {
             .with_autoplay(false)
             .build();
         let mut restored = player.lock().unwrap();
+        let mut invalid_display_root_json = serde_json::to_value(&decoded).unwrap();
+        invalid_display_root_json["avm1_runtime"]["display_tree"][0]["character_id"] =
+            serde_json::json!("different-root");
+        let invalid_display_root: PlayerStateArchive =
+            serde_json::from_value(invalid_display_root_json).unwrap();
+        let before_invalid_display_root = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert!(matches!(
+            restored.restore_avm1_runtime_archive(&invalid_display_root, &swf_hash),
+            Err(PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let after_invalid_display_root = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert_eq!(after_invalid_display_root, before_invalid_display_root);
+
+        let mut invalid_callable_path_json = serde_json::to_value(&decoded).unwrap();
+        invalid_callable_path_json["avm1_runtime"]["external_callable_bindings"][0]["path"] = serde_json::json!([{
+            "wide": false,
+            "units": [95, 110, 111, 83, 117, 99, 104, 67, 97, 108, 108, 97, 98, 108, 101, 71, 108, 111, 98, 97, 108]
+        }]);
+        let invalid_callable_path: PlayerStateArchive =
+            serde_json::from_value(invalid_callable_path_json).unwrap();
+        let before_invalid_callable_path = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert!(matches!(
+            restored.restore_avm1_runtime_archive(&invalid_callable_path, &swf_hash),
+            Err(PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let after_invalid_callable_path = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert_eq!(after_invalid_callable_path, before_invalid_callable_path);
+
         let mut invalid_clip_exec_path_json = serde_json::to_value(&decoded).unwrap();
         let clip_exec_entries = invalid_clip_exec_path_json["avm1_runtime"]["clip_exec_entries"]
             .as_array_mut()

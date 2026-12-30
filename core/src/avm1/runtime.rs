@@ -1096,6 +1096,82 @@ impl Avm1RuntimeSnapshot {
             })
     }
 
+    /// Check whether every archived external callable can be rebound through
+    /// the target Player's current globals without changing them.
+    pub(crate) fn preflight_external_callable_paths<'gc>(
+        &self,
+        context: &UpdateContext<'gc>,
+    ) -> bool {
+        let avm1 = &*context.avm1;
+        self.external_callable_bindings.iter().all(|binding| {
+            if binding.path.is_empty() {
+                return false;
+            }
+            let mut source = if binding.is_case_sensitive {
+                avm1.env_case_sensitive.global_scope.locals_cell()
+            } else {
+                avm1.env_case_insensitive.global_scope.locals_cell()
+            };
+            let Some(data_path_len) = binding
+                .path
+                .len()
+                .checked_sub(usize::from(binding.accessor.is_some()))
+            else {
+                return false;
+            };
+            for segment in &binding.path[..data_path_len] {
+                let Some(name) = segment.to_wstring() else {
+                    return false;
+                };
+                let name = AvmString::new(context.gc_context, name);
+                let Some(Value::Object(object)) = source
+                    .snapshot_properties()
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == name)
+                    .map(|(_, property)| property.data())
+                else {
+                    return false;
+                };
+                source = object;
+            }
+            if let Some(accessor) = binding.accessor {
+                let Some(segment) = binding.path.last() else {
+                    return false;
+                };
+                let Some(name) = segment.to_wstring() else {
+                    return false;
+                };
+                let name = AvmString::new(context.gc_context, name);
+                let Some(property) = source
+                    .snapshot_properties()
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == name)
+                    .map(|(_, property)| property)
+                else {
+                    return false;
+                };
+                let Some(accessor_object) = (match accessor {
+                    ExternalCallableAccessor::Getter => property.getter(),
+                    ExternalCallableAccessor::Setter => property.setter(),
+                }) else {
+                    return false;
+                };
+                source = accessor_object;
+            }
+            matches!(source.native(), NativeObject::Function(_))
+        })
+    }
+
+    /// Reject a display-tree root identity mismatch before graph/bootstrap work.
+    pub(crate) fn preflight_display_tree_root<'gc>(&self, context: &UpdateContext<'gc>) -> bool {
+        let Some(root) = self.display_tree.iter().find(|node| node.path.is_empty()) else {
+            return false;
+        };
+        let stage = DisplayObject::Stage(context.stage);
+        root.character_id == format!("{:?}", stage.id())
+            && root.depth == format!("{:?}", stage.depth())
+    }
+
     /// Restore these values after all referenced graph shells have been allocated.
     pub(crate) fn restore_into<'gc>(
         &self,
