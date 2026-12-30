@@ -59,7 +59,7 @@ display classes remain fail-closed. Known target-library display-character misma
 EditText, Bitmap, and SimpleButton are rejected before domain/bootstrap mutation. When a referenced
 SWF definition is only present in the archive's LoadBytes movie table, the same character ID/type
 check runs against that archived SWF before bootstrap. Cold-restore regressions verify the target's
-Script globals, domains, TranslationUnits, stage frame, and Loader count remain unchanged. Detached AVM1 clip-execution roots now preflight against either a unique existing detached target clip or an available MovieClip template in the target root SWF, avoiding a late instantiate failure. Nested detached subtree dependencies and other target-dependent graph/bootstrap failures remain non-transactional.
+Script globals, domains, TranslationUnits, stage frame, and Loader count remain unchanged. Detached AVM1 clip-execution roots preflight against a unique target clip or root-SWF MovieClip template. Function-object, external-callable and native-alias references require exact node tags; queued ClipExecIndex targets are range checked; detached subtree manifests validate path continuity, sibling depths and node scalars before restore. Nested child-template availability and other target-dependent graph/bootstrap failures remain non-transactional.
 Bootstrap must stay free of frame scripts, class
 initializers, and Loader callbacks.
 

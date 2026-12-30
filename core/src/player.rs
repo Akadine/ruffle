@@ -10007,6 +10007,50 @@ mod player_state_tests {
             invalid_target_after, invalid_target_before,
             "an unavailable detached-clip root must reject before mutation"
         );
+
+        let mut invalid_detached_child_json: serde_json::Value =
+            serde_json::from_str(&json).unwrap();
+        let detached_tree = invalid_detached_child_json["avm1_runtime"]["clip_exec_entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|entry| entry.get_mut("DetachedClip"))
+            .and_then(|entry| entry["display_tree"].as_array_mut())
+            .expect("archive should contain the detached clip display tree");
+        let mut detached_child = detached_tree
+            .iter()
+            .find(|node| node["path"].as_array().is_some_and(Vec::is_empty))
+            .expect("detached clip display tree should have a root")
+            .clone();
+        detached_child["path"] = serde_json::json!([u32::MAX]);
+        detached_tree.push(detached_child);
+        let invalid_detached_child: PlayerStateArchive =
+            serde_json::from_value(invalid_detached_child_json).unwrap();
+        assert!(matches!(
+            invalid_detached_child.validate_swf(&swf_hash),
+            Err(crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData)
+        ));
+        assert!(
+            invalid_target
+                .restore_runtime_archive(&invalid_detached_child, &swf_hash)
+                .is_err()
+        );
+        let invalid_detached_child_after = invalid_target.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                context.post_frame_callbacks.len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert_eq!(invalid_detached_child_after, invalid_target_before);
         drop(invalid_target);
 
         let target_player = make_player();
@@ -10286,6 +10330,114 @@ mod player_state_tests {
             after_invalid_display_child_path,
             before_invalid_clip_exec_path
         );
+
+        let mut invalid_action_target_json = serde_json::to_value(&decoded).unwrap();
+        invalid_action_target_json["avm1_runtime"]["action_queue"] = serde_json::json!([{
+            "clip_target": {"ClipExecIndex": u32::MAX},
+            "action_type": {"Normal": {"bytecode": [], "name": "MovieClipAction"}},
+            "is_unload": false,
+        }]);
+        let invalid_action_target: PlayerStateArchive =
+            serde_json::from_value(invalid_action_target_json).unwrap();
+        assert!(matches!(
+            restored.restore_avm1_runtime_archive(&invalid_action_target, &swf_hash),
+            Err(PlayerStateOperationError::Archive(
+                crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData
+            ))
+        ));
+        let after_invalid_action_target = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert_eq!(after_invalid_action_target, before_invalid_clip_exec_path);
+
+        let mut invalid_function_root_json = serde_json::to_value(&decoded).unwrap();
+        let external_function_node_id = invalid_function_root_json["nodes"]
+            .as_array()
+            .and_then(|nodes| {
+                nodes
+                    .iter()
+                    .find(|node| node["type_tag"] == "avm1.external_function.v1")
+            })
+            .and_then(|node| node.get("id"))
+            .cloned()
+            .expect("archive should contain an external function node");
+        invalid_function_root_json["avm1_runtime"]["function_object_ids"][0] =
+            external_function_node_id;
+        let invalid_function_root: PlayerStateArchive =
+            serde_json::from_value(invalid_function_root_json).unwrap();
+        assert!(matches!(
+            restored.restore_avm1_runtime_archive(&invalid_function_root, &swf_hash),
+            Err(PlayerStateOperationError::Archive(
+                crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData
+            ))
+        ));
+        let after_invalid_function_root = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert_eq!(after_invalid_function_root, before_invalid_clip_exec_path);
+
+        let mut invalid_callable_alias_json = serde_json::to_value(&decoded).unwrap();
+        let function_node_id = invalid_callable_alias_json["avm1_runtime"]["function_object_ids"]
+            .as_array()
+            .and_then(|ids| ids.first())
+            .cloned()
+            .expect("archive should have a function object node");
+        let native_alias = invalid_callable_alias_json["avm1_runtime"]["native_callable_aliases"]
+            .as_array_mut()
+            .expect("archive should contain native callable aliases");
+        native_alias.push(serde_json::json!({
+            "node_id": function_node_id,
+            "code_node": function_node_id,
+        }));
+        let invalid_callable_alias: PlayerStateArchive =
+            serde_json::from_value(invalid_callable_alias_json).unwrap();
+        assert!(matches!(
+            restored.restore_avm1_runtime_archive(&invalid_callable_alias, &swf_hash),
+            Err(PlayerStateOperationError::Archive(
+                crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData
+            ))
+        ));
+        let after_invalid_callable_alias = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert_eq!(after_invalid_callable_alias, before_invalid_clip_exec_path);
+
         restored
             .restore_avm1_runtime_archive(&decoded, &swf_hash)
             .unwrap();

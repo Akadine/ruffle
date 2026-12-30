@@ -1058,6 +1058,17 @@ impl Avm1RuntimeSnapshot {
             node_types
                 .get(&id)
                 .is_none_or(|tag| tag.starts_with("avm1."))
+        }) && self.function_object_ids.iter().all(|id| {
+            node_types.get(id).copied()
+                == Some(crate::avm1::object::FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG)
+        }) && self.external_callable_bindings.iter().all(|binding| {
+            node_types.get(&binding.node_id).copied()
+                == Some(crate::avm1::object::EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG)
+        }) && self.native_callable_aliases.iter().all(|alias| {
+            node_types.get(&alias.node_id).copied()
+                == Some(crate::avm1::object::NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG)
+                && node_types.get(&alias.code_node).copied()
+                    == Some(crate::avm1::object::EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG)
         })
     }
 
@@ -1117,6 +1128,69 @@ impl Avm1RuntimeSnapshot {
                 matches!(entry, ClipExecEntrySnapshot::DisplayPath(path) if !movie_clip_paths.contains(path))
             })
         {
+            return false;
+        }
+
+        fn valid_detached_display_tree(nodes: &[DisplayTreeNodeSnapshot]) -> bool {
+            let paths = nodes
+                .iter()
+                .map(|node| node.path.clone())
+                .collect::<HashSet<_>>();
+            if paths.len() != nodes.len() || !paths.contains(&Vec::new()) {
+                return false;
+            }
+            let mut child_indices = HashMap::<Vec<u32>, HashSet<u32>>::new();
+            let mut child_depths = HashMap::<Vec<u32>, HashSet<i32>>::new();
+            for node in nodes {
+                let Some(depth) = node.depth.parse::<i32>().ok() else {
+                    return false;
+                };
+                if node.path.len() > 512
+                    || node.character_id.parse::<u16>().is_err()
+                    || node
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| name.to_wstring().is_none())
+                {
+                    return false;
+                }
+                if !node.path.is_empty() {
+                    let parent = &node.path[..node.path.len() - 1];
+                    if !paths.contains(parent)
+                        || !child_indices
+                            .entry(parent.to_vec())
+                            .or_default()
+                            .insert(*node.path.last().unwrap())
+                        || !child_depths
+                            .entry(parent.to_vec())
+                            .or_default()
+                            .insert(depth)
+                    {
+                        return false;
+                    }
+                }
+            }
+            !child_indices.values().any(|indices| {
+                indices.iter().max().is_some_and(|max_index| {
+                    u64::try_from(indices.len()).ok() != Some(u64::from(*max_index) + 1)
+                })
+            })
+        }
+
+        let clip_exec_count = if self.clip_exec_entries.is_empty() {
+            self.clip_exec_paths.len()
+        } else {
+            self.clip_exec_entries.len()
+        };
+        if self.clip_exec_entries.iter().any(|entry| {
+            matches!(entry, ClipExecEntrySnapshot::DetachedClip { display_tree } if !valid_detached_display_tree(display_tree))
+        }) || self.action_queue.iter().any(|action| {
+            matches!(
+                action.clip_target,
+                ActionTargetSnapshot::ClipExecIndex(index)
+                    if usize::try_from(index).ok().is_none_or(|index| index >= clip_exec_count)
+            )
+        }) {
             return false;
         }
 
