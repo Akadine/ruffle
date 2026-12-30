@@ -1,7 +1,7 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
-use crate::avm1::object::{NativeObject, stage_object};
+use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
 use crate::avm1::{Avm1ValueSnapshot, ObjectPtr, Value};
@@ -278,52 +278,87 @@ impl<'gc> Object<'gc> {
             )?;
             return Ok(id);
         }
-        let (type_tag, native_kind, case_sensitive, native_function_code) = match data.native {
-            NativeObject::None => (OBJECT_SNAPSHOT_TYPE_TAG, "none", true, None),
-            NativeObject::Array(_) => (OBJECT_SNAPSHOT_TYPE_TAG, "array", true, None),
-            NativeObject::MovieClip(clip) => (
-                DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
-                "movie_clip",
-                clip.swf_version() >= 7,
-                None,
-            ),
-            NativeObject::Button(button) => (
-                BUTTON_SNAPSHOT_TYPE_TAG,
-                "button",
-                button.swf_version() >= 7,
-                None,
-            ),
-            NativeObject::EditText(edit_text) => (
-                EDIT_TEXT_SNAPSHOT_TYPE_TAG,
-                "edit_text",
-                edit_text.swf_version() >= 7,
-                None,
-            ),
-            NativeObject::Function(function) => {
-                if let Some(swf_version) = function.snapshot_swf_version() {
-                    (
-                        FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG,
-                        "function_action",
-                        swf_version >= 7,
-                        None,
-                    )
-                } else {
-                    let identity = function
-                        .native_identity()
-                        .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
-                    let code_node = graph
-                        .native_callable_node(&identity)
-                        .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
-                    (
-                        NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG,
-                        "function_alias",
-                        true,
-                        Some(code_node),
-                    )
+        let (type_tag, native_kind, case_sensitive, native_function_code, native_value) =
+            match data.native {
+                NativeObject::None => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "none",
+                    true,
+                    None,
+                    serde_json::Value::Null,
+                ),
+                NativeObject::Array(_) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "array",
+                    true,
+                    None,
+                    serde_json::Value::Null,
+                ),
+                NativeObject::Bool(value) => {
+                    (OBJECT_SNAPSHOT_TYPE_TAG, "bool", true, None, json!(value))
                 }
-            }
-            _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
-        };
+                NativeObject::Number(value) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "number",
+                    true,
+                    None,
+                    json!({"bits":value.value().to_bits()}),
+                ),
+                NativeObject::String(value) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "string",
+                    true,
+                    None,
+                    SnapshotString::from_wstr(value.as_wstr()).to_json_value(),
+                ),
+                NativeObject::MovieClip(clip) => (
+                    DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
+                    "movie_clip",
+                    clip.swf_version() >= 7,
+                    None,
+                    serde_json::Value::Null,
+                ),
+                NativeObject::Button(button) => (
+                    BUTTON_SNAPSHOT_TYPE_TAG,
+                    "button",
+                    button.swf_version() >= 7,
+                    None,
+                    serde_json::Value::Null,
+                ),
+                NativeObject::EditText(edit_text) => (
+                    EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+                    "edit_text",
+                    edit_text.swf_version() >= 7,
+                    None,
+                    serde_json::Value::Null,
+                ),
+                NativeObject::Function(function) => {
+                    if let Some(swf_version) = function.snapshot_swf_version() {
+                        (
+                            FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG,
+                            "function_action",
+                            swf_version >= 7,
+                            None,
+                            serde_json::Value::Null,
+                        )
+                    } else {
+                        let identity = function
+                            .native_identity()
+                            .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
+                        let code_node = graph
+                            .native_callable_node(&identity)
+                            .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
+                        (
+                            NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG,
+                            "function_alias",
+                            true,
+                            Some(code_node),
+                            serde_json::Value::Null,
+                        )
+                    }
+                }
+                _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+            };
         let (id, is_new) = graph.begin_node(self.0, type_tag)?;
         if !is_new {
             return Ok(id);
@@ -421,6 +456,7 @@ impl<'gc> Object<'gc> {
                 "watchers": watchers,
                 "function": function,
                 "function_code": native_function_code.map(NodeId::get),
+                "native_value": native_value,
             }),
             strong_refs,
             Vec::new(),
@@ -1621,9 +1657,22 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
         payload: &serde_json::Value,
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
         let native = match payload["native"].as_str() {
-            Some("none") => NativeObject::None,
+            Some("none" | "array" | "super") if !payload["native_value"].is_null() => {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            Some("none" | "super") => NativeObject::None,
             Some("array") => NativeObject::Array(()),
-            Some("super") => NativeObject::None,
+            Some("bool") if payload["native_value"].as_bool().is_some() => NativeObject::None,
+            Some("number") if payload["native_value"]["bits"].as_u64().is_some() => {
+                NativeObject::None
+            }
+            Some("string")
+                if SnapshotString::from_json_value(&payload["native_value"])
+                    .and_then(|value| value.to_wstring())
+                    .is_some() =>
+            {
+                NativeObject::None
+            }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         Ok(Gc::erase(Gc::new(
@@ -1647,6 +1696,27 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
         if !record.weak_refs.is_empty() {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
+        let boxed_native = match record.payload["native"].as_str() {
+            Some("bool") => Some(NativeObject::Bool(
+                record.payload["native_value"]
+                    .as_bool()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )),
+            Some("number") => Some(NativeObject::Number(BoxedF64::new(
+                mc,
+                f64::from_bits(
+                    record.payload["native_value"]["bits"]
+                        .as_u64()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+            ))),
+            Some("string") => Some(NativeObject::String(snapshot_string_from_json(
+                mc,
+                &record.payload["native_value"],
+            )?)),
+            _ if record.payload["native_value"].is_null() => None,
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
         let mut expected_refs = Vec::new();
         let super_object = if record.payload["native"].as_str() == Some("super") {
             if !record.payload["function"].is_null()
@@ -1773,6 +1843,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
         // SAFETY: the restorer dispatched this record to its registered object codec.
         let object = unsafe { Gc::cast::<RefLock<ObjectData<'gc>>>(shell) };
         let mut data = object.borrow_mut(mc);
+        if let Some(native) = boxed_native {
+            data.native = native;
+        }
         if let Some(super_object) = super_object {
             data.native = NativeObject::Super(super_object);
         }
@@ -2014,6 +2087,7 @@ mod snapshot_tests {
         restore_player_state_graph,
     };
     use gc_arena::{Arena, Rootable};
+    use ruffle_wstr::Units;
 
     #[derive(Collect)]
     #[collect(no_drop)]
@@ -2108,6 +2182,80 @@ mod snapshot_tests {
                 panic!("back property should retain its object reference");
             };
             assert!(Object::ptr_eq(restored_first, restored_back));
+        });
+    }
+
+    #[test]
+    fn boxed_primitive_objects_round_trip_native_payloads_losslessly() {
+        let arena = Arena::<Rootable![TestRoot<'_>]>::new(|mc| TestRoot {
+            restore_shells: Gc::new(mc, RefLock::new(Vec::new())),
+        });
+        arena.mutate(|mc, root| {
+            let number_bits = 0x7ff8_0000_0000_0042;
+            let string_units = [0xD800, u16::from(b'x')];
+            let boxed_bool = Object::new_without_proto(mc);
+            boxed_bool.0.borrow_mut(mc).native = NativeObject::Bool(true);
+            let boxed_number = Object::new_without_proto(mc);
+            boxed_number.0.borrow_mut(mc).native =
+                NativeObject::Number(BoxedF64::new(mc, f64::from_bits(number_bits)));
+            let boxed_string = Object::new_without_proto(mc);
+            boxed_string.0.borrow_mut(mc).native = NativeObject::String(AvmString::new(
+                mc,
+                WStr::from_units(Units::Wide(&string_units[..])).to_owned(),
+            ));
+            let objects = [boxed_bool, boxed_number, boxed_string];
+            let mut writer = PlayerStateGraphBuilder::new(
+                "4".repeat(64),
+                PlayerStateHeader {
+                    version: PLAYER_STATE_HEADER_VERSION,
+                    frames_advanced_total: 8,
+                    current_frame: Some(3),
+                    frame_rate: 12.0,
+                    frame_accumulator_ms: 0.0,
+                    time_offset: 0,
+                    wall_clock_elapsed_ms: 10,
+                    forced_frame_rate: false,
+                    time_til_next_timer_ms: None,
+                    actions_since_timeout_check: 0,
+                    rng: AvmRngState::default(),
+                },
+            );
+            let ids = objects
+                .into_iter()
+                .map(|object| {
+                    let id = object.snapshot_node(mc, &mut writer).unwrap();
+                    writer.add_root(id);
+                    id
+                })
+                .collect::<Vec<_>>();
+            let archive = writer.finish().unwrap();
+            let codecs = crate::avm1::player_state_node_codecs();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = root.restore_shells.borrow_mut(mc);
+            let graph =
+                restore_player_state_graph(&archive, mc, &mut restore_shells, &codec_refs).unwrap();
+
+            let restored_bool = Object::from_snapshot_node(&graph, ids[0]).unwrap();
+            assert!(matches!(
+                restored_bool.0.borrow().native,
+                NativeObject::Bool(true)
+            ));
+            let restored_number = Object::from_snapshot_node(&graph, ids[1]).unwrap();
+            assert!(matches!(
+                restored_number.0.borrow().native,
+                NativeObject::Number(value) if value.value().to_bits() == number_bits
+            ));
+            let restored_string = Object::from_snapshot_node(&graph, ids[2]).unwrap();
+            let restored_string = restored_string.0.borrow();
+            let NativeObject::String(restored_string) = restored_string.native else {
+                panic!("boxed string should retain its native wrapper");
+            };
+            let restored_string = SnapshotString::from_wstr(restored_string.as_wstr());
+            assert!(restored_string.wide);
+            assert_eq!(restored_string.units, string_units);
         });
     }
 }

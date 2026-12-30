@@ -13100,6 +13100,20 @@ mod player_state_tests {
         let object = player.enter_arena_mut(|mc, root, _| {
             let object = Object::new_without_proto(mc);
             root.avm1.push(Value::Number(17.25));
+            let strings = crate::string::StringContext::from_parts(mc, &mut root.interner);
+            let boxed_bool = Object::new_with_native(
+                &strings,
+                None::<Value<'_>>,
+                crate::avm1::NativeObject::Bool(true),
+            );
+            let boxed_string = Object::new_with_native(
+                &strings,
+                None::<Value<'_>>,
+                crate::avm1::NativeObject::String(AvmString::new_utf8(mc, "boxed")),
+            );
+            drop(strings);
+            root.avm1.push(Value::Object(boxed_bool));
+            root.avm1.push(Value::Object(boxed_string));
             *root.avm1.get_register_mut(1).unwrap() = Value::Bool(true);
             *root.avm1.get_register_mut(2).unwrap() = Value::Object(object);
             root.avm1
@@ -13181,15 +13195,17 @@ mod player_state_tests {
             stage.base().set_visible_state(true);
             DisplayObjectBase::set_name_state(&Gc::write(mc, stage.base()), None);
         });
-        let restored_handles = player
+        let restored_player = PlayerBuilder::new().build();
+        let mut restored_player = restored_player.lock().unwrap();
+        let restored_handles = restored_player
             .restore_avm1_object_archive(&decoded, &swf_hash)
             .unwrap();
         assert_eq!(restored_handles.len(), 1);
-        let restored_archive = player
+        let restored_archive = restored_player
             .snapshot_avm1_object_archive(&restored_handles[0], &swf_hash)
             .unwrap();
         assert_eq!(archive.nodes, restored_archive.nodes);
-        let avm1_state = player.enter_arena(|mc, root, _| {
+        let avm1_state = restored_player.enter_arena(|mc, root, _| {
             let restored_object = restored_handles[0].fetch_from_root_set(&root.dynamic_root);
             let register_keeps_object = matches!(
                 root.avm1.get_register(2),
@@ -13232,7 +13248,7 @@ mod player_state_tests {
                     .is_none(),
             )
         });
-        assert_eq!(avm1_state.0, 1);
+        assert_eq!(avm1_state.0, 3);
         assert!(avm1_state.1);
         assert!(avm1_state.2);
         assert!(avm1_state.3);
@@ -13241,7 +13257,7 @@ mod player_state_tests {
         assert!(avm1_state.6);
         assert!(avm1_state.7);
         assert!(avm1_state.8);
-        let restored_stage_state = player.enter_arena(|_, root, _| {
+        let restored_stage_state = restored_player.enter_arena(|_, root, _| {
             let stage = DisplayObject::Stage(root.stage);
             (
                 stage.base().matrix(),
