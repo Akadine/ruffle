@@ -2818,6 +2818,7 @@ impl Player {
         if !avm1_dependencies_resolve {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
+        self.preflight_target_display_characters(archive)?;
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
             let result = (|| {
@@ -2854,6 +2855,78 @@ impl Player {
         self.mutate_with_update_context(|context| -> Result<(), PlayerStateOperationError> {
             let mut target_movies = HashMap::new();
             let mut archived_movie_characters = HashMap::new();
+            if let Some(runtime) = &archive.avm1_runtime {
+                let node_types = archive
+                    .nodes
+                    .iter()
+                    .map(|node| (node.id, node.type_tag.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let loader_paths = archive
+                    .nodes
+                    .iter()
+                    .filter(|node| node.type_tag == "ruffle.avm2.loader_stage_object.v1")
+                    .filter_map(|node| {
+                        crate::player_state::DisplayObjectPathSnapshot::from_json_value(
+                            &node.payload["display_path"],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if !runtime.preflight_display_tree_container_paths(
+                    DisplayObject::Stage(context.stage),
+                    &node_types,
+                    &loader_paths,
+                ) {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
+                let character_requirements = runtime
+                    .display_tree_character_requirements(&node_types)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                for (character_id, expected_kind) in character_requirements {
+                    let target_has_character = context.library.known_movies().any(|movie| {
+                        context
+                            .library
+                            .library_for_movie(movie)
+                            .and_then(|library| library.character_by_id(character_id))
+                            .is_some_and(|character| match expected_kind {
+                                "movie_clip" => {
+                                    matches!(character, crate::character::Character::MovieClip(_))
+                                }
+                                "button" => {
+                                    matches!(character, crate::character::Character::Avm1Button(_))
+                                }
+                                "edit_text" => {
+                                    matches!(character, crate::character::Character::EditText(_))
+                                }
+                                _ => false,
+                            })
+                    });
+                    if target_has_character {
+                        continue;
+                    }
+                    let mut archived_has_character = false;
+                    for (movie_id, snapshot) in archive.swf_movies.iter().enumerate() {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            archived_movie_characters.entry(movie_id)
+                        {
+                            entry.insert(Self::archived_swf_character_definitions(snapshot)?);
+                        }
+                        if archived_movie_characters
+                            .get(&movie_id)
+                            .is_some_and(|definitions| {
+                                definitions.contains(&(character_id, expected_kind))
+                                    || (expected_kind == "button"
+                                        && definitions.contains(&(character_id, "simple_button")))
+                            })
+                        {
+                            archived_has_character = true;
+                            break;
+                        }
+                    }
+                    if !archived_has_character {
+                        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                    }
+                }
+            }
             for node in &archive.nodes {
                 let expected_character_kind = match node.type_tag.as_str() {
                     "ruffle.avm2.movie_clip_stage_object.v1" => "movie_clip",
@@ -3356,6 +3429,9 @@ impl Player {
                     }
                     swf::Tag::DefineButton2(button) => {
                         definitions.insert((button.id, "simple_button"));
+                    }
+                    swf::Tag::DefineButton(button) => {
+                        definitions.insert((button.id, "button"));
                     }
                     _ => {}
                 }
@@ -5556,6 +5632,107 @@ mod player_state_tests {
             )
         });
         assert_eq!(target_after, target_before);
+
+        let mut invalid_display_tree_character_json = serde_json::to_value(&captured).unwrap();
+        let tree = invalid_display_tree_character_json["avm1_runtime"]["display_tree"]
+            .as_array_mut()
+            .unwrap();
+        let invalid_character = tree
+            .iter_mut()
+            .find(|node| {
+                node["path"].as_array().is_some_and(|path| !path.is_empty())
+                    && !node["movie_clip"].is_null()
+            })
+            .expect("LoadBytes tree should include a MovieClip display child");
+        invalid_character["character_id"] = serde_json::json!(u16::MAX.to_string());
+        let invalid_display_tree_character: PlayerStateArchive =
+            serde_json::from_value(invalid_display_tree_character_json).unwrap();
+        assert!(
+            invalid_display_tree_character
+                .validate_swf(&"b".repeat(64))
+                .is_ok()
+        );
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&invalid_display_tree_character),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(matches!(
+            cold_player.restore_runtime_archive(&invalid_display_tree_character, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let after_invalid_display_tree_character =
+            cold_player.mutate_with_update_context(|context| {
+                let root = context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip);
+                (
+                    context.avm2.snapshot_domain_registry(context.gc_context),
+                    context
+                        .avm2
+                        .snapshot_translation_unit_registry(context.gc_context),
+                    context.load_manager.loader_handles().len(),
+                    root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+                )
+            });
+        assert_eq!(
+            after_invalid_display_tree_character, target_before,
+            "missing AVM1 display-tree character must fail before target mutation"
+        );
+
+        let mut invalid_loader_parent_path_json = serde_json::to_value(&captured).unwrap();
+        let loader_node = invalid_loader_parent_path_json["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| {
+                node["type_tag"] == "ruffle.avm2.loader_stage_object.v1"
+                    && node["payload"]["display_path"].is_object()
+            })
+            .expect("completed Loader should carry its stage display path");
+        loader_node["payload"]["display_path"]["anchor"] = serde_json::json!("detached_root");
+        let invalid_loader_parent_path: PlayerStateArchive =
+            serde_json::from_value(invalid_loader_parent_path_json).unwrap();
+        assert!(
+            invalid_loader_parent_path
+                .validate_swf(&"b".repeat(64))
+                .is_ok()
+        );
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&invalid_loader_parent_path),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(matches!(
+            cold_player.restore_runtime_archive(&invalid_loader_parent_path, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let after_invalid_loader_parent_path = cold_player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert_eq!(
+            after_invalid_loader_parent_path, target_before,
+            "unresolvable LoaderDisplay parent must fail before target mutation"
+        );
+
         let restore_result = cold_player.restore_runtime_archive(&captured, &"b".repeat(64));
         restore_result
             .expect("completed parent and pending child Loader roots should cold-restore");

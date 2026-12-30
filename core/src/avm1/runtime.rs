@@ -17,8 +17,9 @@ use crate::display_object::{
 use crate::frame_lifecycle::FramePhase;
 use crate::logger;
 use crate::player_state::{
-    NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError,
-    RestoredPlayerGraph, SnapshotString,
+    DisplayObjectPathAnchor, DisplayObjectPathKind, DisplayObjectPathSnapshot, NodeId,
+    PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError, RestoredPlayerGraph,
+    SnapshotString,
 };
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfSlice;
@@ -1118,6 +1119,120 @@ impl Avm1RuntimeSnapshot {
                 ActionTargetSnapshot::DisplayPath(path) => manifest_paths.contains(path),
                 ActionTargetSnapshot::ClipExecIndex(_) => true,
             })
+    }
+
+    /// Return character templates required by saved AVM1 wrapper nodes.
+    pub(crate) fn display_tree_character_requirements(
+        &self,
+        node_types: &HashMap<NodeId, &str>,
+    ) -> Option<Vec<(u16, &'static str)>> {
+        let mut requirements = Vec::new();
+        for node in self
+            .display_tree
+            .iter()
+            .filter(|node| !node.path.is_empty())
+        {
+            let kind = match node.avm1_object {
+                Some(id) => match node_types.get(&id).copied() {
+                    Some(crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG)
+                        if node.movie_clip.is_some() =>
+                    {
+                        Some("movie_clip")
+                    }
+                    Some(crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG)
+                        if node.movie_clip.is_none() =>
+                    {
+                        Some("button")
+                    }
+                    Some(crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG)
+                        if node.movie_clip.is_none() =>
+                    {
+                        Some("edit_text")
+                    }
+                    _ => return None,
+                },
+                None if node.movie_clip.is_some() => Some("movie_clip"),
+                None => None,
+            };
+            let Some(kind) = kind else {
+                continue;
+            };
+            let character_id = node.character_id.parse::<u16>().ok()?;
+            if character_id == 0 && kind == "movie_clip" {
+                continue;
+            }
+            if character_id == 0 {
+                return None;
+            }
+            requirements.push((character_id, kind));
+        }
+        Some(requirements)
+    }
+
+    /// Ensure every saved display parent can contain children before restore
+    /// removes or allocates any target display objects.
+    pub(crate) fn preflight_display_tree_container_paths<'gc>(
+        &self,
+        stage: DisplayObject<'gc>,
+        node_types: &HashMap<NodeId, &str>,
+        loader_paths: &[DisplayObjectPathSnapshot],
+    ) -> bool {
+        fn find_target<'gc>(
+            current: DisplayObject<'gc>,
+            saved: &DisplayTreeNodeSnapshot,
+        ) -> Option<DisplayObject<'gc>> {
+            if format!("{:?}", current.id()) == saved.character_id
+                && format!("{:?}", current.depth()) == saved.depth
+                && current
+                    .name()
+                    .map(|name| SnapshotString::from_wstr(name.as_wstr()))
+                    == saved.name
+            {
+                return Some(current);
+            }
+            current
+                .as_container()?
+                .iter_render_list()
+                .find_map(|child| find_target(child, saved))
+        }
+
+        self.display_tree.iter().all(|parent| {
+            let has_children = self.display_tree.iter().any(|child| {
+                child.path.len() == parent.path.len() + 1
+                    && child.path[..parent.path.len()] == parent.path
+            });
+            if !has_children || parent.path.is_empty() || parent.movie_clip.is_some() {
+                return true;
+            }
+            if parent.avm1_object.is_some_and(|id| {
+                node_types.get(&id).copied() == Some(crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG)
+            }) {
+                return true;
+            }
+            let loader_path_matches = loader_paths.iter().any(|loader_path| {
+                loader_path.anchor == DisplayObjectPathAnchor::Stage
+                    && loader_path.segments.len() == parent.path.len()
+                    && loader_path
+                        .segments
+                        .last()
+                        .is_some_and(|segment| segment.kind == DisplayObjectPathKind::LoaderDisplay)
+                    && loader_path
+                        .segments
+                        .iter()
+                        .enumerate()
+                        .all(|(index, segment)| {
+                            self.display_tree
+                                .iter()
+                                .find(|node| node.path == parent.path[..=index])
+                                .is_some_and(|node| {
+                                    node.depth.parse::<i32>().ok() == Some(segment.depth)
+                                        && node.name == segment.name
+                                })
+                        })
+            });
+            loader_path_matches
+                || find_target(stage, parent).is_some_and(|target| target.as_container().is_some())
+        })
     }
 
     /// Check whether every archived external callable can be rebound through
