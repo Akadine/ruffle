@@ -58,6 +58,12 @@ impl Date {
         Self(date_time.timestamp_millis() as f64)
     }
 
+    /// Rebuild an archived raw timestamp, preserving invalid values and exact
+    /// floating-point payload bits as well as valid millisecond timestamps.
+    pub(crate) const fn from_raw_time(time: f64) -> Self {
+        Self(time)
+    }
+
     /// Create from current date and time.
     fn now(locale: &dyn LocaleBackend) -> Self {
         Self(locale.get_current_date_time().timestamp_millis() as f64)

@@ -1,6 +1,7 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
+use crate::avm1::globals::date::Date;
 use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
@@ -18,7 +19,7 @@ use gc_arena::lock::RefLock;
 use gc_arena::{Collect, DynamicRoot, DynamicRootSet, Gc, GcWeak, Mutation, Rootable};
 use ruffle_macros::istr;
 use serde_json::json;
-use std::cell::Ref;
+use std::cell::{Cell, Ref};
 
 use super::super_object::SuperObject;
 
@@ -310,6 +311,13 @@ impl<'gc> Object<'gc> {
                     true,
                     None,
                     SnapshotString::from_wstr(value.as_wstr()).to_json_value(),
+                ),
+                NativeObject::Date(value) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "date",
+                    true,
+                    None,
+                    json!({"bits":value.get().time().to_bits()}),
                 ),
                 NativeObject::MovieClip(clip) => (
                     DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
@@ -1666,6 +1674,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             Some("number") if payload["native_value"]["bits"].as_u64().is_some() => {
                 NativeObject::None
             }
+            Some("date") if payload["native_value"]["bits"].as_u64().is_some() => {
+                NativeObject::None
+            }
             Some("string")
                 if SnapshotString::from_json_value(&payload["native_value"])
                     .and_then(|value| value.to_wstring())
@@ -1709,6 +1720,14 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                         .as_u64()
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
                 ),
+            ))),
+            Some("date") => Some(NativeObject::Date(Gc::new(
+                mc,
+                Cell::new(Date::from_raw_time(f64::from_bits(
+                    record.payload["native_value"]["bits"]
+                        .as_u64()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ))),
             ))),
             Some("string") => Some(NativeObject::String(snapshot_string_from_json(
                 mc,
@@ -2192,6 +2211,7 @@ mod snapshot_tests {
         });
         arena.mutate(|mc, root| {
             let number_bits = 0x7ff8_0000_0000_0042;
+            let date_bits = 0x7ff8_0000_0000_0031;
             let string_units = [0xD800, u16::from(b'x')];
             let boxed_bool = Object::new_without_proto(mc);
             boxed_bool.0.borrow_mut(mc).native = NativeObject::Bool(true);
@@ -2203,7 +2223,12 @@ mod snapshot_tests {
                 mc,
                 WStr::from_units(Units::Wide(&string_units[..])).to_owned(),
             ));
-            let objects = [boxed_bool, boxed_number, boxed_string];
+            let boxed_date = Object::new_without_proto(mc);
+            boxed_date.0.borrow_mut(mc).native = NativeObject::Date(Gc::new(
+                mc,
+                Cell::new(Date::from_raw_time(f64::from_bits(date_bits))),
+            ));
+            let objects = [boxed_bool, boxed_number, boxed_string, boxed_date];
             let mut writer = PlayerStateGraphBuilder::new(
                 "4".repeat(64),
                 PlayerStateHeader {
@@ -2256,6 +2281,11 @@ mod snapshot_tests {
             let restored_string = SnapshotString::from_wstr(restored_string.as_wstr());
             assert!(restored_string.wide);
             assert_eq!(restored_string.units, string_units);
+            let restored_date = Object::from_snapshot_node(&graph, ids[3]).unwrap();
+            assert!(matches!(
+                restored_date.0.borrow().native,
+                NativeObject::Date(value) if value.get().time().to_bits() == date_bits
+            ));
         });
     }
 }
