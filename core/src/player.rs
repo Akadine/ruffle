@@ -10607,6 +10607,22 @@ mod player_state_tests {
         );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
 
+        let date_node_id = archive
+            .nodes
+            .iter()
+            .find(|node| node.type_tag == "ruffle.avm2.date_object.v1")
+            .expect("the Script global should retain its Date node")
+            .id
+            .get();
+        let mut invalid_timer_callback_edge = serde_json::to_value(&archive).unwrap();
+        invalid_timer_callback_edge["timers"]["timers"][0]["callback"]["Avm2Callback"]["closure"] =
+            serde_json::json!(date_node_id);
+        let invalid_timer_callback_edge = serde_json::to_vec(&invalid_timer_callback_edge).unwrap();
+        assert!(matches!(
+            PlayerStateArchive::from_json(&invalid_timer_callback_edge),
+            Err(crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData)
+        ));
+
         let mut weak_keys_archive = archive.clone();
         let dictionary_node = weak_keys_archive
             .nodes

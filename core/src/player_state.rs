@@ -844,13 +844,22 @@ impl PlayerStateArchive {
         }) {
             return Err(PlayerStateArchiveError::InvalidSwfMovieData);
         }
-        if self.timers.as_ref().is_some_and(|timers| {
-            timers
+        if let Some(timers) = &self.timers {
+            let node_types = self
+                .nodes
+                .iter()
+                .map(|node| (node.id, node.type_tag.as_str()))
+                .collect::<HashMap<_, _>>();
+            if !timers.validate_archive_edges(&node_types) {
+                return Err(PlayerStateArchiveError::InvalidSwfMovieData);
+            }
+            if timers
                 .root_node_ids()
                 .iter()
                 .any(|root| !node_ids.contains(root) || !self.root_nodes.contains(root))
-        }) {
-            return Err(PlayerStateArchiveError::DanglingReference);
+            {
+                return Err(PlayerStateArchiveError::DanglingReference);
+            }
         }
         if self.nodes.iter().any(|node| {
             node.strong_refs

@@ -185,6 +185,122 @@ impl TimersSnapshot {
         roots.dedup();
         roots
     }
+
+    /// Validate callback edge kinds and scheduler scalars against archive node
+    /// tags. This is deliberately pure so malformed timer edges fail before a
+    /// Player restore bootstraps domains or mutates runtime state.
+    pub(crate) fn validate_archive_edges(
+        &self,
+        node_types: &std::collections::HashMap<NodeId, &str>,
+    ) -> bool {
+        let mut ids = std::collections::HashSet::with_capacity(self.timers.len());
+        let mut sequences = std::collections::HashSet::with_capacity(self.timers.len());
+        for record in &self.timers {
+            if record.interval_micros == 0
+                || record.sequence == 0
+                || record.sequence > self.last_sequence
+                || !sequences.insert(record.sequence)
+                || record.id.is_some_and(|id| !ids.insert(id))
+            {
+                return false;
+            }
+
+            let avm1_value_valid = |value: &Avm1ValueSnapshot| match value {
+                Avm1ValueSnapshot::Object(id) => node_types
+                    .get(id)
+                    .is_none_or(|tag| is_avm1_object_type_tag(tag)),
+                Avm1ValueSnapshot::MovieClip(id) => node_types
+                    .get(id)
+                    .is_none_or(|tag| *tag == "avm1.movie_clip_reference.v1"),
+                _ => true,
+            };
+            let callback_edges_valid = match &record.callback {
+                TimerCallbackSnapshot::Avm1Function { func, params } => {
+                    matches!(func, Avm1ValueSnapshot::Object(id) if node_types.get(id).is_none_or(|tag| is_avm1_function_type_tag(tag)))
+                        && params.iter().all(avm1_value_valid)
+                }
+                TimerCallbackSnapshot::Avm1Method { this, params, .. } => {
+                    matches!(this, Avm1ValueSnapshot::Object(id) if node_types.get(id).is_none_or(|tag| is_avm1_object_type_tag(tag)))
+                        && params.iter().all(avm1_value_valid)
+                }
+                TimerCallbackSnapshot::Avm2Callback { closure, params } => {
+                    closure.is_none_or(|id| {
+                        node_types
+                            .get(&id)
+                            .is_none_or(|tag| *tag == "ruffle.avm2.function_object.v1")
+                    }) && params.iter().all(|value| match value {
+                        Avm2ValueSnapshot::Object(id) => node_types
+                            .get(id)
+                            .is_none_or(|tag| is_avm2_object_type_tag(tag)),
+                        _ => true,
+                    })
+                }
+            };
+            if !callback_edges_valid {
+                return false;
+            }
+        }
+
+        match self.clock {
+            TimerClockSnapshot::Real { elapsed_micros } => Instant::now()
+                .checked_sub(Duration::from_micros(elapsed_micros))
+                .is_some(),
+            TimerClockSnapshot::Ticks { .. } => true,
+        }
+    }
+}
+
+fn is_avm1_object_type_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "avm1.object.v1"
+            | "avm1.display_object.v1"
+            | "avm1.button.v1"
+            | "avm1.edit_text.v1"
+            | "avm1.function_object.v1"
+            | "avm1.external_function.v1"
+            | "avm1.native_function_alias.v1"
+    )
+}
+
+fn is_avm1_function_type_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "avm1.function_object.v1" | "avm1.external_function.v1" | "avm1.native_function_alias.v1"
+    )
+}
+
+fn is_avm2_object_type_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "ruffle.avm2.script_object.v1"
+            | "ruffle.avm2.array_object.v1"
+            | "ruffle.avm2.event_dispatcher.v1"
+            | "ruffle.avm2.uncaught_error_events.v1"
+            | "ruffle.avm2.loader_info_object.v1"
+            | "ruffle.avm2.loader_stage_object.v1"
+            | "ruffle.avm2.movie_clip_stage_object.v1"
+            | "ruffle.avm2.character_stage_object.v1"
+            | "ruffle.avm2.simple_button_stage_object.v1"
+            | "ruffle.avm2.function_object.v1"
+            | "ruffle.avm2.custom_script_object.v1"
+            | "ruffle.avm2.class_object.v1"
+            | "ruffle.avm2.script_global.v1"
+            | "ruffle.avm2.date_object.v1"
+            | "ruffle.avm2.regexp_object.v1"
+            | "ruffle.avm2.dictionary_object.v1"
+            | "ruffle.avm2.bytearray_object.v1"
+            | "ruffle.avm2.namespace_object.v1"
+            | "ruffle.avm2.vector_object.v1"
+            | "ruffle.avm2.stylesheet_object.v1"
+            | "ruffle.avm2.text_line_stage_object.v1"
+            | "ruffle.avm2.text_block_object.v1"
+            | "ruffle.avm2.content_element_object.v1"
+            | "ruffle.avm2.font_description_object.v1"
+            | "ruffle.avm2.element_format_object.v1"
+            | "ruffle.avm2.tab_stop_object.v1"
+            | "ruffle.avm2.text_justifier_object.v1"
+    )
 }
 
 /// Capture the Player's timer scheduler, callbacks, and arguments.
@@ -859,6 +975,39 @@ pub enum TimerCallback<'gc> {
 mod tests {
     use super::*;
     use std::thread::sleep;
+
+    #[test]
+    fn timer_archive_preflight_rejects_non_function_callback_edges() {
+        let closure = NodeId::from_u32(1).unwrap();
+        let argument = NodeId::from_u32(2).unwrap();
+        let snapshot = TimersSnapshot {
+            last_id: 1,
+            last_sequence: 1,
+            current_time_micros: 0,
+            clock: TimerClockSnapshot::Ticks {
+                read_time_micros: 0,
+            },
+            timers: vec![TimerSnapshot {
+                id: Some(1),
+                sequence: 1,
+                tick_time_micros: 10,
+                interval_micros: 5,
+                is_timeout: false,
+                callback: TimerCallbackSnapshot::Avm2Callback {
+                    closure: Some(closure),
+                    params: vec![Avm2ValueSnapshot::Object(argument)],
+                },
+            }],
+        };
+        let mut node_types = std::collections::HashMap::from([
+            (closure, "ruffle.avm2.date_object.v1"),
+            (argument, "ruffle.avm2.date_object.v1"),
+        ]);
+
+        assert!(!snapshot.validate_archive_edges(&node_types));
+        node_types.insert(closure, "ruffle.avm2.function_object.v1");
+        assert!(snapshot.validate_archive_edges(&node_types));
+    }
 
     #[test]
     fn real_clock_measures_real_time() {
