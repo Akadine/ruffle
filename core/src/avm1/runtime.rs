@@ -1065,8 +1065,32 @@ impl Avm1RuntimeSnapshot {
         {
             return false;
         }
+        let mut child_indices = HashMap::<Vec<u32>, HashSet<u32>>::new();
+        let mut child_depths = HashMap::<Vec<u32>, HashSet<i32>>::new();
         if self.display_tree.iter().any(|node| {
-            !node.path.is_empty() && !manifest_paths.contains(&node.path[..node.path.len() - 1])
+            node.path.len() > 512
+                || node.depth.parse::<i32>().is_err()
+                || node
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.to_wstring().is_none())
+                || (!node.path.is_empty()
+                    && (!manifest_paths.contains(&node.path[..node.path.len() - 1])
+                        || !child_indices
+                            .entry(node.path[..node.path.len() - 1].to_vec())
+                            .or_default()
+                            .insert(*node.path.last().unwrap())
+                        || !child_depths
+                            .entry(node.path[..node.path.len() - 1].to_vec())
+                            .or_default()
+                            .insert(node.depth.parse::<i32>().unwrap())))
+        }) {
+            return false;
+        }
+        if child_indices.values().any(|indices| {
+            indices.iter().max().is_some_and(|max_index| {
+                u64::try_from(indices.len()).ok() != Some(u64::from(*max_index) + 1)
+            })
         }) {
             return false;
         }

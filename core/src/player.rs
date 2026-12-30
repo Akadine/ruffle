@@ -9578,6 +9578,47 @@ mod player_state_tests {
             )
         });
         assert_eq!(after_invalid_clip_exec_path, before_invalid_clip_exec_path);
+
+        let mut invalid_display_child_path_json = serde_json::to_value(&decoded).unwrap();
+        let display_tree = invalid_display_child_path_json["avm1_runtime"]["display_tree"]
+            .as_array_mut()
+            .unwrap();
+        let child_path = display_tree
+            .iter_mut()
+            .find_map(|node| {
+                node.get_mut("path")
+                    .and_then(serde_json::Value::as_array_mut)
+                    .filter(|path| !path.is_empty())
+            })
+            .expect("root MovieClip should have a child path");
+        child_path[0] = serde_json::json!(u32::MAX);
+        let invalid_display_child_path: PlayerStateArchive =
+            serde_json::from_value(invalid_display_child_path_json).unwrap();
+        assert!(matches!(
+            restored.restore_avm1_runtime_archive(&invalid_display_child_path, &swf_hash),
+            Err(PlayerStateOperationError::Archive(
+                crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData
+            ))
+        ));
+        let after_invalid_display_child_path = restored.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+            )
+        });
+        assert_eq!(
+            after_invalid_display_child_path,
+            before_invalid_clip_exec_path
+        );
         restored
             .restore_avm1_runtime_archive(&decoded, &swf_hash)
             .unwrap();
