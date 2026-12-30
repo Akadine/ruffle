@@ -406,6 +406,14 @@ impl<'gc> Timers<'gc> {
         }
     }
 
+    /// Check whether an elapsed `getTimer()` value can be restored without mutating the clock.
+    pub(crate) fn can_restore_elapsed_time(&self, elapsed: Duration) -> bool {
+        match &self.clock {
+            Clock::Real { .. } => Instant::now().checked_sub(elapsed).is_some(),
+            Clock::Ticks { .. } => true,
+        }
+    }
+
     /// Restore the `getTimer()` clock independently of the timer scheduler.
     pub(crate) fn restore_elapsed_time(&mut self, elapsed: Duration) -> bool {
         match &mut self.clock {

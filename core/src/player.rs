@@ -2437,8 +2437,8 @@ impl Player {
     /// Restore deterministic scalar state while the player is paused at a frame boundary.
     ///
     /// The caller must restore the GC graph before setting the player running.
-    pub fn restore_state_header(
-        &mut self,
+    fn validate_state_header_for_restore(
+        &self,
         header: &PlayerStateHeader,
     ) -> Result<(), PlayerStateHeaderError> {
         if self.frame_phase != FramePhase::Idle {
@@ -2462,6 +2462,21 @@ impl Player {
         if header.rng.seed == Some(0) || (header.rng.seed.is_none() && header.rng.draw_count != 0) {
             return Err(PlayerStateHeaderError::InvalidRngState);
         }
+        let elapsed = Duration::from_millis(header.wall_clock_elapsed_ms);
+        if !self.enter_arena(|_, root, _| root.timers.can_restore_elapsed_time(elapsed)) {
+            return Err(PlayerStateHeaderError::InvalidSchedulerState);
+        }
+        Ok(())
+    }
+
+    /// Restore deterministic scalar state while the player is paused at a frame boundary.
+    ///
+    /// The caller must restore the GC graph before setting the player running.
+    pub fn restore_state_header(
+        &mut self,
+        header: &PlayerStateHeader,
+    ) -> Result<(), PlayerStateHeaderError> {
+        self.validate_state_header_for_restore(header)?;
         let elapsed = Duration::from_millis(header.wall_clock_elapsed_ms);
         if !self.enter_arena_mut(|_, root, _| root.timers.restore_elapsed_time(elapsed)) {
             return Err(PlayerStateHeaderError::InvalidSchedulerState);
@@ -2699,6 +2714,8 @@ impl Player {
         {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
+        self.validate_state_header_for_restore(&archive.header)?;
+        self.preflight_target_simple_button_characters(archive)?;
 
         let restored = self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
@@ -2767,6 +2784,7 @@ impl Player {
         if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
+        self.validate_state_header_for_restore(&archive.header)?;
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
             let result = (|| {
@@ -2795,6 +2813,56 @@ impl Player {
         Ok(())
     }
 
+    /// Check known target-library SimpleButton characters before restore mutates Player state.
+    fn preflight_target_simple_button_characters(
+        &mut self,
+        archive: &PlayerStateArchive,
+    ) -> Result<(), PlayerStateOperationError> {
+        self.mutate_with_update_context(|context| -> Result<(), PlayerStateOperationError> {
+            let mut target_movies = HashMap::new();
+            for node in &archive.nodes {
+                if node.type_tag != "ruffle.avm2.simple_button_stage_object.v1" {
+                    continue;
+                }
+                let movie_id = node.payload["movie_data"]
+                    .as_u64()
+                    .and_then(|id| usize::try_from(id).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let snapshot = archive
+                    .swf_movies
+                    .get(movie_id)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let target_movie = *target_movies.entry(movie_id).or_insert_with(|| {
+                    context.library.known_movies().find(|movie| {
+                        movie
+                            .snapshot()
+                            .is_ok_and(|target_snapshot| target_snapshot == *snapshot)
+                    })
+                });
+                let Some(target_movie) = target_movie else {
+                    // LoadBytes movies are bootstrapped later in the restore pass.
+                    continue;
+                };
+                let character_id = node.payload["character_id"]
+                    .as_u64()
+                    .and_then(|id| u16::try_from(id).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let is_simple_button = context
+                    .library
+                    .library_for_movie(target_movie)
+                    .and_then(|library| library.character_by_id(character_id))
+                    .is_some_and(|character| {
+                        matches!(character, crate::character::Character::Avm2Button(_))
+                    });
+                if !is_simple_button {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Restore the combined AVM1/AVM2 runtime graph into a cold Player whose
     /// ApplicationDomain and TranslationUnit registries match the archive.
     pub fn restore_runtime_archive(
@@ -2809,6 +2877,7 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
+        self.validate_state_header_for_restore(&archive.header)?;
         // Validate scalar Loader node payloads before domain or ABC bootstrap.
         // The graph archive validator checks IDs/edges but does not know each
         // codec's payload schema; letting a malformed LoaderInfo reach the
@@ -3531,6 +3600,7 @@ impl Player {
         if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
+        self.preflight_target_simple_button_characters(archive)?;
         let mut archive_for_restore = archive.clone();
 
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
@@ -6222,6 +6292,100 @@ mod player_state_tests {
         restored.set_is_playing(true);
         restored.run_frame();
         restored.set_is_playing(false);
+        let mut invalid_button_archive = archive.clone();
+        let invalid_button = invalid_button_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.simple_button_stage_object.v1")
+            .expect("archive should contain its SimpleButton node");
+        invalid_button.payload["character_id"] = serde_json::json!(u16::MAX);
+        assert!(invalid_button_archive.validate_swf(&swf_hash).is_ok());
+        assert!(restored.mutate_with_update_context(|context| {
+            let movie = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .unwrap()
+                .movie();
+            context
+                .library
+                .library_for_movie(movie)
+                .and_then(|library| library.character_by_id(u16::MAX))
+                .is_none()
+        }));
+        let target_before = restored.mutate_with_update_context(|context| {
+            let unit = context
+                .avm2
+                .translation_unit_by_id(context.gc_context, unit_id)
+                .expect("target application TranslationUnit should be present");
+            let script = unit
+                .get_script(script_index as usize)
+                .expect("target application Script should be present");
+            let Avm2Object::ScriptObject(global) = script.global_object_for_snapshot() else {
+                panic!("target application Script global should be a ScriptObject");
+            };
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+                global
+                    .get_dynamic_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "checkpointButton",
+                    ))
+                    .is_some(),
+            )
+        });
+        assert!(!target_before.3);
+        let invalid_button_result =
+            restored.restore_runtime_archive(&invalid_button_archive, &swf_hash);
+        assert!(
+            matches!(
+                invalid_button_result,
+                Err(crate::player_state::PlayerStateOperationError::Restore(
+                    PlayerStateRestoreError::UnsupportedRuntimeNode
+                ))
+            ),
+            "unexpected restore error: {invalid_button_result:?}"
+        );
+        let target_after = restored.mutate_with_update_context(|context| {
+            let unit = context
+                .avm2
+                .translation_unit_by_id(context.gc_context, unit_id)
+                .expect("target application TranslationUnit should remain present");
+            let script = unit
+                .get_script(script_index as usize)
+                .expect("target application Script should remain present");
+            let Avm2Object::ScriptObject(global) = script.global_object_for_snapshot() else {
+                panic!("target application Script global should remain a ScriptObject");
+            };
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+                global
+                    .get_dynamic_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "checkpointButton",
+                    ))
+                    .is_some(),
+            )
+        });
+        assert_eq!(target_after, target_before);
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .expect("full Player restore should retain the rooted SimpleButton graph");
