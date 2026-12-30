@@ -2715,6 +2715,7 @@ impl Player {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
         self.validate_state_header_for_restore(&archive.header)?;
+        self.preflight_runtime_class_dependencies(archive)?;
         self.preflight_target_display_characters(archive)?;
 
         let restored = self.mutate_with_update_context_and_shells(|context, restore_shells| {
@@ -2906,6 +2907,91 @@ impl Player {
                         _ => false,
                     });
                 if !matches_target_character {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Check archived ABC class identities against registries before bootstrap mutates them.
+    fn preflight_runtime_class_dependencies(
+        &mut self,
+        archive: &PlayerStateArchive,
+    ) -> Result<(), PlayerStateOperationError> {
+        let mut class_keys = FnvHashSet::default();
+        for node in &archive.nodes {
+            let mut values = vec![(&node.payload, None)];
+            while let Some((value, parent_field)) = values.pop() {
+                match value {
+                    serde_json::Value::Object(fields) => {
+                        let is_class_descriptor =
+                            fields.get("kind").and_then(serde_json::Value::as_str) == Some("abc")
+                                || matches!(parent_field, Some("class" | "bound_superclass"));
+                        if is_class_descriptor
+                            && (fields.contains_key("unit_id")
+                                || fields.contains_key("class_index"))
+                        {
+                            let (Some(unit_id), Some(class_index)) = (
+                                fields
+                                    .get("unit_id")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|id| u32::try_from(id).ok()),
+                                fields
+                                    .get("class_index")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|index| u32::try_from(index).ok()),
+                            ) else {
+                                return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                            };
+                            class_keys.insert((unit_id, class_index));
+                        }
+                        values.extend(
+                            fields
+                                .iter()
+                                .map(|(name, value)| (value, Some(name.as_str()))),
+                        );
+                    }
+                    serde_json::Value::Array(items) => {
+                        values.extend(items.iter().map(|value| (value, parent_field)))
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (unit_id, _) in &class_keys {
+            let unit_record = archive
+                .avm2_translation_units
+                .get(*unit_id as usize)
+                .filter(|record| record.id == *unit_id && record.live)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let domain_id = unit_record
+                .domain_id
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            if !archive
+                .avm2_domains
+                .get(domain_id as usize)
+                .is_some_and(|domain| domain.id == domain_id && domain.live)
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData.into());
+            }
+        }
+
+        self.mutate_with_update_context(|context| -> Result<(), PlayerStateOperationError> {
+            for (unit_id, class_index) in &class_keys {
+                let expected_domain = archive.avm2_translation_units[*unit_id as usize].domain_id;
+                let Some(unit) = context
+                    .avm2
+                    .translation_unit_by_id(context.gc_context, *unit_id)
+                else {
+                    // Cold target TUs may be created by root or LoadBytes bootstrap later.
+                    continue;
+                };
+                if context.avm2.domain_id(context.gc_context, unit.domain()) != expected_domain
+                    || *class_index as usize >= unit.abc().classes.len()
+                {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
             }
@@ -3699,6 +3785,7 @@ impl Player {
         if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
+        self.preflight_runtime_class_dependencies(archive)?;
         self.preflight_target_display_characters(archive)?;
         let mut archive_for_restore = archive.clone();
 
@@ -9257,6 +9344,84 @@ mod player_state_tests {
             Some(class_key.1 as u64)
         );
         let decoded = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+
+        let mut invalid_class_archive = decoded.clone();
+        invalid_class_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.custom_script_object.v1")
+            .expect("custom ABC instance should remain addressable after decode")
+            .payload["class"]["unit_id"] = serde_json::Value::from(u32::MAX);
+        let invalid_target_movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let invalid_target_player = PlayerBuilder::new()
+            .with_movie(invalid_target_movie)
+            .with_autoplay(false)
+            .build();
+        let mut invalid_target = invalid_target_player.lock().unwrap();
+        invalid_target.set_is_playing(true);
+        invalid_target.run_frame();
+        invalid_target.set_is_playing(false);
+        assert!(invalid_target.mutate_with_update_context(|context| {
+            context
+                .avm2
+                .translation_unit_by_id(context.gc_context, class_key.0)
+                .is_some()
+        }));
+        let target_before = invalid_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+            )
+        });
+        let class_preflight =
+            invalid_target.preflight_runtime_class_dependencies(&invalid_class_archive);
+        assert!(
+            matches!(
+                class_preflight,
+                Err(PlayerStateOperationError::Restore(
+                    PlayerStateRestoreError::InvalidNodeData
+                ))
+            ),
+            "class preflight returned {class_preflight:?}"
+        );
+        let mut invalid_class_index_archive = decoded.clone();
+        invalid_class_index_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.custom_script_object.v1")
+            .expect("custom ABC instance should remain addressable after decode")
+            .payload["class"]["class_index"] = serde_json::Value::from(u32::MAX);
+        assert!(matches!(
+            invalid_target.preflight_runtime_class_dependencies(&invalid_class_index_archive),
+            Err(PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(matches!(
+            invalid_target.restore_avm2_object_archive(&invalid_class_archive, &swf_hash),
+            Err(PlayerStateOperationError::Restore(_))
+        ));
+        let target_after = invalid_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .map(|root| root.current_frame()),
+            )
+        });
+        assert_eq!(target_after, target_before);
 
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
         let player = PlayerBuilder::new()
