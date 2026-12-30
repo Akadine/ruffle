@@ -3359,6 +3359,13 @@ impl Player {
         if self.is_playing() {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
+        let has_existing_loader_runtime = self.mutate_with_update_context(|context| {
+            !context.load_manager.loader_handles().is_empty()
+                || !context.post_frame_callbacks.is_empty()
+        });
+        if has_existing_loader_runtime {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         archive.validate_swf(swf_sha256)?;
         self.validate_state_header_for_restore(&archive.header)?;
         // Validate scalar Loader node payloads before domain or ABC bootstrap.
@@ -4040,20 +4047,40 @@ impl Player {
                 if !movie.is_from_bytes() {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
-                if loader.status == crate::player_state::MovieLoaderArchiveStatus::Succeeded {
-                    let info_node = archive
-                        .nodes
-                        .iter()
-                        .find(|node| {
-                            node.type_tag == "ruffle.avm2.loader_info_object.v1"
-                                && serde_json::from_value::<Option<crate::loader::LoaderHandle>>(
-                                    node.payload["owner_loader_handle"].clone(),
-                                )
-                                .ok()
-                                .flatten()
-                                    == Some(loader.handle)
-                        })
+                let info_node = archive
+                    .nodes
+                    .iter()
+                    .find(|node| {
+                        node.type_tag == "ruffle.avm2.loader_info_object.v1"
+                            && serde_json::from_value::<Option<crate::loader::LoaderHandle>>(
+                                node.payload["owner_loader_handle"].clone(),
+                            )
+                            .ok()
+                            .flatten()
+                                == Some(loader.handle)
+                    })
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                if let Some(content_state) = archive.nodes.iter().find_map(|node| {
+                    (node.type_tag == "ruffle.avm2.loader_stage_object.v1"
+                        && node.payload["loader_info"].as_u64()
+                            == Some(u64::from(info_node.id.get())))
+                    .then_some(&node.payload["content_root_state"])
+                    .filter(|state| !state.is_null())
+                }) {
+                    let tag_stream_position = content_state["tag_stream_position"]
+                        .as_u64()
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                    let movie_size = archive
+                        .swf_movies
+                        .get(movie_id.get() as usize)
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                        .swf_bytes()
+                        .len();
+                    if tag_stream_position > movie_size as u64 {
+                        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                    }
+                }
+                if loader.status == crate::player_state::MovieLoaderArchiveStatus::Succeeded {
                     let info_id = u64::from(info_node.id.get());
                     let content = archive
                         .nodes
@@ -6088,12 +6115,49 @@ mod player_state_tests {
         assert!(bootstrap_was_inert);
         assert!(callback_rebound);
         assert_ne!(restored_handle, loader.handle);
-        assert!(matches!(
-            player.restore_runtime_archive(&archive, &"b".repeat(64)),
-            Err(crate::player_state::PlayerStateOperationError::Restore(
-                crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
-            ))
-        ));
+        let before_second_restore = player.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        let second_restore = player.restore_runtime_archive(&archive, &"b".repeat(64));
+        assert!(
+            matches!(
+                second_restore,
+                Err(crate::player_state::PlayerStateOperationError::Restore(
+                    crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+                ))
+            ),
+            "second restore returned {second_restore:?}"
+        );
+        let after_second_restore = player.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        assert_eq!(after_second_restore, before_second_restore);
     }
 
     #[cfg(feature = "serde")]
@@ -8957,6 +9021,45 @@ mod player_state_tests {
             )
         });
         assert_eq!(after_edge_failure, before_failure);
+
+        let mut invalid_tag_stream_position_archive = archive.clone();
+        let loader_stage_node = invalid_tag_stream_position_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.loader_stage_object.v1")
+            .unwrap();
+        loader_stage_node.payload["has_load_bytes_content"] = serde_json::json!(true);
+        loader_stage_node.payload["content_root_state"] = serde_json::json!({
+            "kind":"movie_clip",
+            "current_frame":1,
+            "playing":true,
+            "tag_stream_position":u64::MAX,
+        });
+        assert!(matches!(
+            malformed_target
+                .restore_runtime_archive(&invalid_tag_stream_position_archive, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let after_tag_stream_position_failure =
+            malformed_target.mutate_with_update_context(|context| {
+                (
+                    context.avm2.snapshot_domain_registry(context.gc_context),
+                    context
+                        .avm2
+                        .snapshot_translation_unit_registry(context.gc_context),
+                    context.load_manager.loader_handles(),
+                    context.post_frame_callbacks.len(),
+                    context
+                        .stage
+                        .root_clip()
+                        .and_then(DisplayObject::as_movie_clip)
+                        .unwrap()
+                        .current_frame(),
+                )
+            });
+        assert_eq!(after_tag_stream_position_failure, before_failure);
 
         let mut malformed_content_state_archive = archive.clone();
         let loader_stage_node = malformed_content_state_archive
