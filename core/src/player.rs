@@ -2595,6 +2595,11 @@ impl Player {
         let header = self.snapshot_state_header()?;
         let input_snapshot = self.input.snapshot_state();
         self.mutate_with_update_context(|context| {
+            if context.drag_object.is_some() {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             // Frame-script cleanup work is scoped to UpdateContext and drained
             // before a frame returns to Idle. AVM1 MovieLoader state remains
             // unsupported; AVM2 LoaderInfo roots are captured as typed graph roots.
@@ -2661,6 +2666,13 @@ impl Player {
             let mut archive = graph.finish()?;
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
+            let mouse_data = crate::player_state::MouseDataSnapshot::capture(context.mouse_data);
+            if !mouse_data.is_valid() {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
+            archive.mouse_data = Some(mouse_data);
             context.load_manager.append_snapshot_records(
                 context.avm2,
                 context.gc_context,
@@ -3711,11 +3723,12 @@ impl Player {
         if self.is_playing() {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
-        let has_existing_loader_runtime = self.mutate_with_update_context(|context| {
+        let has_existing_unsupported_runtime = self.mutate_with_update_context(|context| {
             !context.load_manager.loader_handles().is_empty()
                 || !context.post_frame_callbacks.is_empty()
+                || context.drag_object.is_some()
         });
-        if has_existing_loader_runtime {
+        if has_existing_unsupported_runtime {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         archive.validate_swf(swf_sha256)?;
@@ -3723,6 +3736,11 @@ impl Player {
             .input
             .as_ref()
             .is_some_and(|input| !input.can_restore_into(&self.input))
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
+        if let Some(mouse_data) = &archive.mouse_data
+            && !self.mutate_with_update_context(|context| mouse_data.can_restore_in(context))
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
@@ -4917,6 +4935,11 @@ impl Player {
         self.restore_state_header(&archive.header)?;
         if let Some(input) = &archive.input
             && !input.restore_into(&mut self.input)
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
+        if let Some(mouse_data) = &archive.mouse_data
+            && !self.mutate_with_update_context(|context| mouse_data.restore_into(context))
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
@@ -13359,11 +13382,25 @@ mod player_state_tests {
                 Attribute::empty(),
             );
             context.avm1.push(Value::Object(object));
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("fixture should expose a mouse-interactive root");
+            let root_interactive: crate::display_object::InteractiveObject = root.into();
+            context.mouse_data.hovered = Some(root_interactive);
+            context.mouse_data.pressed = Some(root_interactive);
+            context
+                .mouse_data
+                .custom_cursors
+                .insert(AvmString::new_utf8(context.gc_context, "crosshair"));
+            context.mouse_data.forced_cursor = Some(crate::backend::ui::MouseCursor::IBeam);
             edit_text.id()
         });
 
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         assert!(archive.input.is_some());
+        assert!(archive.mouse_data.is_some());
         let edit_text_node = archive
             .nodes
             .iter()
@@ -13391,6 +13428,13 @@ mod player_state_tests {
         malformed_edit_text.payload["detached_display_tree"][0]["edit_text"]["text_format_spans"]
             [0]["end"] = serde_json::json!(u64::MAX);
         assert!(malformed_archive.validate().is_err());
+        let mut malformed_mouse_data = serde_json::to_value(&archive).unwrap();
+        malformed_mouse_data["mouse_data"]["hovered"]["anchor"] =
+            serde_json::json!("detached_root");
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&malformed_mouse_data).unwrap())
+                .is_err()
+        );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
 
@@ -13410,6 +13454,18 @@ mod player_state_tests {
         restored.set_is_playing(true);
         restored.run_frame();
         restored.set_is_playing(false);
+        let mut missing_mouse_target_json = serde_json::to_value(&archive).unwrap();
+        missing_mouse_target_json["mouse_data"]["hovered"]["segments"][0]["depth"] =
+            serde_json::json!(i32::MAX);
+        let missing_mouse_target =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&missing_mouse_target_json).unwrap())
+                .unwrap();
+        assert!(
+            restored
+                .restore_runtime_archive(&missing_mouse_target, &swf_hash)
+                .is_err()
+        );
+        assert!(!restored.input.is_key_down(crate::events::KeyCode::A));
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .unwrap();
@@ -13421,6 +13477,37 @@ mod player_state_tests {
                 .is_mouse_down(crate::events::MouseButton::Left)
         );
         assert_eq!(restored.input.last_key_char(), Some('a'));
+        let restored_mouse_matches = restored.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("restored Player should expose its root MovieClip");
+            let root_interactive: crate::display_object::InteractiveObject = root.into();
+            crate::display_object::InteractiveObject::option_ptr_eq(
+                context.mouse_data.hovered,
+                Some(root_interactive),
+            ) && crate::display_object::InteractiveObject::option_ptr_eq(
+                context.mouse_data.pressed,
+                Some(root_interactive),
+            ) && context
+                .mouse_data
+                .custom_cursors
+                .iter()
+                .any(|cursor| cursor.as_wstr().to_string() == "crosshair")
+                && context.mouse_data.forced_cursor == Some(crate::backend::ui::MouseCursor::IBeam)
+        });
+        assert!(restored_mouse_matches);
+        restored.handle_event(crate::events::PlayerEvent::MouseUp {
+            x: 18.0,
+            y: 27.0,
+            button: crate::events::MouseButton::Left,
+        });
+        assert!(
+            !restored
+                .input
+                .is_mouse_down(crate::events::MouseButton::Left)
+        );
         let restored_edit_text_matches = restored.mutate_with_update_context(|context| {
             let Value::Object(object) = context.avm1.pop() else {
                 return false;

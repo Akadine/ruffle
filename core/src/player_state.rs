@@ -5,7 +5,12 @@
 //! its semantic fields and reference edges explicitly.
 
 use crate::avm1::Avm1RuntimeSnapshot;
+use crate::backend::ui::MouseCursor;
+use crate::context::UpdateContext;
+use crate::display_object::{DisplayObject, InteractiveObject, TInteractiveObject};
 use crate::input::InputManagerSnapshot;
+use crate::player::MouseData;
+use crate::string::AvmString;
 use crate::tag_utils::{SwfMovieData, SwfMovieDataSnapshot};
 use gc_arena::{Gc, GcWeak, Mutation};
 use ruffle_wstr::{Units, WStr, WString};
@@ -52,7 +57,7 @@ pub const PLAYER_STATE_HEADER_VERSION: u16 = 3;
 ///
 /// The code-unit vector preserves unpaired UTF-16 surrogates; `wide` preserves
 /// the narrow/wide storage distinction used by `WStr`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SnapshotString {
     /// Whether the source `WStr` used 16-bit code units.
@@ -359,6 +364,9 @@ pub struct PlayerStateArchive {
     /// Stateful keyboard/mouse bookkeeping that affects future input events.
     #[cfg_attr(feature = "serde", serde(default))]
     pub input: Option<InputManagerSnapshot>,
+    /// Stage-relative hover/press targets and Flash mouse cursor selection.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mouse_data: Option<MouseDataSnapshot>,
     /// Parsed dynamic SWFs referenced by runtime roots such as Loader state.
     /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -379,7 +387,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 38;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 39;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -581,6 +589,186 @@ pub struct DisplayObjectPathSnapshot {
     pub segments: Vec<DisplayObjectPathSegment>,
 }
 
+/// Stable stage-relative mouse interaction and cursor state.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MouseDataSnapshot {
+    custom_cursors: Vec<SnapshotString>,
+    current_custom_cursor: Option<SnapshotString>,
+    hovered: Option<DisplayObjectPathSnapshot>,
+    pressed: Option<DisplayObjectPathSnapshot>,
+    right_pressed: Option<DisplayObjectPathSnapshot>,
+    middle_pressed: Option<DisplayObjectPathSnapshot>,
+    forced_cursor: Option<u8>,
+    updating_drop_target: bool,
+}
+
+impl MouseDataSnapshot {
+    pub(crate) fn capture<'gc>(mouse_data: &MouseData<'gc>) -> Self {
+        let mut custom_cursors = mouse_data
+            .custom_cursors
+            .iter()
+            .map(|cursor| SnapshotString::from_wstr(cursor.as_wstr()))
+            .collect::<Vec<_>>();
+        custom_cursors.sort_by(|left, right| {
+            left.wide
+                .cmp(&right.wide)
+                .then_with(|| left.units.cmp(&right.units))
+        });
+        let display_path = |object: Option<InteractiveObject<'gc>>| {
+            object.map(|object| {
+                crate::loader::snapshot_display_object_path(object.as_displayobject())
+            })
+        };
+        Self {
+            custom_cursors,
+            current_custom_cursor: mouse_data
+                .current_custom_cursor
+                .map(|cursor| SnapshotString::from_wstr(cursor.as_wstr())),
+            hovered: display_path(mouse_data.hovered),
+            pressed: display_path(mouse_data.pressed),
+            right_pressed: display_path(mouse_data.right_pressed),
+            middle_pressed: display_path(mouse_data.middle_pressed),
+            forced_cursor: mouse_data.forced_cursor.map(|cursor| match cursor {
+                MouseCursor::Arrow => 0,
+                MouseCursor::Hand => 1,
+                MouseCursor::IBeam => 2,
+                MouseCursor::Grab => 3,
+            }),
+            updating_drop_target: mouse_data.updating_drop_target,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        let valid_path = |path: &DisplayObjectPathSnapshot| {
+            path.anchor == DisplayObjectPathAnchor::Stage
+                && path.segments.iter().all(|segment| {
+                    segment
+                        .name
+                        .as_ref()
+                        .is_none_or(|name| name.to_wstring().is_some())
+                })
+        };
+        let custom_cursors = self
+            .custom_cursors
+            .iter()
+            .collect::<std::collections::HashSet<_>>();
+        custom_cursors.len() == self.custom_cursors.len()
+            && self
+                .custom_cursors
+                .iter()
+                .all(|name| name.to_wstring().is_some())
+            && self
+                .current_custom_cursor
+                .as_ref()
+                .is_none_or(|cursor| custom_cursors.contains(cursor))
+            && self.forced_cursor.is_none_or(|cursor| cursor <= 3)
+            && !(self.current_custom_cursor.is_some() && self.forced_cursor.is_some())
+            && !self.updating_drop_target
+            && [
+                self.hovered.as_ref(),
+                self.pressed.as_ref(),
+                self.right_pressed.as_ref(),
+                self.middle_pressed.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .all(valid_path)
+    }
+
+    fn resolve_target<'gc>(
+        path: &DisplayObjectPathSnapshot,
+        context: &UpdateContext<'gc>,
+    ) -> Option<InteractiveObject<'gc>> {
+        crate::loader::resolve_display_object_path(path, DisplayObject::Stage(context.stage), None)?
+            .as_interactive()
+    }
+
+    fn resolve_optional_target<'gc>(
+        path: Option<&DisplayObjectPathSnapshot>,
+        context: &UpdateContext<'gc>,
+    ) -> Option<Option<InteractiveObject<'gc>>> {
+        match path {
+            Some(path) => Self::resolve_target(path, context).map(Some),
+            None => Some(None),
+        }
+    }
+
+    pub(crate) fn can_restore_in<'gc>(&self, context: &UpdateContext<'gc>) -> bool {
+        self.is_valid()
+            && Self::resolve_optional_target(self.hovered.as_ref(), context).is_some()
+            && Self::resolve_optional_target(self.pressed.as_ref(), context).is_some()
+            && Self::resolve_optional_target(self.right_pressed.as_ref(), context).is_some()
+            && Self::resolve_optional_target(self.middle_pressed.as_ref(), context).is_some()
+    }
+
+    pub(crate) fn restore_into<'gc>(&self, context: &mut UpdateContext<'gc>) -> bool {
+        if !self.can_restore_in(context) {
+            return false;
+        }
+        let Some(hovered) = Self::resolve_optional_target(self.hovered.as_ref(), context) else {
+            return false;
+        };
+        let Some(pressed) = Self::resolve_optional_target(self.pressed.as_ref(), context) else {
+            return false;
+        };
+        let Some(right_pressed) =
+            Self::resolve_optional_target(self.right_pressed.as_ref(), context)
+        else {
+            return false;
+        };
+        let Some(middle_pressed) =
+            Self::resolve_optional_target(self.middle_pressed.as_ref(), context)
+        else {
+            return false;
+        };
+        self.restore_remaining_into(context, hovered, pressed, right_pressed, middle_pressed)
+    }
+
+    fn restore_remaining_into<'gc>(
+        &self,
+        context: &mut UpdateContext<'gc>,
+        hovered: Option<InteractiveObject<'gc>>,
+        pressed: Option<InteractiveObject<'gc>>,
+        right_pressed: Option<InteractiveObject<'gc>>,
+        middle_pressed: Option<InteractiveObject<'gc>>,
+    ) -> bool {
+        let Some(custom_cursors) = self
+            .custom_cursors
+            .iter()
+            .map(|cursor| {
+                cursor
+                    .to_wstring()
+                    .map(|value| AvmString::new(context.gc_context, value))
+            })
+            .collect::<Option<fnv::FnvHashSet<_>>>()
+        else {
+            return false;
+        };
+        let current_custom_cursor = match &self.current_custom_cursor {
+            Some(cursor) => match cursor.to_wstring() {
+                Some(value) => Some(AvmString::new(context.gc_context, value)),
+                None => return false,
+            },
+            None => None,
+        };
+        context.mouse_data.custom_cursors = custom_cursors;
+        context.mouse_data.current_custom_cursor = current_custom_cursor;
+        context.mouse_data.hovered = hovered;
+        context.mouse_data.pressed = pressed;
+        context.mouse_data.right_pressed = right_pressed;
+        context.mouse_data.middle_pressed = middle_pressed;
+        context.mouse_data.forced_cursor = self.forced_cursor.map(|cursor| match cursor {
+            0 => MouseCursor::Arrow,
+            1 => MouseCursor::Hand,
+            2 => MouseCursor::IBeam,
+            _ => MouseCursor::Grab,
+        });
+        context.mouse_data.updating_drop_target = self.updating_drop_target;
+        true
+    }
+}
+
 impl DisplayObjectPathSnapshot {
     /// Convert a structural path to JSON without relying on optional serde.
     pub fn to_json_value(&self) -> serde_json::Value {
@@ -661,6 +849,7 @@ impl PlayerStateArchive {
             avm2_translation_units: Vec::new(),
             timers: None,
             input: None,
+            mouse_data: None,
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             loader_infos: Vec::new(),
@@ -707,6 +896,7 @@ impl PlayerStateArchive {
                     | 35
                     | 36
                     | 37
+                    | 38
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -724,6 +914,13 @@ impl PlayerStateArchive {
             return Err(PlayerStateArchiveError::InvalidRngState);
         }
         if self.input.as_ref().is_some_and(|input| !input.is_valid()) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        if self
+            .mouse_data
+            .as_ref()
+            .is_some_and(|mouse_data| !mouse_data.is_valid())
+        {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
 
