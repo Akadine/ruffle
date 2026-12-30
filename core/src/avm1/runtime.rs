@@ -362,6 +362,13 @@ pub(crate) struct DisplayTreeCharacterRequirement {
     pub(crate) path: Vec<u32>,
 }
 
+/// The movie owning a detached character may be live or archive-only.
+#[derive(Clone, Copy)]
+pub(crate) enum DetachedCharacterMovie<'gc> {
+    Target(SwfMovie<'gc>),
+    ArchivedLoadBytes(usize),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct DisplayMatrixSnapshot {
@@ -1273,7 +1280,8 @@ impl Avm1RuntimeSnapshot {
         stage: DisplayObject<'gc>,
         mut target_clip_exec_list: Option<MovieClip<'gc>>,
         node_types: &HashMap<NodeId, &str>,
-        mut has_character: impl FnMut(SwfMovie<'gc>, CharacterId, &'static str) -> bool,
+        mut archived_movie_for_root: impl FnMut(CharacterId) -> Option<usize>,
+        mut has_character: impl FnMut(DetachedCharacterMovie<'gc>, CharacterId, &'static str) -> bool,
     ) -> bool {
         let mut target_detached = Vec::new();
         let mut target_seen = Vec::new();
@@ -1339,9 +1347,29 @@ impl Avm1RuntimeSnapshot {
                 used_target_clips.push(target_clip);
             }
             let root_object = target_clip.map(DisplayObject::from);
-            let root_movie = root_object.map_or_else(|| stage.movie(), DisplayObject::movie);
-            let mut owners =
-                HashMap::<Vec<u32>, (SwfMovie<'gc>, Option<DisplayObject<'gc>>)>::new();
+            let root_character_id = match root.character_id.parse::<CharacterId>() {
+                Ok(character_id) => character_id,
+                Err(_) => return false,
+            };
+            let root_movie = if let Some(root_object) = root_object {
+                DetachedCharacterMovie::Target(root_object.movie())
+            } else {
+                let target_movie = DetachedCharacterMovie::Target(stage.movie());
+                if root_character_id != 0
+                    && has_character(target_movie, root_character_id, "movie_clip")
+                {
+                    target_movie
+                } else {
+                    let Some(movie_data) = archived_movie_for_root(root_character_id) else {
+                        return false;
+                    };
+                    DetachedCharacterMovie::ArchivedLoadBytes(movie_data)
+                }
+            };
+            let mut owners = HashMap::<
+                Vec<u32>,
+                (DetachedCharacterMovie<'gc>, Option<DisplayObject<'gc>>),
+            >::new();
             owners.insert(Vec::new(), (root_movie, root_object));
 
             let mut nodes = display_tree
@@ -1382,7 +1410,9 @@ impl Avm1RuntimeSnapshot {
                             })
                         })
                     });
-                let child_movie = target_child.map_or(parent_movie, DisplayObject::movie);
+                let child_movie = target_child.map_or(parent_movie, |child| {
+                    DetachedCharacterMovie::Target(child.movie())
+                });
                 let Some(kind) = character_kind(node, node_types) else {
                     return false;
                 };
