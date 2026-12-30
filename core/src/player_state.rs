@@ -787,12 +787,41 @@ impl PlayerStateArchive {
                 || loader
                     .movie_data
                     .is_some_and(|id| id.0 as usize >= self.swf_movies.len())
+                || loader.default_domain_id.is_some_and(|domain_id| {
+                    !self
+                        .avm2_domains
+                        .get(domain_id as usize)
+                        .is_some_and(|domain| domain.live)
+                })
                 || loader.movie_domain_id.is_some_and(|domain_id| {
                     !self
                         .avm2_domains
                         .get(domain_id as usize)
                         .is_some_and(|domain| domain.live)
                 })
+                || match loader.vm_kind {
+                    MovieLoaderVmKind::Avm1 => {
+                        loader.default_domain_id.is_some() || loader.movie_domain_id.is_some()
+                    }
+                    MovieLoaderVmKind::Avm2 => {
+                        loader.default_domain_id.is_none()
+                            || (self.version >= 10
+                                && loader.movie_data.is_some() != loader.movie_domain_id.is_some())
+                            || (self.version >= 10
+                                && loader.movie_domain_id.is_some_and(|movie_domain_id| {
+                                    loader.default_domain_id.is_some_and(|default_domain_id| {
+                                        movie_domain_id != default_domain_id
+                                            && self
+                                                .avm2_domains
+                                                .get(movie_domain_id as usize)
+                                                .is_none_or(|movie_domain| {
+                                                    movie_domain.parent_id
+                                                        != Some(default_domain_id)
+                                                })
+                                    })
+                                }))
+                    }
+                }
         }) {
             return Err(PlayerStateArchiveError::InvalidSwfMovieData);
         }
