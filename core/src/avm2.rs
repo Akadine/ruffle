@@ -431,12 +431,16 @@ impl<'gc> Avm2<'gc> {
                         id: self.translation_unit_id(mc, unit).unwrap_or(u32::MAX),
                         domain_id: self.domain_id(mc, unit.domain()),
                         live: true,
+                        class_count: Some(
+                            u32::try_from(unit.abc().classes.len()).unwrap_or(u32::MAX),
+                        ),
                     }
                 } else {
                     Avm2TranslationUnitRecord {
                         id: u32::try_from(id).unwrap_or(u32::MAX),
                         domain_id: None,
                         live: false,
+                        class_count: None,
                     }
                 }
             })

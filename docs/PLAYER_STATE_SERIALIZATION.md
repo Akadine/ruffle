@@ -1,12 +1,34 @@
 # Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 28. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 29. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
-Schema 27 and earlier archives remain accepted; older MovieClip records default missing
+Schema 28 and earlier archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
-Schema 22 added TextBlock and ContentElement graph nodes. Schema 23 added two-phase edges for TextBlock.firstLine and TextLine.textBlock/previousLine/nextLine. Schema 24 added typed FontDescription and ElementFormat nodes, linked ContentElement formatting and TextBlock baseline fonts, and preserved generated TextLine fallback format spans. Schema 25 added typed TabStop nodes, supported TextBlock.tabStops vectors, and built-in SpaceJustifier/EastAsianJustifier state with TextBlock links. Schema 26 adds GraphicElement width/height and its optional DisplayObject reference, along with ContentElement AVM2 slot values. Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects with dimensions, display-object identity, dynamic properties, and slots. Embedded SWF video streams, NetStream-backed videos, and decoded/attached stream state remain fail-closed. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects with current state, tracking/enabled/cursor flags, four state-child identities, and child transforms. Custom button subclasses and unsupported state-child graphs remain fail-closed. A full `restore_runtime_archive` regression roots a live button through an application Script global and cold-restores it in a fresh Player. Restore checks known target-library MovieClip, Graphic, MorphShape, Text, EditText, Bitmap, and SimpleButton character types before domain/bootstrap mutation. If the referenced movie is archived LoadBytes data, it verifies the character definition in that SWF snapshot first. Missing or wrong-type characters are rejected with the Player unchanged. ABC class descriptors are checked against live archived TranslationUnit/domain records before bootstrap, and against domain/class-count metadata for TranslationUnits already present on the target. For absent units, indexes are bounded against ABC class tables in the associated root/LoadBytes SWFs; when a domain has multiple candidate ABCs this uses the domain's maximum class count, so exact unit-to-ABC matching remains open. Regressions reject malformed unit references and out-of-range indexes for both loaded and bootstrap-only class dependencies while leaving target registries/frame unchanged. TextBlock scalar state, TextElement text/null state, rotation, ordered GroupElement children, and GraphicElement state restore through allocation-then-link passes, including cycles and shared display-object identity. These nodes use preloaded FTE playerglobal classes without running their initializers. Custom TextJustifier subclasses, ContentElement event mirrors, unsupported GraphicElement display objects, and dynamic own-property state remain fail-closed.
+Schema 22 added TextBlock and ContentElement graph nodes.
+Schema 23 added two-phase edges for TextBlock.firstLine and TextLine.textBlock/previousLine/nextLine.
+Schema 24 added typed FontDescription and ElementFormat nodes, linked ContentElement formatting and TextBlock baseline fonts, and preserved generated TextLine fallback format spans.
+Schema 25 added typed TabStop nodes, supported TextBlock.tabStops vectors, and built-in SpaceJustifier/EastAsianJustifier state with TextBlock links.
+Schema 26 adds GraphicElement width/height and its optional DisplayObject reference, along with ContentElement AVM2 slot values.
+Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects with dimensions, display-object identity, dynamic properties, and slots.
+Embedded SWF video streams, NetStream-backed videos, and decoded/attached stream state remain fail-closed.
+Schema 28 adds built-in AVM2 `SimpleButton` StageObjects with current state, tracking/enabled/cursor flags, four state-child identities, and child transforms.
+Custom button subclasses and unsupported state-child graphs remain fail-closed.
+Schema 29 records each live AVM2 TranslationUnit's exact ABC class count, enabling per-record class-index bounds for units absent on the target; pre-v29 archives retain a conservative SWF-table fallback.
+Cold bootstrap may register extra root ABC units before Loader units, shifting archived unit IDs; remapping or fail-closed preflight of those bindings remains open.
+A full `restore_runtime_archive` regression roots a live button through an application Script global and cold-restores it in a fresh Player.
+Restore checks known target-library MovieClip, Graphic, MorphShape, Text, EditText, Bitmap, and SimpleButton character types before domain/bootstrap mutation.
+If the referenced movie is archived LoadBytes data, it verifies the character definition in that SWF snapshot first.
+Missing or wrong-type characters are rejected with the Player unchanged.
+ABC class descriptors are checked against live archived TranslationUnit/domain records before bootstrap, and against domain/class-count metadata for TranslationUnits already present on the target.
+For absent units, indexes are checked against the exact per-TranslationUnit class count stored in schema 29.
+This does not yet remap IDs when cold root/Loader bootstrap produces a different unit order.
+Pre-v29 archives without that metadata retain the conservative domain-wide SWF class-count fallback.
+Regressions reject malformed unit references and out-of-range indexes for both loaded and bootstrap-only class dependencies while leaving target registries/frame unchanged.
+TextBlock scalar state, TextElement text/null state, rotation, ordered GroupElement children, and GraphicElement state restore through allocation-then-link passes, including cycles and shared display-object identity.
+These nodes use preloaded FTE playerglobal classes without running their initializers.
+Custom TextJustifier subclasses, ContentElement event mirrors, unsupported GraphicElement display objects, and dynamic own-property state remain fail-closed.
 Schema 20 archives remain accepted with AVM2 StyleSheet rules/slots and EditText graph edges; schema 19 archives retain SWF-defined variable paths, schema 18 archives retain static Bitmap state, schema 17 archives retain default/per-range EditText formats, and schema 16 archives retain the earlier single-format payloads.
 
 Completed LoadBytes roots support an empty current child tree or direct

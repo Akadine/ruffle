@@ -2722,10 +2722,12 @@ impl Player {
             restore_shells.clear();
             let result = (|| {
                 if context.avm2.snapshot_domain_registry(context.gc_context) != archive.avm2_domains
-                    || context
-                        .avm2
-                        .snapshot_translation_unit_registry(context.gc_context)
-                        != archive.avm2_translation_units
+                    || !Self::translation_unit_registries_match(
+                        &archive.avm2_translation_units,
+                        &context
+                            .avm2
+                            .snapshot_translation_unit_registry(context.gc_context),
+                    )
                     || archive.avm2_translation_units.iter().any(|unit| {
                         unit.live
                             && context
@@ -2985,12 +2987,22 @@ impl Player {
         self.mutate_with_update_context(|context| -> Result<(), PlayerStateOperationError> {
             let mut bootstrap_class_counts = HashMap::<u32, Vec<usize>>::new();
             for (unit_id, class_index) in &class_keys {
-                let expected_domain = archive.avm2_translation_units[*unit_id as usize].domain_id;
+                let unit_record = &archive.avm2_translation_units[*unit_id as usize];
+                let expected_domain = unit_record.domain_id;
                 let Some(unit) = context
                     .avm2
                     .translation_unit_by_id(context.gc_context, *unit_id)
                 else {
                     // Cold target TUs may be created by root or LoadBytes bootstrap later.
+                    if unit_record
+                        .class_count
+                        .is_some_and(|count| *class_index >= count)
+                    {
+                        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                    }
+                    if unit_record.class_count.is_some() {
+                        continue;
+                    }
                     if let Some(domain_id) = expected_domain {
                         if !bootstrap_class_counts.contains_key(&domain_id) {
                             let mut class_counts = Vec::new();
@@ -3040,6 +3052,9 @@ impl Player {
                 };
                 if context.avm2.domain_id(context.gc_context, unit.domain()) != expected_domain
                     || *class_index as usize >= unit.abc().classes.len()
+                    || unit_record
+                        .class_count
+                        .is_some_and(|count| count as usize != unit.abc().classes.len())
                 {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
@@ -3080,6 +3095,19 @@ impl Player {
             }
         }
         Ok(class_counts)
+    }
+
+    /// Compare archived registry IDs while keeping class counts as preflight metadata.
+    fn translation_unit_registries_match(
+        expected: &[crate::player_state::Avm2TranslationUnitRecord],
+        actual: &[crate::player_state::Avm2TranslationUnitRecord],
+    ) -> bool {
+        expected.len() == actual.len()
+            && expected.iter().zip(actual).all(|(expected, actual)| {
+                expected.id == actual.id
+                    && expected.domain_id == actual.domain_id
+                    && expected.live == actual.live
+            })
     }
 
     /// Collect the supported display-character definitions in an archived SWF.
@@ -3882,11 +3910,12 @@ impl Player {
                             crate::player_state::PlayerStateRestoreError::InvalidNodeData
                         })?
                 };
-                if context
-                    .avm2
-                    .snapshot_translation_unit_registry(context.gc_context)
-                    != archive.avm2_translation_units
-                {
+                if !Self::translation_unit_registries_match(
+                    &archive.avm2_translation_units,
+                    &context
+                        .avm2
+                        .snapshot_translation_unit_registry(context.gc_context),
+                ) {
                     let root = context
                         .stage
                         .root_clip()
@@ -3964,7 +3993,12 @@ impl Player {
                         .avm2_translation_units
                         .iter()
                         .zip(&registered_units)
-                        .all(|(expected, actual)| expected == actual)
+                        .all(|(expected, actual)| {
+                            Self::translation_unit_registries_match(
+                                std::slice::from_ref(expected),
+                                std::slice::from_ref(actual),
+                            )
+                        })
                 {
                     return Err(
                         crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
@@ -8705,8 +8739,15 @@ mod player_state_tests {
                 .unwrap()
                 .current_frame()
         });
-        cold.restore_runtime_archive(&archive, &"b".repeat(64))
-            .expect("a parsed AVM2 LoadBytes entry should cold-restore");
+        let restore_result = cold.restore_runtime_archive(&archive, &"b".repeat(64));
+        assert!(
+            restore_result.is_ok(),
+            "a parsed AVM2 LoadBytes entry should cold-restore: {restore_result:?}; archive units={:?}; target units={:?}",
+            archive.avm2_translation_units,
+            cold.mutate_with_update_context(|context| context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context))
+        );
         let (frame_after_restore, handles, callback, owner_rebound) = cold
             .mutate_with_update_context(|context| {
                 let callback = context.post_frame_callbacks.first().unwrap();
@@ -9190,6 +9231,7 @@ mod player_state_tests {
                 id: next_unit_id,
                 domain_id: Some(0),
                 live: true,
+                class_count: Some(0),
             },
         );
         assert!(matches!(
@@ -9426,6 +9468,32 @@ mod player_state_tests {
             Some(class_key.1 as u64)
         );
         let decoded = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let mut schema_28_archive = decoded.clone();
+        schema_28_archive.version = 28;
+        for unit in &mut schema_28_archive.avm2_translation_units {
+            unit.class_count = None;
+        }
+        let schema_28_json = schema_28_archive.to_json().unwrap();
+        let schema_28_decoded = PlayerStateArchive::from_json(&schema_28_json).unwrap();
+        assert!(schema_28_decoded.validate().is_ok());
+        assert!(
+            schema_28_decoded
+                .avm2_translation_units
+                .iter()
+                .all(|unit| unit.class_count.is_none())
+        );
+        let schema_28_movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let schema_28_player = PlayerBuilder::new()
+            .with_movie(schema_28_movie)
+            .with_autoplay(false)
+            .build();
+        let mut schema_28_target = schema_28_player.lock().unwrap();
+        schema_28_target.set_is_playing(true);
+        schema_28_target.run_frame();
+        schema_28_target.set_is_playing(false);
+        schema_28_target
+            .restore_avm2_object_archive(&schema_28_decoded, &swf_hash)
+            .expect("schema-28 archives without class counts remain readable");
 
         let mut invalid_class_archive = decoded.clone();
         invalid_class_archive
@@ -9486,6 +9554,15 @@ mod player_state_tests {
                 PlayerStateRestoreError::UnsupportedRuntimeNode
             ))
         ));
+        let mut mismatched_class_count_archive = decoded.clone();
+        mismatched_class_count_archive.avm2_translation_units[class_key.0 as usize].class_count =
+            Some(u32::MAX);
+        assert!(matches!(
+            invalid_target.preflight_runtime_class_dependencies(&mismatched_class_count_archive),
+            Err(PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
 
         let mut bootstrap_class_archive = decoded.clone();
         let bootstrap_domain_id = bootstrap_class_archive.avm2_translation_units
@@ -9507,11 +9584,26 @@ mod player_state_tests {
             .unwrap();
         let bootstrap_unit_id =
             u32::try_from(bootstrap_class_archive.avm2_translation_units.len()).unwrap();
+        let bootstrap_class_count = bootstrap_class_archive.avm2_translation_units
+            [class_key.0 as usize]
+            .class_count
+            .expect("new archive stores exact ABC class counts");
         bootstrap_class_archive.avm2_translation_units.push(
             crate::player_state::Avm2TranslationUnitRecord {
                 id: bootstrap_unit_id,
                 domain_id: Some(bootstrap_domain_id),
                 live: true,
+                class_count: Some(bootstrap_class_count),
+            },
+        );
+        let narrower_unit_id =
+            u32::try_from(bootstrap_class_archive.avm2_translation_units.len()).unwrap();
+        bootstrap_class_archive.avm2_translation_units.push(
+            crate::player_state::Avm2TranslationUnitRecord {
+                id: narrower_unit_id,
+                domain_id: Some(bootstrap_domain_id),
+                live: true,
+                class_count: Some(class_key.1),
             },
         );
         bootstrap_class_archive
@@ -9541,6 +9633,23 @@ mod player_state_tests {
             bootstrap_class_preflight.is_ok(),
             "valid bootstrap-only class index returned {bootstrap_class_preflight:?}"
         );
+        {
+            let bootstrap_class_node = bootstrap_class_archive
+                .nodes
+                .iter_mut()
+                .find(|node| node.type_tag == "ruffle.avm2.custom_script_object.v1")
+                .expect("custom ABC instance should remain addressable after decode");
+            bootstrap_class_node.payload["class"]["unit_id"] =
+                serde_json::Value::from(narrower_unit_id);
+            bootstrap_class_node.payload["class"]["class_index"] =
+                serde_json::Value::from(class_key.1);
+        }
+        assert!(matches!(
+            invalid_target.preflight_runtime_class_dependencies(&bootstrap_class_archive),
+            Err(PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
         bootstrap_class_archive
             .nodes
             .iter_mut()

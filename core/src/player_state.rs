@@ -308,6 +308,9 @@ pub struct Avm2TranslationUnitRecord {
     pub domain_id: Option<u32>,
     /// Whether this registry slot still resolves to a live TranslationUnit.
     pub live: bool,
+    /// Exact number of class entries in this ABC file, when available.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub class_count: Option<u32>,
 }
 
 /// Versioned engine-native snapshot envelope. A complete archive contains all
@@ -358,7 +361,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 28;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 29;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -675,6 +678,7 @@ impl PlayerStateArchive {
                     | 25
                     | 26
                     | 27
+                    | 28
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -726,13 +730,15 @@ impl PlayerStateArchive {
                     .enumerate()
                     .any(|(index, unit)| {
                         unit.id != index as u32
+                            || (self.version >= 29 && unit.live && unit.class_count.is_none())
                             || (unit.live
                                 && !unit.domain_id.is_some_and(|domain_id| {
                                     self.avm2_domains
                                         .get(domain_id as usize)
                                         .is_some_and(|domain| domain.live)
                                 }))
-                            || (!unit.live && unit.domain_id.is_some())
+                            || (!unit.live
+                                && (unit.domain_id.is_some() || unit.class_count.is_some()))
                     }))
         {
             return Err(PlayerStateArchiveError::InvalidTranslationUnitRegistry);
