@@ -2891,10 +2891,26 @@ impl Player {
                         )
                     })
                     .collect::<Vec<_>>();
+                let nodes_by_id = archive
+                    .nodes
+                    .iter()
+                    .map(|node| (node.id, node))
+                    .collect::<HashMap<_, _>>();
+                let mut reachable_nodes = FnvHashSet::default();
+                let mut pending_nodes = archive.root_nodes.clone();
+                while let Some(node_id) = pending_nodes.pop() {
+                    if !reachable_nodes.insert(node_id) {
+                        continue;
+                    }
+                    if let Some(node) = nodes_by_id.get(&node_id) {
+                        pending_nodes.extend(node.strong_refs.iter().copied());
+                    }
+                }
                 let mut archived_loader_movie_ids = FnvHashSet::default();
                 for node in archive.nodes.iter().filter(|node| {
                     node.type_tag == "ruffle.avm2.loader_stage_object.v1"
                         && node.payload["has_load_bytes_content"].as_bool() == Some(true)
+                        && reachable_nodes.contains(&node.id)
                 }) {
                     let movie_id = node.payload["movie_data"]
                         .as_u64()
@@ -5955,6 +5971,10 @@ mod player_state_tests {
         loader_node["payload"]["movie_data"] = serde_json::json!(detached_loadbytes_movie_id);
         loader_node["payload"]["display_path"] = serde_json::Value::Null;
         nodes.push(loader_node);
+        detached_loadbytes_json["root_nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(next_node_id));
         let detached_runtime = &mut detached_loadbytes_json["avm1_runtime"];
         let mut detached_root = detached_runtime["display_tree"]
             .as_array()
@@ -5996,6 +6016,19 @@ mod player_state_tests {
             .expect("detached LoadBytes subtree should contain a child");
         available_nested_child["character_id"] =
             serde_json::json!(detached_loadbytes_character.to_string());
+        let mut orphaned_available_nested_json = available_nested_json.clone();
+        orphaned_available_nested_json["root_nodes"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|node_id| node_id.as_u64() != Some(u64::from(next_node_id)));
+        let orphaned_available_nested_archive: PlayerStateArchive =
+            serde_json::from_value(orphaned_available_nested_json).unwrap();
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&orphaned_available_nested_archive),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
         let available_nested_archive: PlayerStateArchive =
             serde_json::from_value(available_nested_json).unwrap();
         assert!(
