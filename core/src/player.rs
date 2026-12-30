@@ -3101,7 +3101,10 @@ impl Player {
                             |(domain_id, count, abc_sha256)| {
                                 Some(*domain_id) == expected_domain
                                     && Some(*count as u32) == unit_record.class_count
-                                    && Some(abc_sha256) == unit_record.abc_sha256.as_ref()
+                                    && unit_record
+                                        .abc_sha256
+                                        .as_ref()
+                                        .is_none_or(|expected| expected == abc_sha256)
                             },
                         ) {
                             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
@@ -3139,7 +3142,7 @@ impl Player {
         Ok(())
     }
 
-    /// Read class-table sizes from an archived SWF's ABC tags for cold bootstrap checks.
+    /// Read ordered ABC class counts and canonical hashes for cold bootstrap checks.
     fn archived_swf_abc_class_signatures(
         snapshot: &crate::tag_utils::SwfMovieDataSnapshot,
         frame_number: u16,
@@ -3175,7 +3178,7 @@ impl Player {
         Ok(class_counts)
     }
 
-    /// Compare archived registry IDs while keeping class counts as preflight metadata.
+    /// Compare registry IDs/domain ownership; referenced ABC fingerprints are checked separately.
     fn translation_unit_registries_match(
         expected: &[crate::player_state::Avm2TranslationUnitRecord],
         actual: &[crate::player_state::Avm2TranslationUnitRecord],
@@ -9574,6 +9577,34 @@ mod player_state_tests {
         schema_28_target
             .restore_avm2_object_archive(&schema_28_decoded, &swf_hash)
             .expect("schema-28 archives without class counts remain readable");
+
+        let mut schema_29_archive = decoded.clone();
+        schema_29_archive.version = 29;
+        for unit in &mut schema_29_archive.avm2_translation_units {
+            unit.abc_sha256 = None;
+        }
+        let schema_29_decoded =
+            PlayerStateArchive::from_json(&schema_29_archive.to_json().unwrap()).unwrap();
+        assert!(schema_29_decoded.validate().is_ok());
+        assert!(
+            schema_29_decoded
+                .avm2_translation_units
+                .iter()
+                .filter(|unit| unit.live)
+                .all(|unit| unit.class_count.is_some() && unit.abc_sha256.is_none())
+        );
+        let schema_29_movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let schema_29_player = PlayerBuilder::new()
+            .with_movie(schema_29_movie)
+            .with_autoplay(false)
+            .build();
+        let mut schema_29_target = schema_29_player.lock().unwrap();
+        schema_29_target.set_is_playing(true);
+        schema_29_target.run_frame();
+        schema_29_target.set_is_playing(false);
+        schema_29_target
+            .restore_avm2_object_archive(&schema_29_decoded, &swf_hash)
+            .expect("schema-29 archives without ABC hashes remain readable");
 
         let mut invalid_class_archive = decoded.clone();
         invalid_class_archive

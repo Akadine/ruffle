@@ -375,7 +375,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 29;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 30;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -693,6 +693,7 @@ impl PlayerStateArchive {
                     | 26
                     | 27
                     | 28
+                    | 29
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -744,9 +745,8 @@ impl PlayerStateArchive {
                     .enumerate()
                     .any(|(index, unit)| {
                         unit.id != index as u32
-                            || (self.version >= 29
-                                && unit.live
-                                && (unit.class_count.is_none() || unit.abc_sha256.is_none()))
+                            || (self.version >= 29 && unit.live && unit.class_count.is_none())
+                            || (self.version >= 30 && unit.live && unit.abc_sha256.is_none())
                             || unit.abc_sha256.as_ref().is_some_and(|hash| {
                                 hash.len() != 64
                                     || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())

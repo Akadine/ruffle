@@ -1,9 +1,9 @@
 # Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 29. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 30. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
-Schema 28 and earlier archives remain accepted; older MovieClip records default missing
+Schema 29 and earlier archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
 Schema 22 added TextBlock and ContentElement graph nodes.
@@ -15,12 +15,12 @@ Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects with dimensions
 Embedded SWF video streams, NetStream-backed videos, and decoded/attached stream state remain fail-closed.
 Schema 28 adds built-in AVM2 `SimpleButton` StageObjects with current state, tracking/enabled/cursor flags, four state-child identities, and child transforms.
 Custom button subclasses and unsupported state-child graphs remain fail-closed.
-Schema 29 records an exact class count and canonical ABC SHA-256 per live TranslationUnit. Class-descriptor references are checked against the target or a predicted root-then-LoadBytes bootstrap sequence, and domain/count/hash mismatches fail before mutation. Pre-v29 archives retain a conservative SWF-table fallback. Method/script unit references and Loader domain/ABC dependencies remain open.
+Schema 29 records exact class counts per live TranslationUnit. Schema 30 adds canonical ABC SHA-256, letting class-descriptor references match existing target units or predicted root-then-LoadBytes registration order by domain/count/hash; mismatches fail before mutation. Schema-29 count-only archives retain their prior checks. Method/script unit references and Loader domain/ABC dependencies remain open.
 A full `restore_runtime_archive` regression roots a live button through an application Script global and cold-restores it in a fresh Player.
 Restore checks known target-library MovieClip, Graphic, MorphShape, Text, EditText, Bitmap, and SimpleButton character types before domain/bootstrap mutation.
 If the referenced movie is archived LoadBytes data, it verifies the character definition in that SWF snapshot first.
 Missing or wrong-type characters are rejected with the Player unchanged.
-For existing target units, each class descriptor verifies its archived domain, class count, and canonical ABC hash. For absent schema-29 units, preflight predicts current-frame root ABCs followed by each LoadBytes movie's frame-zero ABCs in registration order; a candidate ID is accepted only when domain, count, and hash all match. Shifted or unbound IDs fail before mutation rather than being remapped. Pre-v29 archives keep the conservative class-count fallback.
+For existing units, schema-30 class descriptors verify archived domain, count, and canonical hash. For absent schema-30 units, preflight predicts current-frame root ABCs followed by each LoadBytes movie's frame-zero ABCs in registration order; shifted/unbound IDs fail before mutation. Schema-29 archives use domain/count checks, and pre-v29 archives keep the conservative class-count fallback.
 Pre-v29 archives without that metadata retain the conservative domain-wide SWF class-count fallback.
 Regressions reject malformed unit references and out-of-range indexes for both loaded and bootstrap-only class dependencies while leaving target registries/frame unchanged.
 TextBlock scalar state, TextElement text/null state, rotation, ordered GroupElement children, and GraphicElement state restore through allocation-then-link passes, including cycles and shared display-object identity.
