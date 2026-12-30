@@ -120,6 +120,11 @@ impl<'gc> StreamManager<'gc> {
         }
     }
 
+    /// Whether any active NetStream still requires codec/buffer state at restore.
+    pub fn has_active_streams(&self) -> bool {
+        !self.active_streams.is_empty()
+    }
+
     /// Process all active media streams.
     ///
     /// This is an unlocked timestep; the `dt` parameter indicates how many

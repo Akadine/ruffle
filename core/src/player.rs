@@ -2604,6 +2604,13 @@ impl Player {
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
                 );
             }
+            if context.audio_manager.has_active_sounds()
+                || context.stream_manager.has_active_streams()
+            {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             let loader_handles = context.load_manager.loader_handles();
             if loader_handles
                 .iter()
@@ -13469,6 +13476,23 @@ mod player_state_tests {
                 .is_some_and(|property| matches!(property.value, crate::avm2::Value::Bool(true)))
         });
         assert!(restored_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_rejects_active_stream_manager_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let player = PlayerBuilder::new()
+            .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|context| {
+            let stream = crate::streams::NetStream::new_avm2(context.gc());
+            crate::streams::StreamManager::activate(context, stream);
+        });
+
+        assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_err());
     }
 
     #[test]

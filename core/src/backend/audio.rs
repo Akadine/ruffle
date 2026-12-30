@@ -601,6 +601,12 @@ impl<'gc> AudioManager<'gc> {
         self.sounds.iter().any(|other| other.instance == sound)
     }
 
+    /// Whether this manager currently owns instances whose backend playback
+    /// state must be included in a portable runtime checkpoint.
+    pub fn has_active_sounds(&self) -> bool {
+        !self.sounds.is_empty()
+    }
+
     pub fn is_sound_playing_with_handle(&self, sound: SoundHandle) -> bool {
         self.sounds.iter().any(|other| other.sound == Some(sound))
     }
