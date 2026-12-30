@@ -2960,6 +2960,9 @@ impl Player {
                 }
             }
         }
+        if class_keys.is_empty() {
+            return Ok(());
+        }
 
         for (unit_id, _) in &class_keys {
             let unit_record = archive
@@ -2980,6 +2983,7 @@ impl Player {
         }
 
         self.mutate_with_update_context(|context| -> Result<(), PlayerStateOperationError> {
+            let mut bootstrap_class_counts = HashMap::<u32, Vec<usize>>::new();
             for (unit_id, class_index) in &class_keys {
                 let expected_domain = archive.avm2_translation_units[*unit_id as usize].domain_id;
                 let Some(unit) = context
@@ -2987,6 +2991,51 @@ impl Player {
                     .translation_unit_by_id(context.gc_context, *unit_id)
                 else {
                     // Cold target TUs may be created by root or LoadBytes bootstrap later.
+                    if let Some(domain_id) = expected_domain {
+                        if !bootstrap_class_counts.contains_key(&domain_id) {
+                            let mut class_counts = Vec::new();
+                            let stage_domain_id = context
+                                .avm2
+                                .domain_id(context.gc_context, context.avm2.stage_domain());
+                            if stage_domain_id == Some(domain_id)
+                                && let Some(root) = context
+                                    .stage
+                                    .root_clip()
+                                    .and_then(DisplayObject::as_movie_clip)
+                            {
+                                let snapshot = root
+                                    .movie()
+                                    .snapshot()
+                                    .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                                class_counts
+                                    .extend(Self::archived_swf_abc_class_counts(&snapshot)?);
+                            }
+                            for loader in &archive.movie_loaders {
+                                if loader.movie_domain_id != Some(domain_id) {
+                                    continue;
+                                }
+                                let Some(movie_id) = loader.movie_data else {
+                                    continue;
+                                };
+                                let snapshot = archive
+                                    .swf_movies
+                                    .get(movie_id.get() as usize)
+                                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                                class_counts.extend(Self::archived_swf_abc_class_counts(snapshot)?);
+                            }
+                            bootstrap_class_counts.insert(domain_id, class_counts);
+                        }
+                        // Domain records identify the candidate SWFs, but not which
+                        // ABC within a multi-ABC domain owns this archived unit ID.
+                        if bootstrap_class_counts[&domain_id]
+                            .iter()
+                            .copied()
+                            .max()
+                            .is_some_and(|max_class_count| *class_index as usize >= max_class_count)
+                        {
+                            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                        }
+                    }
                     continue;
                 };
                 if context.avm2.domain_id(context.gc_context, unit.domain()) != expected_domain
@@ -2998,6 +3047,39 @@ impl Player {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Read class-table sizes from an archived SWF's ABC tags for cold bootstrap checks.
+    fn archived_swf_abc_class_counts(
+        snapshot: &crate::tag_utils::SwfMovieDataSnapshot,
+    ) -> Result<Vec<usize>, PlayerStateRestoreError> {
+        let swf_buf = swf::read::decompress_swf(snapshot.swf_bytes())
+            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        let movie =
+            swf::read::parse_swf(&swf_buf).map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        let mut class_counts = Vec::new();
+        let mut tag_lists = vec![movie.tags.as_slice()];
+        while let Some(tags) = tag_lists.pop() {
+            for tag in tags {
+                match tag {
+                    swf::Tag::DoAbc(data) => {
+                        let abc = swf::avm2::read::Reader::new(data)
+                            .read()
+                            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                        class_counts.push(abc.classes.len());
+                    }
+                    swf::Tag::DoAbc2(abc_data) => {
+                        let abc = swf::avm2::read::Reader::new(abc_data.data)
+                            .read()
+                            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                        class_counts.push(abc.classes.len());
+                    }
+                    swf::Tag::DefineSprite(sprite) => tag_lists.push(&sprite.tags),
+                    _ => {}
+                }
+            }
+        }
+        Ok(class_counts)
     }
 
     /// Collect the supported display-character definitions in an archived SWF.
@@ -9400,6 +9482,73 @@ mod player_state_tests {
             .payload["class"]["class_index"] = serde_json::Value::from(u32::MAX);
         assert!(matches!(
             invalid_target.preflight_runtime_class_dependencies(&invalid_class_index_archive),
+            Err(PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+
+        let mut bootstrap_class_archive = decoded.clone();
+        let bootstrap_domain_id = bootstrap_class_archive.avm2_translation_units
+            [class_key.0 as usize]
+            .domain_id
+            .expect("custom class TranslationUnit has an owning domain");
+        let root_movie_snapshot = invalid_target.mutate_with_update_context(|context| {
+            context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("cold target has a root movie")
+                .movie()
+                .snapshot()
+                .unwrap()
+        });
+        let bootstrap_movie_id = bootstrap_class_archive
+            .add_swf_movie_data(root_movie_snapshot)
+            .unwrap();
+        let bootstrap_unit_id =
+            u32::try_from(bootstrap_class_archive.avm2_translation_units.len()).unwrap();
+        bootstrap_class_archive.avm2_translation_units.push(
+            crate::player_state::Avm2TranslationUnitRecord {
+                id: bootstrap_unit_id,
+                domain_id: Some(bootstrap_domain_id),
+                live: true,
+            },
+        );
+        bootstrap_class_archive
+            .add_movie_loader(crate::player_state::MovieLoaderArchiveRecord {
+                handle: crate::loader::LoaderHandle::default(),
+                movie_data: Some(bootstrap_movie_id),
+                status: crate::player_state::MovieLoaderArchiveStatus::Parsing,
+                vm_kind: crate::player_state::MovieLoaderVmKind::Avm2,
+                default_domain_id: Some(bootstrap_domain_id),
+                movie_domain_id: Some(bootstrap_domain_id),
+            })
+            .unwrap();
+        {
+            let bootstrap_class_node = bootstrap_class_archive
+                .nodes
+                .iter_mut()
+                .find(|node| node.type_tag == "ruffle.avm2.custom_script_object.v1")
+                .expect("custom ABC instance should remain addressable after decode");
+            bootstrap_class_node.payload["class"]["unit_id"] =
+                serde_json::Value::from(bootstrap_unit_id);
+            bootstrap_class_node.payload["class"]["class_index"] =
+                serde_json::Value::from(class_key.1);
+        }
+        let bootstrap_class_preflight =
+            invalid_target.preflight_runtime_class_dependencies(&bootstrap_class_archive);
+        assert!(
+            bootstrap_class_preflight.is_ok(),
+            "valid bootstrap-only class index returned {bootstrap_class_preflight:?}"
+        );
+        bootstrap_class_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_tag == "ruffle.avm2.custom_script_object.v1")
+            .expect("custom ABC instance should remain addressable after decode")
+            .payload["class"]["class_index"] = serde_json::Value::from(u32::MAX);
+        assert!(matches!(
+            invalid_target.preflight_runtime_class_dependencies(&bootstrap_class_archive),
             Err(PlayerStateOperationError::Restore(
                 PlayerStateRestoreError::UnsupportedRuntimeNode
             ))
