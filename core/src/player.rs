@@ -2715,7 +2715,7 @@ impl Player {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
         self.validate_state_header_for_restore(&archive.header)?;
-        self.preflight_target_simple_button_characters(archive)?;
+        self.preflight_target_display_characters(archive)?;
 
         let restored = self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
@@ -2813,16 +2813,41 @@ impl Player {
         Ok(())
     }
 
-    /// Check known target-library SimpleButton characters before restore mutates Player state.
-    fn preflight_target_simple_button_characters(
+    /// Check known target-library display characters before restore mutates Player state.
+    fn preflight_target_display_characters(
         &mut self,
         archive: &PlayerStateArchive,
     ) -> Result<(), PlayerStateOperationError> {
         self.mutate_with_update_context(|context| -> Result<(), PlayerStateOperationError> {
             let mut target_movies = HashMap::new();
             for node in &archive.nodes {
-                if node.type_tag != "ruffle.avm2.simple_button_stage_object.v1" {
-                    continue;
+                let expected_character_kind = match node.type_tag.as_str() {
+                    "ruffle.avm2.movie_clip_stage_object.v1" => "movie_clip",
+                    "ruffle.avm2.character_stage_object.v1" => {
+                        match node.payload["display_kind"].as_str() {
+                            Some("graphic") => "graphic",
+                            Some("morph_shape") => "morph_shape",
+                            Some("text") => "text",
+                            Some("edit_text") => "edit_text",
+                            Some("bitmap") => "bitmap",
+                            // Video is an unconnected runtime display object, not a SWF character.
+                            Some("video") => continue,
+                            _ => continue,
+                        }
+                    }
+                    "ruffle.avm2.simple_button_stage_object.v1" => "simple_button",
+                    _ => continue,
+                };
+                let character_id = node.payload["character_id"]
+                    .as_u64()
+                    .and_then(|id| u16::try_from(id).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                if character_id == 0 {
+                    // Runtime-created MovieClips have no SWF character template.
+                    if expected_character_kind == "movie_clip" {
+                        continue;
+                    }
+                    return Err(PlayerStateRestoreError::InvalidNodeData.into());
                 }
                 let movie_id = node.payload["movie_data"]
                     .as_u64()
@@ -2843,18 +2868,33 @@ impl Player {
                     // LoadBytes movies are bootstrapped later in the restore pass.
                     continue;
                 };
-                let character_id = node.payload["character_id"]
-                    .as_u64()
-                    .and_then(|id| u16::try_from(id).ok())
-                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-                let is_simple_button = context
+                let matches_target_character = context
                     .library
                     .library_for_movie(target_movie)
                     .and_then(|library| library.character_by_id(character_id))
-                    .is_some_and(|character| {
-                        matches!(character, crate::character::Character::Avm2Button(_))
+                    .is_some_and(|character| match expected_character_kind {
+                        "movie_clip" => {
+                            matches!(character, crate::character::Character::MovieClip(_))
+                        }
+                        "graphic" => {
+                            matches!(character, crate::character::Character::Graphic(_))
+                        }
+                        "morph_shape" => {
+                            matches!(character, crate::character::Character::MorphShape(_))
+                        }
+                        "text" => matches!(character, crate::character::Character::Text(_)),
+                        "edit_text" => {
+                            matches!(character, crate::character::Character::EditText(_))
+                        }
+                        "bitmap" => {
+                            matches!(character, crate::character::Character::Bitmap(_))
+                        }
+                        "simple_button" => {
+                            matches!(character, crate::character::Character::Avm2Button(_))
+                        }
+                        _ => false,
                     });
-                if !is_simple_button {
+                if !matches_target_character {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
             }
@@ -3600,7 +3640,7 @@ impl Player {
         if archive.avm1_runtime.is_none() {
             return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
         }
-        self.preflight_target_simple_button_characters(archive)?;
+        self.preflight_target_display_characters(archive)?;
         let mut archive_for_restore = archive.clone();
 
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
@@ -6386,6 +6426,65 @@ mod player_state_tests {
             )
         });
         assert_eq!(target_after, target_before);
+        let mut invalid_character_archive = archive.clone();
+        let invalid_character = invalid_character_archive
+            .nodes
+            .iter_mut()
+            .find(|node| {
+                node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                    && node.payload["display_kind"] != "video"
+            })
+            .expect("button fixture should include a character-backed state child");
+        invalid_character.payload["character_id"] = serde_json::json!(u16::MAX);
+        assert!(invalid_character_archive.validate_swf(&swf_hash).is_ok());
+        assert!(matches!(
+            restored.preflight_target_display_characters(&invalid_character_archive),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let invalid_character_result =
+            restored.restore_runtime_archive(&invalid_character_archive, &swf_hash);
+        assert!(
+            matches!(
+                invalid_character_result,
+                Err(crate::player_state::PlayerStateOperationError::Restore(
+                    PlayerStateRestoreError::UnsupportedRuntimeNode
+                ))
+            ),
+            "unexpected restore error: {invalid_character_result:?}"
+        );
+        let target_after_character = restored.mutate_with_update_context(|context| {
+            let unit = context
+                .avm2
+                .translation_unit_by_id(context.gc_context, unit_id)
+                .expect("target application TranslationUnit should remain present");
+            let script = unit
+                .get_script(script_index as usize)
+                .expect("target application Script should remain present");
+            let Avm2Object::ScriptObject(global) = script.global_object_for_snapshot() else {
+                panic!("target application Script global should remain a ScriptObject");
+            };
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+                global
+                    .get_dynamic_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "checkpointButton",
+                    ))
+                    .is_some(),
+            )
+        });
+        assert_eq!(target_after_character, target_before);
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .expect("full Player restore should retain the rooted SimpleButton graph");
