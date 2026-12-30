@@ -22,7 +22,7 @@ use crate::player_state::{
     RuntimeNodeRecord, SnapshotString,
 };
 use crate::string::{AvmString, StringContext};
-use crate::tag_utils::SwfSlice;
+use crate::tag_utils::{SwfMovie, SwfSlice};
 use crate::vminterface::Instantiator;
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
@@ -353,6 +353,13 @@ struct DisplayTreeNodeSnapshot {
     visible: bool,
     matrix: DisplayMatrixSnapshot,
     movie_clip: Option<MovieClipTimelineSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DisplayTreeCharacterRequirement {
+    pub(crate) character_id: u16,
+    pub(crate) kind: &'static str,
+    pub(crate) path: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1125,7 +1132,7 @@ impl Avm1RuntimeSnapshot {
     pub(crate) fn display_tree_character_requirements(
         &self,
         node_types: &HashMap<NodeId, &str>,
-    ) -> Option<Vec<(u16, &'static str)>> {
+    ) -> Option<Vec<DisplayTreeCharacterRequirement>> {
         let mut requirements = Vec::new();
         for node in self
             .display_tree
@@ -1164,7 +1171,11 @@ impl Avm1RuntimeSnapshot {
             if character_id == 0 {
                 return None;
             }
-            requirements.push((character_id, kind));
+            requirements.push(DisplayTreeCharacterRequirement {
+                character_id,
+                kind,
+                path: node.path.clone(),
+            });
         }
         Some(requirements)
     }
@@ -1341,6 +1352,200 @@ impl Avm1RuntimeSnapshot {
                 });
                 available
             })
+    }
+
+    /// Resolve the movie that owns a saved display-tree child from the target
+    /// tree when its parent is already present. This mirrors restore's
+    /// character/depth mapping instead of searching every loaded movie.
+    pub(crate) fn target_movie_for_display_requirement<'gc>(
+        &self,
+        stage: DisplayObject<'gc>,
+        requirement: &DisplayTreeCharacterRequirement,
+    ) -> Option<SwfMovie<'gc>> {
+        fn at_path<'gc>(
+            current: DisplayObject<'gc>,
+            path: &[u32],
+            prefix: &mut Vec<u32>,
+            saved_nodes: &[DisplayTreeNodeSnapshot],
+        ) -> Option<DisplayObject<'gc>> {
+            if prefix.len() == path.len() {
+                return Some(current);
+            }
+            prefix.push(path[prefix.len()]);
+            let saved_child = saved_nodes.iter().find(|node| node.path == *prefix)?;
+            let container = current.as_container()?;
+            let child = container
+                .iter_render_list()
+                .find(|child| {
+                    format!("{:?}", child.id()) == saved_child.character_id
+                        && format!("{:?}", child.depth()) == saved_child.depth
+                })
+                .or_else(|| {
+                    let name = saved_child.name.as_ref()?;
+                    container.iter_render_list().find(|child| {
+                        child.depth().to_string() == saved_child.depth
+                            && child
+                                .name()
+                                .map(|name| SnapshotString::from_wstr(name.as_wstr()))
+                                .as_ref()
+                                == Some(name)
+                            && saved_child.avm1_object.is_none()
+                            && matches!(
+                                child,
+                                DisplayObject::LoaderDisplay(_) | DisplayObject::MovieClip(_)
+                            )
+                            && child.object2().is_some()
+                    })
+                })?;
+            at_path(child, path, prefix, saved_nodes)
+        }
+
+        let parent_path = &requirement.path[..requirement.path.len().checked_sub(1)?];
+        let parent = at_path(stage, parent_path, &mut Vec::new(), &self.display_tree)?;
+        Some(parent.movie())
+    }
+
+    /// Resolve the exact archived movie that owns a missing display-tree
+    /// character, using the saved parent StageObject's child records.
+    pub(crate) fn archived_movie_data_for_display_requirement(
+        &self,
+        requirement: &DisplayTreeCharacterRequirement,
+        graph_nodes: &[RuntimeNodeRecord],
+    ) -> Option<usize> {
+        let parent_path = &requirement.path[..requirement.path.len().checked_sub(1)?];
+        let saved_parent = self
+            .display_tree
+            .iter()
+            .find(|node| node.path == parent_path)?;
+        if parent_path.is_empty() {
+            return None;
+        }
+        let saved_child = self
+            .display_tree
+            .iter()
+            .find(|node| node.path == requirement.path)?;
+        let depth = saved_child.depth.parse::<i32>().ok()?;
+        let name = saved_child
+            .name
+            .as_ref()
+            .map(SnapshotString::to_json_value)
+            .unwrap_or(serde_json::Value::Null);
+        let display_kind = match requirement.kind {
+            "movie_clip" => "movie_clip",
+            "button" => "button",
+            "edit_text" => "edit_text",
+            _ => return None,
+        };
+
+        let child_edge_matches = |children: &serde_json::Value| {
+            children.as_array().is_some_and(|children| {
+                children.iter().any(|child| {
+                    child["display_kind"] == display_kind
+                        && child["depth"].as_i64() == Some(i64::from(depth))
+                        && child["name"] == name
+                })
+            })
+        };
+        let mut movie_data = Vec::new();
+        if saved_parent.movie_clip.is_some() {
+            let parent_character_id = saved_parent.character_id.parse::<u16>().ok()?;
+            let timeline = saved_parent.movie_clip?;
+            for parent in graph_nodes.iter().filter(|node| {
+                node.type_tag == "ruffle.avm2.movie_clip_stage_object.v1"
+                    && node.payload["character_id"].as_u64() == Some(u64::from(parent_character_id))
+                    && node.payload["current_frame"].as_u64()
+                        == Some(u64::from(timeline.current_frame))
+                    && node.payload["playing"].as_bool() == Some(timeline.playing)
+                    && node.payload["tag_stream_position"].as_u64() == Some(timeline.tag_stream_pos)
+                    && child_edge_matches(&node.payload["children"])
+            }) {
+                if let Some(id) = parent.payload["movie_data"]
+                    .as_u64()
+                    .and_then(|id| usize::try_from(id).ok())
+                {
+                    movie_data.push(id);
+                }
+            }
+            if !parent_path.is_empty() {
+                let loader_display_path = &parent_path[..parent_path.len() - 1];
+                for loader in graph_nodes.iter().filter(|node| {
+                    if node.type_tag != "ruffle.avm2.loader_stage_object.v1"
+                        || node.payload["content_root_state"]["kind"] != "movie_clip"
+                        || node.payload["content_root_state"]["current_frame"].as_u64()
+                            != Some(u64::from(timeline.current_frame))
+                        || node.payload["content_root_state"]["playing"].as_bool()
+                            != Some(timeline.playing)
+                        || node.payload["content_root_state"]["tag_stream_position"].as_u64()
+                            != Some(timeline.tag_stream_pos)
+                        || !child_edge_matches(&node.payload["content_root_state"]["children"])
+                    {
+                        return false;
+                    }
+                    let Some(path) =
+                        DisplayObjectPathSnapshot::from_json_value(&node.payload["display_path"])
+                    else {
+                        return false;
+                    };
+                    path.anchor == DisplayObjectPathAnchor::Stage
+                        && path.segments.len() == loader_display_path.len()
+                        && path.segments.last().is_some_and(|segment| {
+                            segment.kind == DisplayObjectPathKind::LoaderDisplay
+                        })
+                        && path.segments.iter().enumerate().all(|(index, segment)| {
+                            self.display_tree
+                                .iter()
+                                .find(|node| node.path == loader_display_path[..=index])
+                                .is_some_and(|node| {
+                                    node.depth.parse::<i32>().ok() == Some(segment.depth)
+                                        && node.name == segment.name
+                                })
+                        })
+                }) {
+                    if let Some(id) = loader.payload["movie_data"]
+                        .as_u64()
+                        .and_then(|id| usize::try_from(id).ok())
+                    {
+                        movie_data.push(id);
+                    }
+                }
+            }
+        } else {
+            for parent in graph_nodes.iter().filter(|node| {
+                if node.type_tag != "ruffle.avm2.loader_stage_object.v1" {
+                    return false;
+                }
+                let Some(path) =
+                    DisplayObjectPathSnapshot::from_json_value(&node.payload["display_path"])
+                else {
+                    return false;
+                };
+                path.anchor == DisplayObjectPathAnchor::Stage
+                    && path.segments.len() == parent_path.len()
+                    && path
+                        .segments
+                        .last()
+                        .is_some_and(|segment| segment.kind == DisplayObjectPathKind::LoaderDisplay)
+                    && path.segments.iter().enumerate().all(|(index, segment)| {
+                        self.display_tree
+                            .iter()
+                            .find(|node| node.path == parent_path[..=index])
+                            .is_some_and(|node| {
+                                node.depth.parse::<i32>().ok() == Some(segment.depth)
+                                    && node.name == segment.name
+                            })
+                    })
+            }) {
+                if let Some(id) = parent.payload["movie_data"]
+                    .as_u64()
+                    .and_then(|id| usize::try_from(id).ok())
+                {
+                    movie_data.push(id);
+                }
+            }
+        }
+        movie_data.sort_unstable();
+        movie_data.dedup();
+        (movie_data.len() == 1).then(|| movie_data[0])
     }
 
     /// Check whether every archived external callable can be rebound through
