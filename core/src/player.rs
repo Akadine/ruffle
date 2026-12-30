@@ -145,6 +145,9 @@ fn restore_display_child_records<'gc>(
                     context.unbound_text_fields.push(edit_text);
                 }
             }
+            (Some("video"), DisplayObject::Video(video)) => {
+                video.restore_avm2_stage_object(child_stage, context.gc_context);
+            }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
         }
         let matrix = child["matrix"]
@@ -2923,7 +2926,8 @@ impl Player {
                                 Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
                                 Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
                                 Some(
-                                    "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap",
+                                    "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap"
+                                    | "video",
                                 ) => "ruffle.avm2.character_stage_object.v1",
                                 _ => return Err(PlayerStateRestoreError::InvalidNodeData.into()),
                             };
@@ -2941,8 +2945,14 @@ impl Player {
                         .and_then(|id| usize::try_from(id).ok());
                     let character_id = payload["character_id"]
                         .as_u64()
-                        .and_then(|id| u16::try_from(id).ok())
-                        .filter(|id| *id != 0);
+                        .and_then(|id| u16::try_from(id).ok());
+                    let character_id_valid = match payload["display_kind"].as_str() {
+                        Some("video") => character_id == Some(0),
+                        Some("graphic" | "morph_shape" | "text" | "edit_text" | "bitmap") => {
+                            character_id.is_some_and(|id| id != 0)
+                        }
+                        _ => false,
+                    };
                     let class_descriptor_valid = match payload["class"]["kind"].as_str() {
                         Some("builtin") => payload["class"]["node_id"].is_null(),
                         Some("abc") => {
@@ -2998,6 +3008,7 @@ impl Player {
                             crate::avm2::player_state::validate_edit_text_runtime_state(
                                 &payload["edit_text_state"],
                             ) && payload["bitmap_state"].is_null()
+                                && payload["video_state"].is_null()
                                 && style_sheet_edge_valid
                                 && (archive.version < 19
                                     || payload["edit_text_state"].get("variable").is_some())
@@ -3008,9 +3019,17 @@ impl Player {
                             crate::avm2::player_state::validate_bitmap_runtime_state(
                                 &payload["bitmap_state"],
                             ) && payload["edit_text_state"].is_null()
+                                && payload["video_state"].is_null()
                         }
                         Some("graphic" | "morph_shape" | "text") => {
                             payload["edit_text_state"].is_null()
+                                && payload["bitmap_state"].is_null()
+                                && payload["video_state"].is_null()
+                        }
+                        Some("video") if archive.version >= 27 => {
+                            crate::avm2::player_state::validate_video_runtime_state(
+                                &payload["video_state"],
+                            ) && payload["edit_text_state"].is_null()
                                 && payload["bitmap_state"].is_null()
                         }
                         _ => false,
@@ -3018,10 +3037,19 @@ impl Player {
                     if payload["kind"].as_str() != Some("character_stage_object")
                         || !matches!(
                             payload["display_kind"].as_str(),
-                            Some("graphic" | "morph_shape" | "text" | "edit_text" | "bitmap")
+                            Some(
+                                "graphic"
+                                    | "morph_shape"
+                                    | "text"
+                                    | "edit_text"
+                                    | "bitmap"
+                                    | "video"
+                            )
                         )
                         || movie_id.is_none_or(|id| id >= archive.swf_movies.len())
-                        || character_id.is_none()
+                        || !character_id_valid
+                        || (payload["display_kind"] == "video"
+                            && payload["class"]["kind"] != "builtin")
                         || !class_descriptor_valid
                         || !display_state_valid
                         || payload["properties"].as_array().is_none()
@@ -3321,7 +3349,8 @@ impl Player {
                                     Some("loader_display") => "ruffle.avm2.loader_stage_object.v1",
                                     Some("movie_clip") => "ruffle.avm2.movie_clip_stage_object.v1",
                                     Some(
-                                        "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap",
+                                        "graphic" | "morph_shape" | "text" | "edit_text" | "bitmap"
+                                        | "video",
                                     ) => "ruffle.avm2.character_stage_object.v1",
                                     _ => {
                                         return Err(PlayerStateRestoreError::InvalidNodeData.into());
@@ -3610,7 +3639,7 @@ impl Player {
                         || (node.type_tag == "ruffle.avm2.character_stage_object.v1"
                             && matches!(
                                 node.payload["display_kind"].as_str(),
-                                Some("edit_text" | "bitmap")
+                                Some("edit_text" | "bitmap" | "video")
                             ))
                 }) {
                     let stage_object = crate::avm2::player_state::restore_object_root(
@@ -5759,6 +5788,22 @@ mod player_state_tests {
             text.set_parent(context, Some(parent.into()));
             parent.replace_at_depth(context, text.into(), 12);
 
+            let video =
+                crate::display_object::Video::new(context.gc_context, movie, 192, 108, None);
+            let video_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                video.into(),
+                context.avm2.classes().video,
+            );
+            video.restore_avm2_stage_object(video_object, context.gc_context);
+            video.set_depth(13);
+            video.set_name(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "checkpointVideo"),
+            );
+            video.set_parent(context, Some(parent.into()));
+            parent.replace_at_depth(context, video.into(), 13);
+
             let mut builder = PlayerStateGraphBuilder::new("e".repeat(64), header.clone());
             let root_node = crate::avm2::player_state::snapshot_object_root(
                 parent_object.into(),
@@ -5774,6 +5819,11 @@ mod player_state_tests {
                     .iter()
                     .any(|node| node.type_tag == "ruffle.avm2.character_stage_object.v1")
             );
+            assert!(archive.nodes.iter().any(|node| {
+                node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                    && node.payload["display_kind"] == "video"
+                    && node.payload["video_state"] == serde_json::json!({"width":192,"height":108})
+            }));
             let codecs =
                 crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
             let codec_refs = codecs
@@ -5823,6 +5873,37 @@ mod player_state_tests {
                 Some("checkpointText")
             );
             assert!(restored_text.object2().is_some());
+            let restored_video = restored_parent
+                .as_movie_clip()
+                .unwrap()
+                .iter_render_list()
+                .nth(1)
+                .expect("unconnected Video child should be restored");
+            let DisplayObject::Video(restored_video) = restored_video else {
+                panic!("second child should be the restored Video");
+            };
+            assert_eq!(
+                restored_video.snapshot_unconnected_state(),
+                Some((192, 108))
+            );
+            assert_eq!(
+                restored_video
+                    .name()
+                    .map(|name| name.as_wstr().to_utf8_lossy())
+                    .as_deref(),
+                Some("checkpointVideo")
+            );
+            let restored_video_stage = crate::avm2::player_state::restore_object_root(
+                &graph,
+                NodeId::from_u32(parent_children[1]["node_id"].as_u64().unwrap() as u32).unwrap(),
+            )
+            .unwrap()
+            .as_stage_object()
+            .unwrap();
+            assert!(crate::avm2::object::Object::ptr_eq(
+                restored_video.object2().unwrap(),
+                restored_video_stage
+            ));
         });
     }
 

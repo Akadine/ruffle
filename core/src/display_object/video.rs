@@ -202,6 +202,29 @@ impl<'gc> Video<'gc> {
         self.0.size.set((width, height));
     }
 
+    /// Return the fixed-size state supported by the runtime archive, or `None`
+    /// when this Video has an external or decoded stream attached.
+    pub(crate) fn snapshot_unconnected_state(self) -> Option<(i32, i32)> {
+        if !matches!(self.0.source.get(), VideoSource::Unconnected)
+            || !matches!(self.0.stream.get(), VideoStream::Uninstantiated(0))
+            || !self.0.keyframes.borrow().is_empty()
+            || self.0.decoded_frame.borrow().is_some()
+        {
+            return None;
+        }
+        Some(self.0.size.get())
+    }
+
+    /// Reconnect the AVM2 identity after a Video and its StageObject shell have
+    /// both been allocated during cold restore.
+    pub(crate) fn restore_avm2_stage_object(
+        self,
+        stage_object: Avm2StageObject<'gc>,
+        mc: &Mutation<'gc>,
+    ) {
+        unlock!(Gc::write(mc, self.0), VideoData, object).set(Some(stage_object.into()));
+    }
+
     /// The size of the most recently decoded frame, or `(0, 0)` if no frame
     /// has been decoded yet.
     pub fn decoded_size(self) -> (u32, u32) {

@@ -28,7 +28,7 @@ use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::TDisplayObjectContainer as _;
 use crate::display_object::{
-    Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _, TextLine,
+    Bitmap, DisplayObject, EditText, LoaderDisplay, MovieClip, TDisplayObject as _, TextLine, Video,
 };
 use crate::fte::{
     BreakOpportunityValue, CffHintingValue, DigitCaseValue, DigitWidthValue, FontLookupValue,
@@ -1666,6 +1666,7 @@ enum CharacterStageKind {
     MorphShape,
     Text,
     EditText,
+    Video,
 }
 
 impl CharacterStageKind {
@@ -1676,6 +1677,7 @@ impl CharacterStageKind {
             Self::MorphShape => "morph_shape",
             Self::Text => "text",
             Self::EditText => "edit_text",
+            Self::Video => "video",
         }
     }
 
@@ -1686,6 +1688,7 @@ impl CharacterStageKind {
             "morph_shape" => Some(Self::MorphShape),
             "text" => Some(Self::Text),
             "edit_text" => Some(Self::EditText),
+            "video" => Some(Self::Video),
             _ => None,
         }
     }
@@ -1757,6 +1760,17 @@ fn restore_bitmap_runtime_state(
 
 pub(crate) fn validate_bitmap_runtime_state(value: &serde_json::Value) -> bool {
     value.is_object() && restore_bitmap_runtime_state(value).is_some()
+}
+
+pub(crate) fn validate_video_runtime_state(value: &serde_json::Value) -> bool {
+    value["width"]
+        .as_i64()
+        .and_then(|width| i32::try_from(width).ok())
+        .is_some_and(|width| width > 0)
+        && value["height"]
+            .as_i64()
+            .and_then(|height| i32::try_from(height).ok())
+            .is_some_and(|height| height > 0)
 }
 
 fn snapshot_text_format(format: &TextFormat) -> serde_json::Value {
@@ -2695,6 +2709,7 @@ struct CharacterStageObjectNodeCodec<'gc> {
     shape_class: ClassObject<'gc>,
     morph_shape_class: ClassObject<'gc>,
     textfield_class: ClassObject<'gc>,
+    video_class: ClassObject<'gc>,
 }
 
 fn snapshot_movie_clip_stage_object<'gc>(
@@ -2809,6 +2824,7 @@ fn snapshot_movie_clip_stage_object<'gc>(
             DisplayObject::MorphShape(_) => "morph_shape",
             DisplayObject::Text(_) => "text",
             DisplayObject::EditText(_) => "edit_text",
+            DisplayObject::Video(_) => "video",
             _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
         let child_stage = child
@@ -2886,50 +2902,110 @@ fn snapshot_character_stage_object<'gc>(
             context.avm2.classes().textfield,
             true,
         ),
+        DisplayObject::Video(video) => (
+            CharacterStageKind::Video,
+            0,
+            context.avm2.classes().video,
+            video.snapshot_unconnected_state().is_some(),
+        ),
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
-    if character_id == 0 || !is_supported_character {
+    if (character_id == 0 && kind != CharacterStageKind::Video) || !is_supported_character {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
-    let character = context
-        .library
-        .library_for_movie(display.movie())
-        .and_then(|library| library.character_by_id(character_id))
-        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
-    let (edit_text_state, bitmap_state, edit_text_style_sheet) = match (kind, display, character) {
-        (CharacterStageKind::Graphic, _, Character::Graphic(_))
-        | (CharacterStageKind::MorphShape, _, Character::MorphShape(_))
-        | (CharacterStageKind::Text, _, Character::Text(_)) => {
-            (serde_json::Value::Null, serde_json::Value::Null, None)
-        }
-        (
-            CharacterStageKind::Bitmap,
-            DisplayObject::Bitmap(bitmap),
-            Character::Bitmap(bitmap_character),
-        ) if bitmap_snapshot_is_supported(bitmap, &bitmap_character, context.renderer) => (
-            serde_json::Value::Null,
-            snapshot_bitmap_runtime_state(bitmap),
-            None,
-        ),
-        (
-            CharacterStageKind::EditText,
-            DisplayObject::EditText(edit_text),
-            Character::EditText(_),
-        ) if edit_text_snapshot_is_supported(edit_text) => {
-            let style_sheet = edit_text
-                .style_sheet_avm2()
-                .map(|style_sheet| snapshot_style_sheet_object(style_sheet, context, graph))
-                .transpose()?;
+    let (edit_text_state, bitmap_state, edit_text_style_sheet, video_state) = match display {
+        DisplayObject::Video(video) => {
+            let (width, height) = video
+                .snapshot_unconnected_state()
+                .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            if width <= 0
+                || height <= 0
+                || !crate::bitmap::is_size_valid(
+                    display.movie().version(),
+                    width as u32,
+                    height as u32,
+                )
+            {
+                return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+            }
             (
-                snapshot_edit_text_runtime_state(edit_text, style_sheet),
                 serde_json::Value::Null,
-                style_sheet,
+                serde_json::Value::Null,
+                None,
+                serde_json::json!({"width":width,"height":height}),
             )
         }
-        _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        display => {
+            let character = context
+                .library
+                .library_for_movie(display.movie())
+                .and_then(|library| library.character_by_id(character_id))
+                .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            let (edit_text_state, bitmap_state, edit_text_style_sheet) =
+                match (kind, display, character) {
+                    (CharacterStageKind::Graphic, _, Character::Graphic(_))
+                    | (CharacterStageKind::MorphShape, _, Character::MorphShape(_))
+                    | (CharacterStageKind::Text, _, Character::Text(_)) => {
+                        (serde_json::Value::Null, serde_json::Value::Null, None)
+                    }
+                    (
+                        CharacterStageKind::Bitmap,
+                        DisplayObject::Bitmap(bitmap),
+                        Character::Bitmap(bitmap_character),
+                    ) if bitmap_snapshot_is_supported(
+                        bitmap,
+                        &bitmap_character,
+                        context.renderer,
+                    ) =>
+                    {
+                        (
+                            serde_json::Value::Null,
+                            snapshot_bitmap_runtime_state(bitmap),
+                            None,
+                        )
+                    }
+                    (
+                        CharacterStageKind::EditText,
+                        DisplayObject::EditText(edit_text),
+                        Character::EditText(_),
+                    ) if edit_text_snapshot_is_supported(edit_text) => {
+                        let style_sheet = edit_text
+                            .style_sheet_avm2()
+                            .map(|style_sheet| {
+                                snapshot_style_sheet_object(style_sheet, context, graph)
+                            })
+                            .transpose()?;
+                        (
+                            snapshot_edit_text_runtime_state(edit_text, style_sheet),
+                            serde_json::Value::Null,
+                            style_sheet,
+                        )
+                    }
+                    _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+                };
+            (
+                edit_text_state,
+                bitmap_state,
+                edit_text_style_sheet,
+                serde_json::Value::Null,
+            )
+        }
     };
     let base = stage_object.base();
     let instance_class = base.instance_class();
+    if kind == CharacterStageKind::Video {
+        let DisplayObject::Video(video) = display else {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        };
+        let Some(video_stage_object) = video.object2() else {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        };
+        if instance_class != builtin_class.inner_class_definition()
+            || !Object::ptr_eq(stage_object, video_stage_object)
+        {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+    }
     if !instance_class.has_class_in_chain(builtin_class.inner_class_definition())
         || !instance_class.class_object().is_some_and(|class_object| {
             base.proto()
@@ -3026,6 +3102,7 @@ fn snapshot_character_stage_object<'gc>(
             "class":class_descriptor,
             "edit_text_state":edit_text_state,
             "bitmap_state":bitmap_state,
+            "video_state":video_state,
             "properties":properties,
             "slots":slots,
         }),
@@ -3052,6 +3129,20 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         bitmap.set_smoothing(smoothing);
         bitmap.set_pixel_snapping(pixel_snapping);
+        return Ok(());
+    }
+    if payload["display_kind"].as_str() == Some("video") {
+        let DisplayObject::Video(video) = stage_object.display_object() else {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        };
+        let (width, height) = video
+            .snapshot_unconnected_state()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if payload["video_state"]["width"].as_i64() != Some(width as i64)
+            || payload["video_state"]["height"].as_i64() != Some(height as i64)
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
         return Ok(());
     }
     if payload["display_kind"].as_str() != Some("edit_text") {
@@ -3377,6 +3468,7 @@ pub(crate) fn validate_display_child_records(
                         | "morph_shape"
                         | "text"
                         | "edit_text"
+                        | "video"
                 )
             )
             || child["depth"]
@@ -3515,6 +3607,7 @@ fn snapshot_loader_stage_object<'gc>(
                 DisplayObject::LoaderDisplay(_) => "loader_display",
                 DisplayObject::MovieClip(_) => "movie_clip",
                 DisplayObject::Bitmap(_) => "bitmap",
+                DisplayObject::Video(_) => "video",
                 _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
             };
             let child_stage_object = child
@@ -3988,6 +4081,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for MovieClipStageObjectNodeCodec<'gc> {
                 Some("edit_text") => {
                     matches!(child_stage.display_object(), DisplayObject::EditText(_))
                 }
+                Some("video") => {
+                    matches!(child_stage.display_object(), DisplayObject::Video(_))
+                }
                 _ => false,
             };
             if !kind_matches {
@@ -4027,6 +4123,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             || (kind == CharacterStageKind::Bitmap
                 && !validate_bitmap_runtime_state(&payload["bitmap_state"]))
             || (kind != CharacterStageKind::Bitmap && !payload["bitmap_state"].is_null())
+            || (kind == CharacterStageKind::Video
+                && !validate_video_runtime_state(&payload["video_state"]))
+            || (kind != CharacterStageKind::Video && !payload["video_state"].is_null())
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -4037,14 +4136,23 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
         let character_id = payload["character_id"]
             .as_u64()
             .and_then(|id| u16::try_from(id).ok())
-            .filter(|id| *id != 0)
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if (kind == CharacterStageKind::Video && character_id != 0)
+            || (kind != CharacterStageKind::Video && character_id == 0)
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
         let builtin_class = match kind {
             CharacterStageKind::Bitmap => self.bitmap_class,
             CharacterStageKind::Graphic => self.shape_class,
             CharacterStageKind::MorphShape => self.morph_shape_class,
             CharacterStageKind::Text | CharacterStageKind::EditText => self.textfield_class,
+            CharacterStageKind::Video => self.video_class,
         };
+        if kind == CharacterStageKind::Video && payload["class"]["kind"].as_str() != Some("builtin")
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+        }
         let class = match payload["class"]["kind"].as_str() {
             Some("builtin") => builtin_class,
             Some("abc") => *self
@@ -4053,37 +4161,52 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
                 .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
-        let template = *self
-            .characters
-            .get(&(movie_id, character_id, kind))
-            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-        let display = match template {
-            CharacterStageTemplate::Bitmap(bitmap_character) => {
-                let movie = *self
-                    .movies
-                    .get(movie_id)
-                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-                let decoded = bitmap_character
-                    .compressed()
-                    .decode()
-                    .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-                let bitmap = Bitmap::new(mc, character_id, decoded, movie);
-                bitmap.set_avm2_bitmapdata_class(mc, bitmap_character.avm2_class());
-                DisplayObject::Bitmap(bitmap)
+        let movie = *self
+            .movies
+            .get(movie_id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let display = if kind == CharacterStageKind::Video {
+            let width = payload["video_state"]["width"]
+                .as_i64()
+                .and_then(|width| i32::try_from(width).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let height = payload["video_state"]["height"]
+                .as_i64()
+                .and_then(|height| i32::try_from(height).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            if !crate::bitmap::is_size_valid(movie.version(), width as u32, height as u32) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
             }
-            CharacterStageTemplate::Display(DisplayObject::Graphic(graphic)) => {
-                graphic.instantiate(mc).into()
+            DisplayObject::Video(Video::new(mc, movie, width, height, None))
+        } else {
+            let template = *self
+                .characters
+                .get(&(movie_id, character_id, kind))
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+            match template {
+                CharacterStageTemplate::Bitmap(bitmap_character) => {
+                    let decoded = bitmap_character
+                        .compressed()
+                        .decode()
+                        .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                    let bitmap = Bitmap::new(mc, character_id, decoded, movie);
+                    bitmap.set_avm2_bitmapdata_class(mc, bitmap_character.avm2_class());
+                    DisplayObject::Bitmap(bitmap)
+                }
+                CharacterStageTemplate::Display(DisplayObject::Graphic(graphic)) => {
+                    graphic.instantiate(mc).into()
+                }
+                CharacterStageTemplate::Display(DisplayObject::MorphShape(morph_shape)) => {
+                    morph_shape.instantiate(mc).into()
+                }
+                CharacterStageTemplate::Display(DisplayObject::Text(text)) => {
+                    text.instantiate(mc).into()
+                }
+                CharacterStageTemplate::Display(DisplayObject::EditText(edit_text)) => {
+                    edit_text.instantiate(mc).into()
+                }
+                _ => return Err(PlayerStateRestoreError::InvalidNodeData),
             }
-            CharacterStageTemplate::Display(DisplayObject::MorphShape(morph_shape)) => {
-                morph_shape.instantiate(mc).into()
-            }
-            CharacterStageTemplate::Display(DisplayObject::Text(text)) => {
-                text.instantiate(mc).into()
-            }
-            CharacterStageTemplate::Display(DisplayObject::EditText(edit_text)) => {
-                edit_text.instantiate(mc).into()
-            }
-            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         if let DisplayObject::Graphic(graphic) = display {
             if class != self.shape_class {
@@ -4091,6 +4214,9 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             }
         }
         let stage_object = StageObject::for_display_object(mc, display, class);
+        if let DisplayObject::Video(video) = display {
+            video.restore_avm2_stage_object(stage_object, mc);
+        }
         Ok(Gc::erase(stage_object.0))
     }
 
@@ -4121,6 +4247,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
                 | (CharacterStageKind::MorphShape, DisplayObject::MorphShape(_))
                 | (CharacterStageKind::Text, DisplayObject::Text(_))
                 | (CharacterStageKind::EditText, DisplayObject::EditText(_))
+                | (CharacterStageKind::Video, DisplayObject::Video(_))
         );
         if !display_matches {
             return Err(PlayerStateRestoreError::InvalidNodeData);
@@ -4130,6 +4257,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             CharacterStageKind::Graphic => self.shape_class,
             CharacterStageKind::MorphShape => self.morph_shape_class,
             CharacterStageKind::Text | CharacterStageKind::EditText => self.textfield_class,
+            CharacterStageKind::Video => self.video_class,
         };
         let mut expected_refs = Vec::new();
         let class = match record.payload["class"]["kind"].as_str() {
@@ -7136,6 +7264,12 @@ pub(crate) fn player_state_node_codecs<'gc>(
                 .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
         )
         .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if kind == CharacterStageKind::Video {
+            if record.payload["character_id"].as_u64() != Some(0) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            continue;
+        }
         let movie_id = record.payload["movie_data"]
             .as_u64()
             .and_then(|id| usize::try_from(id).ok())
@@ -7412,6 +7546,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
             shape_class: context.avm2.classes().shape,
             morph_shape_class: context.avm2.classes().morphshape,
             textfield_class: context.avm2.classes().textfield,
+            video_class: context.avm2.classes().video,
         }),
         Box::new(LoaderInfoNodeCodec {
             class: context.avm2.classes().loaderinfo,
@@ -7483,7 +7618,8 @@ pub(crate) fn snapshot_object_root<'gc>(
             | DisplayObject::Graphic(_)
             | DisplayObject::MorphShape(_)
             | DisplayObject::Text(_)
-            | DisplayObject::EditText(_) => snapshot_character_stage_object(loader, context, graph),
+            | DisplayObject::EditText(_)
+            | DisplayObject::Video(_) => snapshot_character_stage_object(loader, context, graph),
             _ => Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
     }
