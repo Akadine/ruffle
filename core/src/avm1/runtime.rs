@@ -11,8 +11,8 @@ use crate::avm1::{
 };
 use crate::context::{ActionQueue, ActionType, UpdateContext};
 use crate::display_object::{
-    DisplayObject, DisplayObjectBase, MovieClip, TDisplayObject, TDisplayObjectContainer,
-    TInteractiveObject,
+    ButtonState, DisplayObject, DisplayObjectBase, MovieClip, TDisplayObject,
+    TDisplayObjectContainer, TInteractiveObject,
 };
 use crate::frame_lifecycle::FramePhase;
 use crate::logger;
@@ -353,6 +353,9 @@ struct DisplayTreeNodeSnapshot {
     visible: bool,
     matrix: DisplayMatrixSnapshot,
     movie_clip: Option<MovieClipTimelineSnapshot>,
+    /// AVM1 Button visual state (Up/Over/Down), absent for other display nodes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    button_state: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -457,6 +460,14 @@ fn snapshot_display_tree_impl<'gc>(
                 playing: clip.playing(),
                 tag_stream_pos: clip.tag_stream_position(),
             });
+        let button_state = display_object
+            .as_avm1_button()
+            .and_then(|button| button.state())
+            .map(|state| match state {
+                ButtonState::Up => 0,
+                ButtonState::Over => 1,
+                ButtonState::Down => 2,
+            });
         let has_supported_avm1_wrapper = display_object.as_movie_clip().is_some()
             || display_object.as_avm1_button().is_some()
             || display_object.as_edit_text().is_some();
@@ -479,6 +490,7 @@ fn snapshot_display_tree_impl<'gc>(
             visible: display_object.visible(),
             matrix: DisplayMatrixSnapshot::from_matrix(display_object.base().matrix()),
             movie_clip,
+            button_state,
         });
         if let Some(container) = display_object.as_container() {
             for (index, child) in container.iter_render_list().enumerate() {
@@ -530,6 +542,24 @@ fn restore_display_tree<'gc>(
         saved_nodes: &[DisplayTreeNodeSnapshot],
         resolved: &mut HashMap<Vec<u32>, DisplayObject<'gc>>,
     ) -> Result<(), PlayerStateRestoreError> {
+        if let Some(saved) = saved_nodes
+            .iter()
+            .find(|saved| saved.path == saved_parent_path)
+        {
+            match (current.as_avm1_button(), saved.button_state) {
+                (Some(button), Some(state)) => {
+                    let state = match state {
+                        0 => ButtonState::Up,
+                        1 => ButtonState::Over,
+                        2 => ButtonState::Down,
+                        _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+                    };
+                    button.restore_state(state);
+                }
+                (None, Some(_)) => return Err(PlayerStateRestoreError::InvalidNodeData),
+                _ => {}
+            }
+        }
         let Some(mut container) = current.as_container() else {
             if saved_nodes.iter().any(|saved| {
                 saved.path.len() == saved_parent_path.len() + 1
@@ -1096,6 +1126,7 @@ impl Avm1RuntimeSnapshot {
         if self.display_tree.iter().any(|node| {
             node.path.len() > 512
                 || node.depth.parse::<i32>().is_err()
+                || node.button_state.is_some_and(|state| state > 2)
                 || node
                     .name
                     .as_ref()
@@ -1154,6 +1185,7 @@ impl Avm1RuntimeSnapshot {
                 };
                 if node.path.len() > 512
                     || node.character_id.parse::<u16>().is_err()
+                    || node.button_state.is_some_and(|state| state > 2)
                     || node
                         .name
                         .as_ref()
