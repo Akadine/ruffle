@@ -2820,6 +2820,7 @@ impl Player {
     ) -> Result<(), PlayerStateOperationError> {
         self.mutate_with_update_context(|context| -> Result<(), PlayerStateOperationError> {
             let mut target_movies = HashMap::new();
+            let mut archived_movie_characters = HashMap::new();
             for node in &archive.nodes {
                 let expected_character_kind = match node.type_tag.as_str() {
                     "ruffle.avm2.movie_clip_stage_object.v1" => "movie_clip",
@@ -2865,7 +2866,17 @@ impl Player {
                     })
                 });
                 let Some(target_movie) = target_movie else {
-                    // LoadBytes movies are bootstrapped later in the restore pass.
+                    let definitions =
+                        if let Some(definitions) = archived_movie_characters.get(&movie_id) {
+                            definitions
+                        } else {
+                            let definitions = Self::archived_swf_character_definitions(snapshot)?;
+                            archived_movie_characters.insert(movie_id, definitions);
+                            archived_movie_characters.get(&movie_id).unwrap()
+                        };
+                    if !definitions.contains(&(character_id, expected_character_kind)) {
+                        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                    }
                     continue;
                 };
                 let matches_target_character = context
@@ -2901,6 +2912,54 @@ impl Player {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Collect the supported display-character definitions in an archived SWF.
+    fn archived_swf_character_definitions(
+        snapshot: &crate::tag_utils::SwfMovieDataSnapshot,
+    ) -> Result<FnvHashSet<(u16, &'static str)>, PlayerStateRestoreError> {
+        let swf_buf = swf::read::decompress_swf(snapshot.swf_bytes())
+            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        let movie =
+            swf::read::parse_swf(&swf_buf).map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+        let mut definitions = FnvHashSet::default();
+        let mut tag_lists = vec![movie.tags.as_slice()];
+        while let Some(tags) = tag_lists.pop() {
+            for tag in tags {
+                match tag {
+                    swf::Tag::DefineSprite(sprite) => {
+                        definitions.insert((sprite.id, "movie_clip"));
+                        tag_lists.push(&sprite.tags);
+                    }
+                    swf::Tag::DefineShape(shape) => {
+                        definitions.insert((shape.id, "graphic"));
+                    }
+                    swf::Tag::DefineMorphShape(shape) => {
+                        definitions.insert((shape.id, "morph_shape"));
+                    }
+                    swf::Tag::DefineText(text) | swf::Tag::DefineText2(text) => {
+                        definitions.insert((text.id, "text"));
+                    }
+                    swf::Tag::DefineEditText(text) => {
+                        definitions.insert((text.id(), "edit_text"));
+                    }
+                    swf::Tag::DefineBits { id, .. } | swf::Tag::DefineBitsJpeg2 { id, .. } => {
+                        definitions.insert((*id, "bitmap"));
+                    }
+                    swf::Tag::DefineBitsJpeg3(bitmap) => {
+                        definitions.insert((bitmap.id, "bitmap"));
+                    }
+                    swf::Tag::DefineBitsLossless(bitmap) => {
+                        definitions.insert((bitmap.id, "bitmap"));
+                    }
+                    swf::Tag::DefineButton2(button) => {
+                        definitions.insert((button.id, "simple_button"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(definitions)
     }
 
     /// Restore the combined AVM1/AVM2 runtime graph into a cold Player whose
@@ -4987,6 +5046,75 @@ mod player_state_tests {
             .build();
         let mut cold_player = cold_player.lock().unwrap();
         while !cold_player.preload(&mut ExecutionLimit::none()) {}
+        let loadbytes_movie_ids = captured
+            .movie_loaders
+            .iter()
+            .filter_map(|loader| loader.movie_data.map(|id| u64::from(id.get())))
+            .collect::<Vec<_>>();
+        let mut invalid_loadbytes_archive = captured.clone();
+        let invalid_loadbytes_movie_clip = invalid_loadbytes_archive
+            .nodes
+            .iter_mut()
+            .find(|node| {
+                node.type_tag == "ruffle.avm2.movie_clip_stage_object.v1"
+                    && node.payload["character_id"] == 0
+                    && node.payload["movie_data"]
+                        .as_u64()
+                        .is_some_and(|id| loadbytes_movie_ids.contains(&id))
+            })
+            .expect("LoadBytes archive should include a runtime-created MovieClip");
+        invalid_loadbytes_movie_clip.payload["character_id"] = serde_json::json!(u16::MAX);
+        assert!(
+            invalid_loadbytes_archive
+                .validate_swf(&"b".repeat(64))
+                .is_ok()
+        );
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&invalid_loadbytes_archive),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let target_before = cold_player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        let invalid_loadbytes_result =
+            cold_player.restore_runtime_archive(&invalid_loadbytes_archive, &"b".repeat(64));
+        assert!(
+            matches!(
+                invalid_loadbytes_result,
+                Err(crate::player_state::PlayerStateOperationError::Restore(
+                    PlayerStateRestoreError::UnsupportedRuntimeNode
+                ))
+            ),
+            "unexpected restore error: {invalid_loadbytes_result:?}"
+        );
+        let target_after = cold_player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert_eq!(target_after, target_before);
         let restore_result = cold_player.restore_runtime_archive(&captured, &"b".repeat(64));
         restore_result
             .expect("completed parent and pending child Loader roots should cold-restore");
