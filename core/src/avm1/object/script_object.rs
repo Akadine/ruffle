@@ -1,6 +1,7 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
+use crate::avm1::globals::color_transform::ColorTransformObject;
 use crate::avm1::globals::date::Date;
 use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
@@ -318,6 +319,13 @@ impl<'gc> Object<'gc> {
                     true,
                     None,
                     json!({"bits":value.get().time().to_bits()}),
+                ),
+                NativeObject::ColorTransform(value) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "color_transform",
+                    true,
+                    None,
+                    json!({"bits":value.snapshot_bits()}),
                 ),
                 NativeObject::MovieClip(clip) => (
                     DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
@@ -1677,6 +1685,15 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             Some("date") if payload["native_value"]["bits"].as_u64().is_some() => {
                 NativeObject::None
             }
+            Some("color_transform")
+                if payload["native_value"]["bits"]
+                    .as_array()
+                    .is_some_and(|bits| {
+                        bits.len() == 8 && bits.iter().all(|bit| bit.as_u64().is_some())
+                    }) =>
+            {
+                NativeObject::None
+            }
             Some("string")
                 if SnapshotString::from_json_value(&payload["native_value"])
                     .and_then(|value| value.to_wstring())
@@ -1729,6 +1746,21 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
                 ))),
             ))),
+            Some("color_transform") => {
+                let bits = record.payload["native_value"]["bits"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|bit| bit.as_u64().ok_or(PlayerStateRestoreError::InvalidNodeData))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let bits: [u64; 8] = bits
+                    .try_into()
+                    .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                Some(NativeObject::ColorTransform(Gc::new(
+                    mc,
+                    ColorTransformObject::from_snapshot_bits(bits),
+                )))
+            }
             Some("string") => Some(NativeObject::String(snapshot_string_from_json(
                 mc,
                 &record.payload["native_value"],
@@ -2205,13 +2237,23 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn boxed_primitive_objects_round_trip_native_payloads_losslessly() {
+    fn common_avm1_native_wrappers_round_trip_payloads_losslessly() {
         let arena = Arena::<Rootable![TestRoot<'_>]>::new(|mc| TestRoot {
             restore_shells: Gc::new(mc, RefLock::new(Vec::new())),
         });
         arena.mutate(|mc, root| {
             let number_bits = 0x7ff8_0000_0000_0042;
             let date_bits = 0x7ff8_0000_0000_0031;
+            let color_bits = [
+                0x7ff8_0000_0000_0011,
+                0x8000_0000_0000_0000,
+                0x3ff0_0000_0000_0001,
+                0x4000_0000_0000_0000,
+                0x4010_0000_0000_0000,
+                0xc010_0000_0000_0000,
+                0x0000_0000_0000_0000,
+                0x7ff0_0000_0000_0000,
+            ];
             let string_units = [0xD800, u16::from(b'x')];
             let boxed_bool = Object::new_without_proto(mc);
             boxed_bool.0.borrow_mut(mc).native = NativeObject::Bool(true);
@@ -2228,7 +2270,18 @@ mod snapshot_tests {
                 mc,
                 Cell::new(Date::from_raw_time(f64::from_bits(date_bits))),
             ));
-            let objects = [boxed_bool, boxed_number, boxed_string, boxed_date];
+            let boxed_color_transform = Object::new_without_proto(mc);
+            boxed_color_transform.0.borrow_mut(mc).native = NativeObject::ColorTransform(Gc::new(
+                mc,
+                ColorTransformObject::from_snapshot_bits(color_bits),
+            ));
+            let objects = [
+                boxed_bool,
+                boxed_number,
+                boxed_string,
+                boxed_date,
+                boxed_color_transform,
+            ];
             let mut writer = PlayerStateGraphBuilder::new(
                 "4".repeat(64),
                 PlayerStateHeader {
@@ -2285,6 +2338,11 @@ mod snapshot_tests {
             assert!(matches!(
                 restored_date.0.borrow().native,
                 NativeObject::Date(value) if value.get().time().to_bits() == date_bits
+            ));
+            let restored_color_transform = Object::from_snapshot_node(&graph, ids[4]).unwrap();
+            assert!(matches!(
+                restored_color_transform.0.borrow().native,
+                NativeObject::ColorTransform(value) if value.snapshot_bits() == color_bits
             ));
         });
     }

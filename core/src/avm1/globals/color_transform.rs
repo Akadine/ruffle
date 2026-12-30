@@ -36,6 +36,44 @@ impl<'gc> ColorTransformObject {
         }
     }
 
+    /// Capture the mutable wrapper's exact scalar payload for player-state archives.
+    pub(crate) fn snapshot_bits(&self) -> [u64; 8] {
+        [
+            self.red_multiplier.get().to_bits(),
+            self.green_multiplier.get().to_bits(),
+            self.blue_multiplier.get().to_bits(),
+            self.alpha_multiplier.get().to_bits(),
+            self.red_offset.get().to_bits(),
+            self.green_offset.get().to_bits(),
+            self.blue_offset.get().to_bits(),
+            self.alpha_offset.get().to_bits(),
+        ]
+    }
+
+    /// Rebuild a wrapper without rounding or normalizing archived values.
+    pub(crate) fn from_snapshot_bits(bits: [u64; 8]) -> Self {
+        let [
+            red_multiplier,
+            green_multiplier,
+            blue_multiplier,
+            alpha_multiplier,
+            red_offset,
+            green_offset,
+            blue_offset,
+            alpha_offset,
+        ] = bits.map(f64::from_bits);
+        Self {
+            red_multiplier: Cell::new(red_multiplier),
+            green_multiplier: Cell::new(green_multiplier),
+            blue_multiplier: Cell::new(blue_multiplier),
+            alpha_multiplier: Cell::new(alpha_multiplier),
+            red_offset: Cell::new(red_offset),
+            green_offset: Cell::new(green_offset),
+            blue_offset: Cell::new(blue_offset),
+            alpha_offset: Cell::new(alpha_offset),
+        }
+    }
+
     pub fn construct(
         activation: &mut Activation<'_, 'gc>,
         color_transform: &ColorTransform,
