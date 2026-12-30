@@ -1265,6 +1265,159 @@ impl Avm1RuntimeSnapshot {
         })
     }
 
+    /// Validate detached subtree character references against the movie that
+    /// owns each saved parent. Existing target Loaders supply their loaded
+    /// movie; newly materialized ordinary clips inherit their parent's movie.
+    pub(crate) fn preflight_detached_clip_exec_character_templates<'gc>(
+        &self,
+        stage: DisplayObject<'gc>,
+        mut target_clip_exec_list: Option<MovieClip<'gc>>,
+        node_types: &HashMap<NodeId, &str>,
+        mut has_character: impl FnMut(SwfMovie<'gc>, CharacterId, &'static str) -> bool,
+    ) -> bool {
+        let mut target_detached = Vec::new();
+        let mut target_seen = Vec::new();
+        while let Some(clip) = target_clip_exec_list {
+            let display_object = DisplayObject::from(clip);
+            if target_seen
+                .iter()
+                .any(|seen| DisplayObject::ptr_eq(*seen, display_object))
+            {
+                return false;
+            }
+            target_seen.push(display_object);
+            let mut path = Vec::new();
+            if !find_display_path(stage, display_object, &mut path) {
+                target_detached.push(clip);
+            }
+            target_clip_exec_list = clip.next_avm1_clip();
+        }
+
+        fn character_kind(
+            node: &DisplayTreeNodeSnapshot,
+            node_types: &HashMap<NodeId, &str>,
+        ) -> Option<&'static str> {
+            match node.avm1_object {
+                Some(id) => match node_types.get(&id).copied()? {
+                    crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG
+                        if node.movie_clip.is_some() =>
+                    {
+                        Some("movie_clip")
+                    }
+                    crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG if node.movie_clip.is_none() => {
+                        Some("button")
+                    }
+                    crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
+                        if node.movie_clip.is_none() =>
+                    {
+                        Some("edit_text")
+                    }
+                    _ => None,
+                },
+                None if node.movie_clip.is_some() => Some("movie_clip"),
+                None => Some("any"),
+            }
+        }
+
+        let mut used_target_clips = Vec::new();
+        for entry in &self.clip_exec_entries {
+            let ClipExecEntrySnapshot::DetachedClip { display_tree } = entry else {
+                continue;
+            };
+            let Some(root) = display_tree.iter().find(|node| node.path.is_empty()) else {
+                return false;
+            };
+            let mut matching_targets = target_detached.iter().copied().filter(|clip| {
+                !used_target_clips.iter().any(|used: &MovieClip<'gc>| {
+                    DisplayObject::ptr_eq(DisplayObject::from(*used), DisplayObject::from(*clip))
+                }) && detached_clip_identity_matches(root, *clip)
+            });
+            let target_clip = matching_targets
+                .next()
+                .filter(|_| matching_targets.next().is_none());
+            if let Some(target_clip) = target_clip {
+                used_target_clips.push(target_clip);
+            }
+            let root_object = target_clip.map(DisplayObject::from);
+            let root_movie = root_object.map_or_else(|| stage.movie(), DisplayObject::movie);
+            let mut owners =
+                HashMap::<Vec<u32>, (SwfMovie<'gc>, Option<DisplayObject<'gc>>)>::new();
+            owners.insert(Vec::new(), (root_movie, root_object));
+
+            let mut nodes = display_tree
+                .iter()
+                .filter(|node| !node.path.is_empty())
+                .collect::<Vec<_>>();
+            nodes.sort_by_key(|node| node.path.len());
+            for node in nodes {
+                let Some(parent_path) = node.path.get(..node.path.len() - 1) else {
+                    return false;
+                };
+                let Some((parent_movie, parent_object)) = owners.get(parent_path).copied() else {
+                    return false;
+                };
+                let target_child = parent_object
+                    .and_then(DisplayObject::as_container)
+                    .and_then(|container| {
+                        let exact = container.iter_render_list().find(|child| {
+                            format!("{:?}", child.id()) == node.character_id
+                                && format!("{:?}", child.depth()) == node.depth
+                        });
+                        exact.or_else(|| {
+                            let name = node.name.as_ref()?;
+                            container.iter_render_list().find(|child| {
+                                format!("{:?}", child.depth()) == node.depth
+                                    && child
+                                        .name()
+                                        .map(|name| SnapshotString::from_wstr(name.as_wstr()))
+                                        .as_ref()
+                                        == Some(name)
+                                    && node.avm1_object.is_none()
+                                    && matches!(
+                                        child,
+                                        DisplayObject::LoaderDisplay(_)
+                                            | DisplayObject::MovieClip(_)
+                                    )
+                                    && child.object2().is_some()
+                            })
+                        })
+                    });
+                let child_movie = target_child.map_or(parent_movie, DisplayObject::movie);
+                let Some(kind) = character_kind(node, node_types) else {
+                    return false;
+                };
+                let Ok(character_id) = node.character_id.parse::<CharacterId>() else {
+                    return false;
+                };
+                let target_kind_matches = target_child.is_none_or(|child| match kind {
+                    "movie_clip" => child.as_movie_clip().is_some(),
+                    "button" => child.as_avm1_button().is_some(),
+                    "edit_text" => child.as_edit_text().is_some(),
+                    "any" => true,
+                    _ => false,
+                });
+                if !target_kind_matches
+                    || (character_id != 0
+                        && target_child.is_none()
+                        && !has_character(parent_movie, character_id, kind))
+                {
+                    return false;
+                }
+                let has_children = display_tree.iter().any(|child| {
+                    child.path.len() == node.path.len() + 1
+                        && child.path[..node.path.len()] == node.path
+                });
+                if character_id == 0 && kind == "any" && has_children && target_child.is_none() {
+                    // A detached LoaderDisplay's loaded movie cannot be inferred
+                    // from its zero ID when the target has no matching instance.
+                    return false;
+                }
+                owners.insert(node.path.clone(), (child_movie, target_child));
+            }
+        }
+        true
+    }
+
     /// Return character templates required by saved AVM1 wrapper nodes.
     pub(crate) fn display_tree_character_requirements(
         &self,

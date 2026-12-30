@@ -2921,6 +2921,32 @@ impl Player {
                 ) {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
+                if !runtime.preflight_detached_clip_exec_character_templates(
+                    DisplayObject::Stage(context.stage),
+                    context.avm1.clip_exec_list_head(),
+                    &node_types,
+                    |movie, character_id, kind| {
+                        context
+                            .library
+                            .library_for_movie(movie)
+                            .and_then(|library| library.character_by_id(character_id))
+                            .is_some_and(|character| match kind {
+                                "movie_clip" => {
+                                    matches!(character, crate::character::Character::MovieClip(_))
+                                }
+                                "button" => {
+                                    matches!(character, crate::character::Character::Avm1Button(_))
+                                }
+                                "edit_text" => {
+                                    matches!(character, crate::character::Character::EditText(_))
+                                }
+                                "any" => true,
+                                _ => false,
+                            })
+                    },
+                ) {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
                 let character_requirements = runtime
                     .display_tree_character_requirements(&node_types)
                     .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
@@ -10051,6 +10077,58 @@ mod player_state_tests {
             )
         });
         assert_eq!(invalid_detached_child_after, invalid_target_before);
+
+        let mut invalid_nested_character_json: serde_json::Value =
+            serde_json::from_str(&json).unwrap();
+        let detached_tree = invalid_nested_character_json["avm1_runtime"]["clip_exec_entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|entry| entry.get_mut("DetachedClip"))
+            .and_then(|entry| entry["display_tree"].as_array_mut())
+            .expect("archive should contain the detached clip display tree");
+        let mut missing_child = detached_tree
+            .iter()
+            .find(|node| node["path"].as_array().is_some_and(Vec::is_empty))
+            .expect("detached clip display tree should have a root")
+            .clone();
+        missing_child["path"] = serde_json::json!([0]);
+        missing_child["character_id"] = serde_json::json!(u16::MAX.to_string());
+        missing_child["depth"] = serde_json::json!("9001");
+        missing_child["avm1_object"] = serde_json::Value::Null;
+        missing_child["movie_clip"] = serde_json::Value::Null;
+        missing_child["name"] = serde_json::Value::Null;
+        detached_tree.push(missing_child);
+        let invalid_nested_character: PlayerStateArchive =
+            serde_json::from_value(invalid_nested_character_json).unwrap();
+        assert!(invalid_nested_character.validate_swf(&swf_hash).is_ok());
+        assert!(matches!(
+            invalid_target.preflight_target_display_characters(&invalid_nested_character),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(
+            invalid_target
+                .restore_runtime_archive(&invalid_nested_character, &swf_hash)
+                .is_err()
+        );
+        let invalid_nested_character_after = invalid_target.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                context.post_frame_callbacks.len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert_eq!(invalid_nested_character_after, invalid_target_before);
         drop(invalid_target);
 
         let target_player = make_player();
