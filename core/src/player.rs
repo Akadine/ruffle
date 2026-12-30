@@ -53,9 +53,10 @@ use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
 use crate::player_state::{
-    Avm1SharedObjectArchiveRecord, NodeId, PLAYER_STATE_HEADER_VERSION, PlayerStateArchive,
-    PlayerStateGraphBuilder, PlayerStateHeader, PlayerStateHeaderError, PlayerStateOperationError,
-    PlayerStateRestoreError, restore_player_state_graph,
+    Avm1SharedObjectArchiveRecord, Avm2SharedObjectArchiveRecord, NodeId,
+    PLAYER_STATE_HEADER_VERSION, PlayerStateArchive, PlayerStateGraphBuilder, PlayerStateHeader,
+    PlayerStateHeaderError, PlayerStateOperationError, PlayerStateRestoreError,
+    restore_player_state_graph,
 };
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
@@ -2634,6 +2635,22 @@ impl Player {
                     node_id,
                 });
             }
+            let mut avm2_shared_objects = context
+                .avm2_shared_objects
+                .iter()
+                .map(|(key, shared_object)| (key.clone(), *shared_object))
+                .collect::<Vec<_>>();
+            avm2_shared_objects.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let mut avm2_shared_object_records = Vec::with_capacity(avm2_shared_objects.len());
+            for (key, shared_object) in avm2_shared_objects {
+                let node_id = crate::avm2::player_state::snapshot_object_root(
+                    crate::avm2::Object::SharedObjectObject(shared_object),
+                    context,
+                    &mut graph,
+                )?;
+                graph.add_root(node_id);
+                avm2_shared_object_records.push(Avm2SharedObjectArchiveRecord { key, node_id });
+            }
             for global_id in crate::avm2::player_state::snapshot_loaded_script_globals(
                 context, &mut graph, &header,
             )? {
@@ -2671,6 +2688,7 @@ impl Player {
             graph.set_avm1_runtime(avm1_runtime);
             let mut archive = graph.finish()?;
             archive.avm1_shared_objects = avm1_shared_objects;
+            archive.avm2_shared_objects = avm2_shared_object_records;
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
             let mouse_data = crate::player_state::MouseDataSnapshot::capture(context.mouse_data);
@@ -3745,6 +3763,7 @@ impl Player {
                 || !context.post_frame_callbacks.is_empty()
                 || context.drag_object.is_some()
                 || !context.avm1_shared_objects.is_empty()
+                || !context.avm2_shared_objects.is_empty()
         });
         if has_existing_unsupported_runtime {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
@@ -4953,6 +4972,21 @@ impl Player {
                         .avm1_shared_objects
                         .insert(shared_object.key.clone(), object);
                 }
+                for shared_object in &archive_for_restore.avm2_shared_objects {
+                    let crate::avm2::Object::SharedObjectObject(object) =
+                        crate::avm2::player_state::restore_object_root(
+                            &graph,
+                            shared_object.node_id,
+                        )?
+                    else {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    };
+                    context
+                        .avm2_shared_objects
+                        .insert(shared_object.key.clone(), object);
+                }
                 rebind_restored_text_field_variables(context);
                 if let Some(timers) = &archive_for_restore.timers {
                     crate::timer::restore_timers(context, timers, &graph)?;
@@ -5529,7 +5563,8 @@ impl Drop for Player {
 mod player_state_tests {
     use super::*;
     use crate::avm2::object::{
-        ArrayObject, Object as Avm2Object, ScriptObject, ScriptObjectData, TObject,
+        ArrayObject, Object as Avm2Object, ScriptObject, ScriptObjectData, ScriptObjectWrapper,
+        SharedObjectObject, TObject,
     };
     use crate::avm2::{Scope, ScopeChain};
     use crate::display_object::{DisplayObjectBase, TDisplayObjectContainer};
@@ -13296,6 +13331,142 @@ mod player_state_tests {
                 )),
                 Some(Value::String(value)) if value.to_utf8_lossy() == marker
             )
+        });
+        assert!(restored_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_avm2_shared_object_registry() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "f".repeat(64);
+        let key = "localhost/test.swf/checkpoint-avm2";
+        let marker = "pendingAvm2SharedObjectValue";
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let domain = context.avm2.playerglobals_domain();
+            let mut activation = Avm2Activation::from_domain(context, domain);
+            activation.set_outer(ScopeChain::new(domain));
+            let data = ScriptObject::new_object(activation.context);
+            let shared_object =
+                SharedObjectObject::from_data_and_name(&mut activation, data, key.to_string());
+            let Avm2Object::ScriptObject(data_object) = data else {
+                panic!("SharedObject data should be a ScriptObject");
+            };
+            let checkpoint_key = AvmString::new_utf8(activation.gc(), "checkpoint");
+            let owner_key = AvmString::new_utf8(activation.gc(), "owner");
+            let marker_value =
+                crate::avm2::Value::String(AvmString::new_utf8(activation.gc(), marker));
+            let owner_value = crate::avm2::Value::Object(shared_object.into());
+            {
+                let data_base = data_object.base();
+                let mut values = data_base.values_mut(activation.gc());
+                values.insert(
+                    crate::avm2::dynamic_map::DynamicKey::String(checkpoint_key),
+                    marker_value,
+                );
+                values.insert(
+                    crate::avm2::dynamic_map::DynamicKey::String(owner_key),
+                    owner_value,
+                );
+            }
+            let wrapper_key = AvmString::new_utf8(activation.gc(), "wrapperMarker");
+            ScriptObjectWrapper(shared_object.gc_base())
+                .values_mut(activation.gc())
+                .insert(
+                    crate::avm2::dynamic_map::DynamicKey::String(wrapper_key),
+                    crate::avm2::Value::Bool(true),
+                );
+            activation
+                .context
+                .avm2_shared_objects
+                .insert(key.to_string(), shared_object);
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.avm2_shared_objects.len(), 1);
+        assert_eq!(archive.avm2_shared_objects[0].key, key);
+        let shared_node = archive
+            .nodes
+            .iter()
+            .find(|node| node.type_tag == "ruffle.avm2.shared_object.v1")
+            .expect("archive should preserve the AVM2 SharedObject wrapper");
+        assert_eq!(shared_node.payload["name"], key);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let mut invalid_shared_object = serde_json::to_value(&archive).unwrap();
+        invalid_shared_object["avm2_shared_objects"][0]["node_id"] = serde_json::json!(u32::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&invalid_shared_object).unwrap())
+                .is_err()
+        );
+        let mut mismatched_shared_object_key = serde_json::to_value(&archive).unwrap();
+        mismatched_shared_object_key["avm2_shared_objects"][0]["key"] =
+            serde_json::json!("localhost/test.swf/other-avm2");
+        assert!(
+            PlayerStateArchive::from_json(
+                &serde_json::to_vec(&mismatched_shared_object_key).unwrap()
+            )
+            .is_err()
+        );
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_matches = restored.mutate_with_update_context(|context| {
+            let Some(shared_object) = context.avm2_shared_objects.get(key).copied() else {
+                return false;
+            };
+            if shared_object.name() != key {
+                return false;
+            }
+            let Avm2Object::ScriptObject(data) = shared_object.data() else {
+                return false;
+            };
+            let data_base = data.base();
+            let values = data_base.values();
+            let checkpoint = crate::avm2::dynamic_map::DynamicKey::String(AvmString::new_utf8(
+                context.gc_context,
+                "checkpoint",
+            ));
+            let owner = crate::avm2::dynamic_map::DynamicKey::String(AvmString::new_utf8(
+                context.gc_context,
+                "owner",
+            ));
+            let wrapper_marker = crate::avm2::dynamic_map::DynamicKey::String(AvmString::new_utf8(
+                context.gc_context,
+                "wrapperMarker",
+            ));
+            matches!(
+                values.get(&checkpoint).map(|property| property.value),
+                Some(crate::avm2::Value::String(value)) if value.to_utf8_lossy() == marker
+            ) && matches!(
+                values.get(&owner).map(|property| property.value),
+                Some(crate::avm2::Value::Object(owner_object))
+                    if Avm2Object::ptr_eq(owner_object, shared_object.into())
+            ) && ScriptObjectWrapper(shared_object.gc_base())
+                .values()
+                .get(&wrapper_marker)
+                .is_some_and(|property| matches!(property.value, crate::avm2::Value::Bool(true)))
         });
         assert!(restored_matches);
     }

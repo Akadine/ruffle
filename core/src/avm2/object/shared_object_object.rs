@@ -2,10 +2,10 @@
 
 use crate::avm2::activation::Activation;
 use crate::avm2::object::script_object::ScriptObjectData;
-use crate::avm2::object::{Object, ScriptObject, TObject};
+use crate::avm2::object::{ClassObject, Object, ScriptObject, TObject};
 use crate::context::UpdateContext;
 use gc_arena::barrier::unlock;
-use gc_arena::{Collect, Gc, GcWeak, lock::Lock};
+use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::Lock};
 use ruffle_common::utils::HasPrefixField;
 use std::fmt::Debug;
 
@@ -67,6 +67,33 @@ impl<'gc> SharedObjectObject<'gc> {
 
     pub fn name(&self) -> &String {
         &self.0.name
+    }
+
+    pub(crate) fn snapshot_shell(
+        mc: &Mutation<'gc>,
+        shared_object_class: ClassObject<'gc>,
+        object_class: ClassObject<'gc>,
+        name: String,
+    ) -> Self {
+        let base = ScriptObjectData::new(shared_object_class);
+        let data = ScriptObject(Gc::new(mc, ScriptObjectData::new(object_class))).into();
+        Self(Gc::new(
+            mc,
+            SharedObjectObjectData {
+                base,
+                data: Lock::new(data),
+                name,
+            },
+        ))
+    }
+
+    pub(crate) fn from_snapshot_shell(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: the SharedObject node codec allocates this exact shell type.
+        Self(unsafe { Gc::cast::<SharedObjectObjectData<'gc>>(shell) })
+    }
+
+    pub(crate) fn restore_snapshot_state(self, mc: &Mutation<'gc>, data: Object<'gc>) {
+        unlock!(Gc::write(mc, self.0), SharedObjectObjectData, data).set(data);
     }
 }
 
