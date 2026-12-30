@@ -2905,6 +2905,22 @@ impl Player {
                 ) {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
+                let target_root_movie = context.stage.movie();
+                if !runtime.preflight_detached_clip_exec_roots(
+                    DisplayObject::Stage(context.stage),
+                    context.avm1.clip_exec_list_head(),
+                    |character_id| {
+                        context
+                            .library
+                            .library_for_movie(target_root_movie)
+                            .and_then(|library| library.character_by_id(character_id))
+                            .is_some_and(|character| {
+                                matches!(character, crate::character::Character::MovieClip(_))
+                            })
+                    },
+                ) {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
                 let character_requirements = runtime
                     .display_tree_character_requirements(&node_types)
                     .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
@@ -9923,6 +9939,75 @@ mod player_state_tests {
             !json.contains("ExistingOrdinal"),
             "new saves must not use target ordinals"
         );
+
+        let mut invalid_detached_root_json: serde_json::Value =
+            serde_json::from_str(&json).unwrap();
+        let detached_clip_tree = invalid_detached_root_json["avm1_runtime"]["clip_exec_entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|entry| entry.get_mut("DetachedClip"))
+            .and_then(|entry| entry["display_tree"].as_array_mut())
+            .expect("archive should contain the detached clip display tree");
+        let detached_root = detached_clip_tree
+            .iter_mut()
+            .find(|node| node["path"].as_array().is_some_and(Vec::is_empty))
+            .expect("detached clip display tree should have a root");
+        detached_root["character_id"] = serde_json::json!(u16::MAX.to_string());
+        let invalid_detached_root = PlayerStateArchive::from_json(
+            &serde_json::to_vec(&invalid_detached_root_json).unwrap(),
+        )
+        .unwrap();
+        assert!(invalid_detached_root.validate_swf(&swf_hash).is_ok());
+        let invalid_target_player = make_player();
+        let mut invalid_target = invalid_target_player.lock().unwrap();
+        while !invalid_target.preload(&mut ExecutionLimit::none()) {}
+        let invalid_target_before = invalid_target.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                context.post_frame_callbacks.len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert!(matches!(
+            invalid_target.preflight_target_display_characters(&invalid_detached_root),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(
+            invalid_target
+                .restore_runtime_archive(&invalid_detached_root, &swf_hash)
+                .is_err()
+        );
+        let invalid_target_after = invalid_target.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip);
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles().len(),
+                context.post_frame_callbacks.len(),
+                root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+            )
+        });
+        assert_eq!(
+            invalid_target_after, invalid_target_before,
+            "an unavailable detached-clip root must reject before mutation"
+        );
+        drop(invalid_target);
 
         let target_player = make_player();
         let mut target = target_player.lock().unwrap();

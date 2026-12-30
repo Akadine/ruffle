@@ -1128,6 +1128,69 @@ impl Avm1RuntimeSnapshot {
             })
     }
 
+    /// Preflight detached clip-execution roots that may need to be instantiated
+    /// from the target root movie after graph restoration.
+    pub(crate) fn preflight_detached_clip_exec_roots<'gc>(
+        &self,
+        stage: DisplayObject<'gc>,
+        mut target_clip_exec_list: Option<MovieClip<'gc>>,
+        mut can_instantiate: impl FnMut(CharacterId) -> bool,
+    ) -> bool {
+        let mut target_detached = Vec::new();
+        let mut target_seen = Vec::new();
+        while let Some(clip) = target_clip_exec_list {
+            let display_object = DisplayObject::from(clip);
+            if target_seen
+                .iter()
+                .any(|seen| DisplayObject::ptr_eq(*seen, display_object))
+            {
+                return false;
+            }
+            target_seen.push(display_object);
+            let mut path = Vec::new();
+            if !find_display_path(stage, display_object, &mut path) {
+                target_detached.push(clip);
+            }
+            target_clip_exec_list = clip.next_avm1_clip();
+        }
+
+        let mut used_target_clips = Vec::new();
+        self.clip_exec_entries.iter().all(|entry| {
+            let ClipExecEntrySnapshot::DetachedClip { display_tree } = entry else {
+                return true;
+            };
+            let mut roots = display_tree.iter().filter(|node| node.path.is_empty());
+            let Some(root) = roots.next() else {
+                return false;
+            };
+            if roots.next().is_some()
+                || root.depth.parse::<i32>().is_err()
+                || root
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.to_wstring().is_none())
+            {
+                return false;
+            }
+            let mut matching_targets = target_detached.iter().copied().filter(|clip| {
+                !used_target_clips.iter().any(|used: &MovieClip<'gc>| {
+                    DisplayObject::ptr_eq(DisplayObject::from(*used), DisplayObject::from(*clip))
+                }) && detached_clip_identity_matches(root, *clip)
+            });
+            if let Some(target_clip) = matching_targets.next() {
+                if matching_targets.next().is_none() {
+                    used_target_clips.push(target_clip);
+                    return true;
+                }
+            }
+            root.character_id
+                .parse::<CharacterId>()
+                .ok()
+                .filter(|character_id| *character_id != 0)
+                .is_some_and(&mut can_instantiate)
+        })
+    }
+
     /// Return character templates required by saved AVM1 wrapper nodes.
     pub(crate) fn display_tree_character_requirements(
         &self,
@@ -2260,6 +2323,10 @@ fn instantiate_detached_clip<'gc>(
 }
 
 impl<'gc> Avm1<'gc> {
+    pub(crate) fn clip_exec_list_head(&self) -> Option<MovieClip<'gc>> {
+        self.clip_exec_list
+    }
+
     pub fn new(context: &mut StringContext<'gc>, player_version: u8) -> Self {
         let gc_context = context.gc();
 
