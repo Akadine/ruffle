@@ -2878,6 +2878,13 @@ impl Player {
                 ) {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
+                if !runtime.preflight_zero_id_display_movie_clips(
+                    DisplayObject::Stage(context.stage),
+                    &archive.nodes,
+                    &loader_paths,
+                ) {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
                 let character_requirements = runtime
                     .display_tree_character_requirements(&node_types)
                     .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
@@ -5731,6 +5738,70 @@ mod player_state_tests {
         assert_eq!(
             after_invalid_loader_parent_path, target_before,
             "unresolvable LoaderDisplay parent must fail before target mutation"
+        );
+
+        let mut invalid_zero_id_display_node_json = serde_json::to_value(&captured).unwrap();
+        let display_tree = invalid_zero_id_display_node_json["avm1_runtime"]["display_tree"]
+            .as_array_mut()
+            .unwrap();
+        let movie_clip_parent_paths = display_tree
+            .iter()
+            .filter(|node| node["movie_clip"].is_object())
+            .filter_map(|node| node["path"].as_array().cloned())
+            .collect::<Vec<_>>();
+        let zero_id_display_node = display_tree
+            .iter_mut()
+            .find(|node| {
+                let Some(path) = node["path"].as_array() else {
+                    return false;
+                };
+                let parent_path = &path[..path.len().saturating_sub(1)];
+                node["character_id"] == "0"
+                    && node["movie_clip"].is_object()
+                    && path.len() > 1
+                    && movie_clip_parent_paths
+                        .iter()
+                        .any(|candidate| candidate.as_slice() == parent_path)
+            })
+            .expect("runtime-created nested MovieClip should be in the AVM1 display tree");
+        zero_id_display_node["depth"] = serde_json::json!(i32::MAX.to_string());
+        let invalid_zero_id_display_node: PlayerStateArchive =
+            serde_json::from_value(invalid_zero_id_display_node_json).unwrap();
+        assert!(
+            invalid_zero_id_display_node
+                .validate_swf(&"b".repeat(64))
+                .is_ok()
+        );
+        assert!(matches!(
+            cold_player.preflight_target_display_characters(&invalid_zero_id_display_node),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        assert!(matches!(
+            cold_player.restore_runtime_archive(&invalid_zero_id_display_node, &"b".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Restore(
+                PlayerStateRestoreError::UnsupportedRuntimeNode
+            ))
+        ));
+        let after_invalid_zero_id_display_node =
+            cold_player.mutate_with_update_context(|context| {
+                let root = context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip);
+                (
+                    context.avm2.snapshot_domain_registry(context.gc_context),
+                    context
+                        .avm2
+                        .snapshot_translation_unit_registry(context.gc_context),
+                    context.load_manager.loader_handles().len(),
+                    root.map(|root| (root.current_frame(), root.iter_render_list().count())),
+                )
+            });
+        assert_eq!(
+            after_invalid_zero_id_display_node, target_before,
+            "unmaterializable ID-0 MovieClip must fail before target mutation"
         );
 
         let restore_result = cold_player.restore_runtime_archive(&captured, &"b".repeat(64));
