@@ -17,8 +17,8 @@ use crate::avm2::object::{
     DictionaryObject, DispatchObject, DispatchObjectData, ElementData, ElementFormatObject,
     FontDescriptionObject, FunctionObject, FunctionObjectData, LoaderInfoObject, LoaderStream,
     NamespaceObject, Object, RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper,
-    SharedObjectObject, StageObject, StyleSheetObject, TObject, TabStopObject, TextBlockObject,
-    VectorObject,
+    SharedObjectObject, SoundChannelObject, StageObject, StyleSheetObject, TObject, TabStopObject,
+    TextBlockObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -52,6 +52,7 @@ use std::collections::{HashMap, HashSet};
 
 const SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.script_object.v1";
 pub(crate) const SHARED_OBJECT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.shared_object.v1";
+pub(crate) const SOUND_CHANNEL_OBJECT_TYPE_TAG: &str = "ruffle.avm2.sound_channel_object.v1";
 const ARRAY_OBJECT_TYPE_TAG: &str = "ruffle.avm2.array_object.v1";
 const EVENT_DISPATCHER_TYPE_TAG: &str = "ruffle.avm2.event_dispatcher.v1";
 const DISPATCH_OBJECT_TYPE_TAG: &str = "ruffle.avm2.dispatch_object.v1";
@@ -1731,6 +1732,10 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
         id: NodeId,
     ) -> Result<Object<'gc>, PlayerStateRestoreError> {
         match graph.type_tag(id) {
+            Some(SOUND_CHANNEL_OBJECT_TYPE_TAG) => Ok(Object::SoundChannelObject(
+                // SAFETY: the SoundChannel tag is allocated by its node codec.
+                SoundChannelObject(unsafe { Gc::cast(graph.get_erased(id)?) }),
+            )),
             Some(SCRIPT_OBJECT_TYPE_TAG) => {
                 // SAFETY: the graph tag identifies a ScriptObjectData allocation.
                 let object =
@@ -2567,6 +2572,97 @@ fn validate_dispatch_object_edges(
             .collect::<Option<Vec<_>>>();
         expected_refs.is_some_and(|expected_refs| expected_refs == strong_refs)
     })
+}
+
+struct SoundChannelObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for SoundChannelObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        SOUND_CHANNEL_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        let position = payload["position_ms"]
+            .as_f64()
+            .filter(|position| position.is_finite() && *position >= 0.0)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if payload["kind"] != "sound_channel"
+            || !payload["properties"].is_array()
+            || !payload["slots"].is_array()
+            || payload["base_prototype_is_default"].as_bool().is_none()
+            || (payload["base_prototype_is_default"] == true
+                && !payload["base_prototype"].is_null())
+            || !(payload["base_prototype"].is_null()
+                || payload["base_prototype"].as_u64().is_some())
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let channel = SoundChannelObject::from_snapshot_shell(mc, self.class);
+        channel.set_position(position);
+        Ok(Gc::erase(channel.0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        // SAFETY: this codec allocates SoundChannelObjectData for this tag.
+        let channel = SoundChannelObject(unsafe { Gc::cast(shell) });
+        let base = channel.gc_base();
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            base,
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let wrapper = ScriptObjectWrapper(base);
+        if record.payload["base_prototype_is_default"].as_bool() == Some(false) {
+            let proto = if record.payload["base_prototype"].is_null() {
+                None
+            } else {
+                let id = record.payload["base_prototype"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                expected_refs.push(id);
+                Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+            };
+            wrapper.set_proto_option(mc, proto);
+        }
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != wrapper.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            let value = Avm2ValueSnapshot::from_json_value(slot)?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            wrapper.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
 }
 
 struct DispatchObjectNodeCodec<'gc> {
@@ -8663,6 +8759,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
         }));
     }
     let base_codecs: Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> = vec![
+        Box::new(SoundChannelObjectNodeCodec {
+            class: context.avm2.classes().soundchannel,
+        }),
         Box::new(TextLineStageObjectNodeCodec {
             class: context.avm2.classes().textline,
             movies: movies.clone(),
@@ -8779,12 +8878,97 @@ pub(crate) fn player_state_node_codecs<'gc>(
     Ok(codecs)
 }
 
+fn snapshot_sound_channel_object<'gc>(
+    channel: SoundChannelObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let Some(instance) = channel.instance() else {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    };
+    if !context.audio_manager.is_sound_playing(instance) {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(channel.0, SOUND_CHANNEL_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    let base = channel.gc_base();
+    let wrapper = ScriptObjectWrapper(base);
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in wrapper.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let default_prototype = context.avm2.classes().soundchannel.prototype();
+    let proto = wrapper.proto();
+    let proto_is_default = proto.is_some_and(|value| Object::ptr_eq(value, default_prototype));
+    let proto_node = if proto_is_default {
+        None
+    } else if let Some(proto) = proto {
+        let node = snapshot_object_root(proto, context, graph)?;
+        strong_refs.push(node);
+        Some(node)
+    } else {
+        None
+    };
+    let mut slots = Vec::new();
+    for index in 0..wrapper.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(wrapper.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(value.to_json_value());
+    }
+    let position_ms = channel.position(context);
+    if !position_ms.is_finite() || position_ms < 0.0 {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"sound_channel",
+            "position_ms":position_ms,
+            "properties":properties,
+            "slots":slots,
+            "base_prototype_is_default":proto_is_default,
+            "base_prototype":proto_node.map(|node| node.get()),
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 /// Snapshot a supported AVM2 object root into an existing typed graph.
 pub(crate) fn snapshot_object_root<'gc>(
     object: Object<'gc>,
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
+    if let Object::SoundChannelObject(channel) = object {
+        return snapshot_sound_channel_object(channel, context, graph);
+    }
     if let Object::DispatchObject(dispatch) = object {
         let object_class = context.avm2.classes().object;
         let base = dispatch.base();

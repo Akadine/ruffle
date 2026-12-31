@@ -6,8 +6,8 @@ use crate::{
     context::UpdateContext,
     display_object::{self, DisplayObject, MovieClip, TDisplayObject},
     player_state::{
-        ActiveSoundSnapshot, SoundAssetSnapshot as StateSoundAssetSnapshot, SoundInfoSnapshot,
-        SoundTransformSnapshot as StateSoundTransformSnapshot,
+        ActiveSoundSnapshot, NodeId, SoundAssetSnapshot as StateSoundAssetSnapshot,
+        SoundInfoSnapshot, SoundTransformSnapshot as StateSoundTransformSnapshot,
     },
     string::AvmString,
 };
@@ -642,12 +642,40 @@ impl<'gc> AudioManager<'gc> {
         !self.sounds.is_empty()
     }
 
-    /// Captures active non-stream event sounds that have no live AVM object
-    /// wrapper and use a single-pass, envelope-free SoundInfo. Other sounds
-    /// remain fail-closed until their timeline/AVM callback state is portable.
+    /// Return active AVM2 SoundChannel wrappers and the audio handles they own.
+    pub fn active_avm2_sound_channels(
+        &self,
+    ) -> Vec<(SoundInstanceHandle, SoundChannelObject<'gc>)> {
+        self.sounds
+            .iter()
+            .filter_map(|sound| sound.avm2_object.map(|channel| (sound.instance, channel)))
+            .collect()
+    }
+
+    /// Number of active sound instances associated with AVM2 SoundChannel objects.
+    pub fn avm2_sound_channel_count(&self) -> usize {
+        self.sounds
+            .iter()
+            .filter(|sound| sound.avm2_object.is_some())
+            .count()
+    }
+
+    /// Captures active non-stream event sounds without an AVM wrapper, using a
+    /// single-pass, envelope-free SoundInfo. AVM2 SoundChannel wrappers require
+    /// the graph-aware variant below; other sounds remain fail-closed.
     pub fn snapshot_active_event_sounds(
         &self,
         audio: &dyn AudioBackend,
+    ) -> Option<Vec<ActiveSoundSnapshot>> {
+        self.snapshot_active_event_sounds_with_channels(audio, &std::collections::HashMap::new())
+    }
+
+    /// Captures active event sounds with graph identities for any attached
+    /// AVM2 SoundChannel wrappers.
+    pub fn snapshot_active_event_sounds_with_channels(
+        &self,
+        audio: &dyn AudioBackend,
+        channel_nodes: &std::collections::HashMap<SoundInstanceHandle, NodeId>,
     ) -> Option<Vec<ActiveSoundSnapshot>> {
         self.sounds
             .iter()
@@ -655,13 +683,17 @@ impl<'gc> AudioManager<'gc> {
                 let sound_handle = sound.sound?;
                 let settings = sound.sound_info.as_ref()?;
                 if sound.avm1_object.is_some()
-                    || sound.avm2_object.is_some()
                     || sound.stream_start_frame.is_some()
                     || settings.num_loops != 1
                     || settings.envelope.is_some()
                 {
                     return None;
                 }
+                let sound_channel_node = if sound.avm2_object.is_some() {
+                    Some(*channel_nodes.get(&sound.instance)?)
+                } else {
+                    None
+                };
                 let position_ms = audio.get_sound_position(sound.instance)?;
                 if !position_ms.is_finite() || position_ms < 0.0 {
                     return None;
@@ -700,6 +732,7 @@ impl<'gc> AudioManager<'gc> {
                         right_to_right: sound.transform.right_to_right as i32,
                     },
                     display_path,
+                    sound_channel_node,
                 })
             })
             .collect()
@@ -712,7 +745,7 @@ impl<'gc> AudioManager<'gc> {
         audio: &mut dyn AudioBackend,
         stage: DisplayObject<'gc>,
         snapshots: &[ActiveSoundSnapshot],
-    ) -> bool {
+    ) -> Option<Vec<SoundInstanceHandle>> {
         let mut restored: Vec<SoundInstance<'gc>> = Vec::with_capacity(snapshots.len());
         for snapshot in snapshots {
             let Some(compression) = swf::AudioCompression::from_u8(snapshot.asset.compression)
@@ -720,7 +753,7 @@ impl<'gc> AudioManager<'gc> {
                 for sound in restored {
                     audio.stop_sound(sound.instance);
                 }
-                return false;
+                return None;
             };
             let asset = SoundAssetSnapshot {
                 format: swf::SoundFormat {
@@ -737,20 +770,20 @@ impl<'gc> AudioManager<'gc> {
                 for sound in restored {
                     audio.stop_sound(sound.instance);
                 }
-                return false;
+                return None;
             };
             let Some(event) = swf::SoundEvent::from_u8(snapshot.settings.event) else {
                 for sound in restored {
                     audio.stop_sound(sound.instance);
                 }
-                return false;
+                return None;
             };
             let in_sample = (snapshot.position_ms * 44.1).round();
             if !in_sample.is_finite() || !(0.0..=u32::MAX as f64).contains(&in_sample) {
                 for sound in restored {
                     audio.stop_sound(sound.instance);
                 }
-                return false;
+                return None;
             }
             let settings = swf::SoundInfo {
                 event,
@@ -767,7 +800,7 @@ impl<'gc> AudioManager<'gc> {
                         for sound in restored {
                             audio.stop_sound(sound.instance);
                         }
-                        return false;
+                        return None;
                     };
                     Some(object)
                 }
@@ -777,7 +810,7 @@ impl<'gc> AudioManager<'gc> {
                 for sound in restored {
                     audio.stop_sound(sound.instance);
                 }
-                return false;
+                return None;
             };
             restored.push(SoundInstance {
                 instance,
@@ -799,8 +832,9 @@ impl<'gc> AudioManager<'gc> {
         for sound in &restored {
             audio.set_sound_transform(sound.instance, self.transform_for_sound(sound));
         }
+        let handles = restored.iter().map(|sound| sound.instance).collect();
         self.sounds.extend(restored);
-        true
+        Some(handles)
     }
 
     pub fn is_sound_playing_with_handle(&self, sound: SoundHandle) -> bool {

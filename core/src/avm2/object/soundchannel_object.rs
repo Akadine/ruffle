@@ -8,7 +8,7 @@ use crate::backend::audio::SoundInstanceHandle;
 use crate::context::UpdateContext;
 use crate::display_object::SoundTransform;
 use core::fmt;
-use gc_arena::{Collect, Gc, GcWeak};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use std::cell::{Cell, RefCell};
 
@@ -74,6 +74,21 @@ pub enum SoundChannelData {
 }
 
 impl<'gc> SoundChannelObject<'gc> {
+    /// Allocate an uninitialized graph shell for cold save-state restore.
+    pub(crate) fn from_snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        SoundChannelObject(Gc::new(
+            mc,
+            SoundChannelObjectData {
+                base: ScriptObjectData::new(class),
+                sound_channel_data: RefCell::new(SoundChannelData::NotLoaded {
+                    sound_transform: None,
+                    should_stop: false,
+                }),
+                position: Cell::new(0.0),
+            },
+        ))
+    }
+
     /// Create an empty SoundChannel instance.
     pub fn empty(activation: &mut Activation<'_, 'gc>) -> Self {
         let class = activation.avm2().classes().soundchannel;

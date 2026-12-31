@@ -403,7 +403,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 46;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 47;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -623,6 +623,9 @@ pub struct ActiveSoundSnapshot {
     pub position_ms: f64,
     pub local_transform: SoundTransformSnapshot,
     pub display_path: Option<DisplayObjectPathSnapshot>,
+    /// Graph identity for an active AVM2 SoundChannel wrapper, when present.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sound_channel_node: Option<NodeId>,
 }
 
 impl ActiveSoundSnapshot {
@@ -1132,6 +1135,7 @@ impl PlayerStateArchive {
                     | 43
                     | 44
                     | 45
+                    | 46
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1165,11 +1169,18 @@ impl PlayerStateArchive {
         {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
-        if self
-            .audio_manager
-            .as_ref()
-            .is_some_and(|audio| audio.active_sounds.iter().any(|sound| !sound.is_valid()))
-        {
+        if self.audio_manager.as_ref().is_some_and(|audio| {
+            audio.active_sounds.iter().any(|sound| {
+                !sound.is_valid()
+                    || sound.sound_channel_node.is_some_and(|node_id| {
+                        !self.root_nodes.contains(&node_id)
+                            || !self.nodes.iter().any(|node| {
+                                node.id == node_id
+                                    && node.type_tag == "ruffle.avm2.sound_channel_object.v1"
+                            })
+                    })
+            })
+        }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
         let mut shared_object_keys = std::collections::HashSet::new();
@@ -2132,6 +2143,9 @@ mod tests {
             let mut schema46 = archive.clone();
             schema46.version = 46;
             assert!(schema46.validate().is_ok());
+            let mut schema47 = archive.clone();
+            schema47.version = 47;
+            assert!(schema47.validate().is_ok());
         });
     }
 
