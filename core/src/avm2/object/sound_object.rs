@@ -186,7 +186,7 @@ impl<'gc> SoundObject<'gc> {
                 // We don't know the length yet, so return the `SoundChannel`
                 true
             }
-            SoundData::Loaded { sound } => play_queued(queued, *sound, activation.context),
+            SoundData::Loaded { sound } => play_queued(queued, *sound, self, activation.context),
         }
     }
 
@@ -197,7 +197,7 @@ impl<'gc> SoundObject<'gc> {
         match &mut *sound_data {
             SoundData::NotLoaded { queued_plays } => {
                 for queued in std::mem::take(queued_plays) {
-                    play_queued(queued, sound, context);
+                    play_queued(queued, sound, self, context);
                 }
                 *sound_data = SoundData::Loaded { sound };
             }
@@ -297,6 +297,7 @@ impl<'gc> SoundObject<'gc> {
 fn play_queued<'gc>(
     queued: QueuedPlay<'gc>,
     sound: SoundHandle,
+    sound_object: SoundObject<'gc>,
     context: &mut UpdateContext<'gc>,
 ) -> bool {
     if let Some(duration) = context.audio.get_sound_duration(sound)
@@ -319,6 +320,7 @@ fn play_queued<'gc>(
     ) {
         queued.sound_channel.set_sound_instance(context, instance);
 
+        context.attach_avm2_sound_object(instance, sound_object);
         context.attach_avm2_sound_channel(instance, queued.sound_channel);
     }
 

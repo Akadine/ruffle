@@ -122,10 +122,10 @@ for single-pass sounds. Schema 47 adds graph-backed active AVM2 SoundChannel
 wrappers, preserving properties, slots, prototype edges, and identity while
 reconnecting the restored channel to its resumed event sound. Schema 48 adds
 loaded AVM2 Sound object roots with source-asset bytes, ID3 identity, and script
-graph state; source objects captured alongside active sounds remain fail-closed
-until source-handle identity is linked. AVM1 Sound wrappers, timeline
-streams/substreams, looped or enveloped sounds, and unsupported backends remain
-fail-closed. Unsupported button subclasses and state-child node kinds also
+graph state. Active event sounds preserve their shared source SoundHandle with
+the captured Sound object, keeping Sound.stop() identity intact. AVM1 Sound
+wrappers, timeline streams/substreams, looped or enveloped sounds, and
+unsupported backends remain fail-closed. Unsupported button subclasses and state-child node kinds also
 remain fail-closed; supported state roots retain nested display graphs,
 including shape children inside MovieClips. Cold restore
 structurally validates mouse/drag paths before bootstrap and resolves them only

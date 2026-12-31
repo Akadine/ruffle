@@ -2636,21 +2636,25 @@ impl Player {
                 graph.add_root(node);
                 channel_nodes.insert(instance, node);
             }
+            let active_sound_objects = context.audio_manager.active_avm2_sound_objects();
+            let mut sound_object_nodes = std::collections::HashMap::new();
+            for (instance, sound_object) in active_sound_objects {
+                let node = crate::avm2::player_state::snapshot_object_root(
+                    crate::avm2::Object::SoundObject(sound_object),
+                    context,
+                    &mut graph,
+                )?;
+                graph.add_root(node);
+                sound_object_nodes.insert(instance, node);
+            }
             let active_sounds = context
                 .audio_manager
-                .snapshot_active_event_sounds_with_channels(context.audio, &channel_nodes)
+                .snapshot_active_event_sounds_with_channels(
+                    context.audio,
+                    &channel_nodes,
+                    &sound_object_nodes,
+                )
                 .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
-            // Until active instances carry their source Sound object identity,
-            // restoring both would split Sound.stop()'s handle identity.
-            if !active_sounds.is_empty()
-                && !graph
-                    .node_ids_with_type_tag(crate::avm2::player_state::SOUND_OBJECT_TYPE_TAG)
-                    .is_empty()
-            {
-                return Err(
-                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
-                );
-            }
             let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 context.avm1,
                 DisplayObject::Stage(context.stage),
@@ -5143,44 +5147,42 @@ impl Player {
                         .add_orphan_obj(stage_object.display_object());
                 }
                 if let Some(audio_manager) = &archive_for_restore.audio_manager {
-                    if audio_manager.active_sounds.is_empty() {
-                        for node in archive_for_restore.nodes.iter().filter(|node| {
-                            node.type_tag == crate::avm2::player_state::SOUND_OBJECT_TYPE_TAG
-                        }) {
-                            let asset = crate::player_state::SoundAssetSnapshot::from_json_value(
-                                &node.payload["asset"],
-                            )
-                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-                            let compression =
-                                crate::backend::audio::swf::AudioCompression::from_u8(
-                                    asset.compression,
-                                )
+                    let mut sound_object_handles = std::collections::HashMap::new();
+                    for node in archive_for_restore.nodes.iter().filter(|node| {
+                        node.type_tag == crate::avm2::player_state::SOUND_OBJECT_TYPE_TAG
+                    }) {
+                        let asset = crate::player_state::SoundAssetSnapshot::from_json_value(
+                            &node.payload["asset"],
+                        )
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                        let compression =
+                            crate::backend::audio::swf::AudioCompression::from_u8(asset.compression)
                                 .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-                            let backend_asset = crate::backend::audio::SoundAssetSnapshot {
-                                format: crate::backend::audio::swf::SoundFormat {
-                                    compression,
-                                    sample_rate: asset.sample_rate,
-                                    is_stereo: asset.is_stereo,
-                                    is_16_bit: asset.is_16_bit,
-                                },
-                                data: asset.data,
-                                num_sample_frames: asset.num_sample_frames,
-                                skip_sample_frames: asset.skip_sample_frames,
-                            };
-                            let sound_handle = context
-                                .audio
-                                .restore_sound_asset(&backend_asset)
-                                .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?
-                                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-                            let crate::avm2::Object::SoundObject(sound) =
-                                crate::avm2::player_state::restore_object_root(&graph, node.id)?
-                            else {
-                                return Err(PlayerStateRestoreError::InvalidNodeData.into());
-                            };
-                            if !sound.set_restored_sound(context.gc_context, sound_handle) {
-                                return Err(PlayerStateRestoreError::InvalidNodeData.into());
-                            }
+                        let backend_asset = crate::backend::audio::SoundAssetSnapshot {
+                            format: crate::backend::audio::swf::SoundFormat {
+                                compression,
+                                sample_rate: asset.sample_rate,
+                                is_stereo: asset.is_stereo,
+                                is_16_bit: asset.is_16_bit,
+                            },
+                            data: asset.data,
+                            num_sample_frames: asset.num_sample_frames,
+                            skip_sample_frames: asset.skip_sample_frames,
+                        };
+                        let sound_handle = context
+                            .audio
+                            .restore_sound_asset(&backend_asset)
+                            .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?
+                            .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                        let crate::avm2::Object::SoundObject(sound) =
+                            crate::avm2::player_state::restore_object_root(&graph, node.id)?
+                        else {
+                            return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                        };
+                        if !sound.set_restored_sound(context.gc_context, sound_handle) {
+                            return Err(PlayerStateRestoreError::InvalidNodeData.into());
                         }
+                        sound_object_handles.insert(node.id, sound_handle);
                     }
                     context.audio_manager.set_global_sound_transform(
                         crate::display_object::SoundTransform {
@@ -5200,26 +5202,45 @@ impl Player {
                             context.audio,
                             DisplayObject::Stage(context.stage),
                             &audio_manager.active_sounds,
+                            &sound_object_handles,
                         )
                         .ok_or_else(|| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-                    for (sound, instance) in
+                    for (sound, (instance, _sound_handle)) in
                         audio_manager.active_sounds.iter().zip(restored_instances)
                     {
-                        let Some(channel_node) = sound.sound_channel_node else {
-                            continue;
-                        };
-                        let crate::avm2::Object::SoundChannelObject(channel) =
-                            crate::avm2::player_state::restore_object_root(&graph, channel_node)?
-                        else {
-                            return Err(
-                            crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
-                                    .into(),
-                            );
-                        };
-                        channel.set_sound_instance(context, instance);
-                        context
-                            .audio_manager
-                            .attach_avm2_sound_channel(instance, channel);
+                        if let Some(channel_node) = sound.sound_channel_node {
+                            let crate::avm2::Object::SoundChannelObject(channel) =
+                                crate::avm2::player_state::restore_object_root(
+                                    &graph,
+                                    channel_node,
+                                )?
+                            else {
+                                return Err(
+                                    crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+                                        .into(),
+                                );
+                            };
+                            channel.set_sound_instance(context, instance);
+                            context
+                                .audio_manager
+                                .attach_avm2_sound_channel(instance, channel);
+                        }
+                        if let Some(sound_object_node) = sound.sound_object_node {
+                            let crate::avm2::Object::SoundObject(sound_object) =
+                                crate::avm2::player_state::restore_object_root(
+                                    &graph,
+                                    sound_object_node,
+                                )?
+                            else {
+                                return Err(
+                                    crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+                                        .into(),
+                                );
+                            };
+                            context
+                                .audio_manager
+                                .attach_avm2_sound_object(instance, sound_object);
+                        }
                     }
                 }
                 rebind_restored_text_field_variables(context);
@@ -5894,6 +5915,16 @@ mod player_state_tests {
                     None,
                 )
                 .expect("event sound should start");
+            let sound_class =
+                crate::avm2::player_state::resolve_sound_object_class(context).unwrap();
+            let sound_object = crate::avm2::object::SoundObject::from_snapshot_shell(
+                context.gc_context,
+                sound_class,
+            );
+            assert!(sound_object.set_restored_sound(context.gc_context, sound));
+            context
+                .audio_manager
+                .attach_avm2_sound_object(instance, sound_object);
             let domain = context.avm2.playerglobals_domain();
             let mut activation = crate::avm2::activation::Activation::from_domain(context, domain);
             let channel = crate::avm2::object::SoundChannelObject::empty(&mut activation);
@@ -5901,7 +5932,7 @@ mod player_state_tests {
             activation
                 .context
                 .attach_avm2_sound_channel(instance, channel);
-            context.audio.tick();
+            activation.context.audio.tick();
         });
         let archive = source.snapshot_runtime_archive(&"a".repeat(64)).unwrap();
         assert_eq!(
@@ -5916,16 +5947,35 @@ mod player_state_tests {
         assert!(saved_sound.position_ms > 0.0);
         assert!(saved_sound.display_path.is_some());
         assert!(saved_sound.sound_channel_node.is_some());
+        assert!(saved_sound.sound_object_node.is_some());
+        let mut mismatched_source_asset = serde_json::to_value(&archive).unwrap();
+        let source_node = mismatched_source_asset["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| node["type_tag"] == crate::avm2::player_state::SOUND_OBJECT_TYPE_TAG)
+            .unwrap();
+        source_node["payload"]["asset"]["sample_rate"] = serde_json::json!(22_050);
+        assert!(
+            crate::player_state::PlayerStateArchive::from_json(
+                &serde_json::to_vec(&mismatched_source_asset).unwrap()
+            )
+            .is_err()
+        );
         let saved_position = saved_sound.position_ms;
-        let mut schema46_without_channel_link = serde_json::to_value(&archive).unwrap();
-        schema46_without_channel_link["version"] = serde_json::json!(46);
-        schema46_without_channel_link["audio_manager"]["active_sounds"][0]
+        let mut schema46_compatible = serde_json::to_value(&archive).unwrap();
+        schema46_compatible["version"] = serde_json::json!(46);
+        schema46_compatible["audio_manager"]["active_sounds"][0]
             .as_object_mut()
             .unwrap()
             .remove("sound_channel_node");
+        schema46_compatible["audio_manager"]["active_sounds"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("sound_object_node");
         assert!(
             crate::player_state::PlayerStateArchive::from_json(
-                &serde_json::to_vec(&schema46_without_channel_link).unwrap()
+                &serde_json::to_vec(&schema46_compatible).unwrap()
             )
             .is_ok()
         );
@@ -5950,9 +6000,19 @@ mod player_state_tests {
                 .into_iter()
                 .map(|(instance, _)| (instance, crate::player_state::NodeId::from_u32(1).unwrap()))
                 .collect();
+            let sound_object_nodes = context
+                .audio_manager
+                .active_avm2_sound_objects()
+                .into_iter()
+                .map(|(instance, _)| (instance, crate::player_state::NodeId::from_u32(2).unwrap()))
+                .collect();
             context
                 .audio_manager
-                .snapshot_active_event_sounds_with_channels(context.audio, &channel_nodes)
+                .snapshot_active_event_sounds_with_channels(
+                    context.audio,
+                    &channel_nodes,
+                    &sound_object_nodes,
+                )
                 .unwrap()
         });
         assert_eq!(restored_sounds.len(), 1);
@@ -5963,6 +6023,21 @@ mod player_state_tests {
             1,
             "active SoundChannel wrapper should reconnect to the resumed sound"
         );
+        let source_handle_reconnected = restored.mutate_with_update_context(|context| {
+            let Some((instance, sound_object)) = context
+                .audio_manager
+                .active_avm2_sound_objects()
+                .first()
+                .copied()
+            else {
+                return false;
+            };
+            sound_object
+                .sound_handle()
+                .is_some_and(|handle| context.audio_manager.is_sound_playing_with_handle(handle))
+                && context.audio_manager.is_sound_playing(instance)
+        });
+        assert!(source_handle_reconnected);
         assert!(
             (restored_sounds[0].position_ms - saved_position).abs() <= 0.05,
             "saved position {saved_position}ms, restored position {}ms",

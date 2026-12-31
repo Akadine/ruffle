@@ -662,6 +662,9 @@ pub struct ActiveSoundSnapshot {
     /// Graph identity for an active AVM2 SoundChannel wrapper, when present.
     #[cfg_attr(feature = "serde", serde(default))]
     pub sound_channel_node: Option<NodeId>,
+    /// Graph identity for the loaded AVM2 Sound source wrapper, when present.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sound_object_node: Option<NodeId>,
 }
 
 impl ActiveSoundSnapshot {
@@ -1215,6 +1218,29 @@ impl PlayerStateArchive {
                                 node.id == node_id
                                     && node.type_tag == "ruffle.avm2.sound_channel_object.v1"
                             })
+                    })
+                    || sound.sound_object_node.is_some_and(|node_id| {
+                        !self.root_nodes.contains(&node_id)
+                            || self
+                                .nodes
+                                .iter()
+                                .find(|node| {
+                                    node.id == node_id
+                                        && node.type_tag == "ruffle.avm2.sound_object.v1"
+                                })
+                                .and_then(|node| {
+                                    SoundAssetSnapshot::from_json_value(&node.payload["asset"])
+                                })
+                                .is_none_or(|asset| {
+                                    asset.compression != sound.asset.compression
+                                        || asset.sample_rate != sound.asset.sample_rate
+                                        || asset.is_stereo != sound.asset.is_stereo
+                                        || asset.is_16_bit != sound.asset.is_16_bit
+                                        || asset.data != sound.asset.data
+                                        || asset.num_sample_frames != sound.asset.num_sample_frames
+                                        || asset.skip_sample_frames
+                                            != sound.asset.skip_sample_frames
+                                })
                     })
             })
         }) {

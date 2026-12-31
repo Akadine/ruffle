@@ -7,6 +7,7 @@ use crate::avm1::Avm1;
 use crate::avm1::{Object as Avm1Object, Value as Avm1Value};
 use crate::avm2::Activation as Avm2Activation;
 use crate::avm2::api_version::ApiVersion;
+use crate::avm2::object::SoundObject;
 use crate::avm2::{Avm2, LoaderInfoObject, SharedObjectObject, SoundChannelObject};
 use crate::backend::{
     audio::{AudioBackend, AudioManager, SoundHandle, SoundInstanceHandle},
@@ -312,6 +313,15 @@ impl<'gc> UpdateContext<'gc> {
     ) {
         self.audio_manager
             .attach_avm2_sound_channel(instance, avm2_object);
+    }
+
+    pub fn attach_avm2_sound_object(
+        &mut self,
+        instance: SoundInstanceHandle,
+        avm2_object: SoundObject<'gc>,
+    ) {
+        self.audio_manager
+            .attach_avm2_sound_object(instance, avm2_object);
     }
 
     pub fn stop_sound(&mut self, instance: SoundInstanceHandle) {
