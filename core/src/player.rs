@@ -4849,7 +4849,8 @@ impl Player {
                 std::mem::replace(context.timers, crate::timer::Timers::new(timer_clock));
             *context.restore_timers_backup = Some(previous_timers);
             debug_assert!(context.restore_avm2_registry_backup.is_none());
-            *context.restore_avm2_registry_backup = Some(context.avm2.registry_backup());
+            *context.restore_avm2_registry_backup =
+                Some(context.avm2.registry_backup(context.gc_context));
             let result = (|| {
                 let _restored_domains = if archive.avm2_domains.is_empty() {
                     Vec::new()
@@ -5530,7 +5531,9 @@ impl Player {
                     *context.timers = previous_timers;
                 }
                 if let Some(previous_registry) = context.restore_avm2_registry_backup.take() {
-                    context.avm2.restore_registry_backup(previous_registry);
+                    context
+                        .avm2
+                        .restore_registry_backup(context.gc_context, previous_registry);
                 }
             } else {
                 *context.restore_timers_backup = None;
@@ -14191,15 +14194,23 @@ mod player_state_tests {
                 .and_then(DisplayObject::as_movie_clip)
                 .is_some_and(|root| root.iter_render_list().next().is_none())
         }));
-        let (domains_before_failure, translation_units_before_failure) = timer_failure_target
-            .mutate_with_update_context(|context| {
-                (
-                    context.avm2.snapshot_domain_registry(context.gc_context),
-                    context
-                        .avm2
-                        .snapshot_translation_unit_registry(context.gc_context),
-                )
-            });
+        let (
+            domains_before_failure,
+            translation_units_before_failure,
+            stage_definitions_before_failure,
+        ) = timer_failure_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                format!("{:?}", context.avm2.stage_domain().get_defined_names()),
+            )
+        });
+        assert!(
+            archive.avm2_translation_units.len() > translation_units_before_failure.len(),
+            "the failing restore should register an archived TranslationUnit"
+        );
         assert!(
             timer_failure_target
                 .restore_runtime_archive(&late_timer_failure_archive, &swf_hash)
@@ -14221,6 +14232,12 @@ mod player_state_tests {
                     .snapshot_translation_unit_registry(context.gc_context)
             }),
             translation_units_before_failure
+        );
+        assert_eq!(
+            timer_failure_target.mutate_with_update_context(|context| {
+                format!("{:?}", context.avm2.stage_domain().get_defined_names())
+            }),
+            stage_definitions_before_failure
         );
 
         let mut weak_keys_archive = archive.clone();

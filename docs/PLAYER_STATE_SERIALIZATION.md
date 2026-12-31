@@ -91,9 +91,9 @@ AudioManager's prior transform and stream-buffer settings. It also clears
 LoadManager entries and pending Loader callbacks created by the failed attempt
 (the target must be cold, so those are attempt-owned), restores the target's
 prior timer scheduler, and reinstates the exact AVM2 domain and TranslationUnit
-registry slots present before the attempt. This does not undo changes inside an
-existing domain or mutations to the display tree; those still need a general
-transaction boundary.
+registry slots present before the attempt. It also restores definition and class
+maps for domains that existed at entry. Display-tree mutations and state outside
+those domain maps still need a general transaction boundary.
 
 Mouse and drag target paths are structurally validated before bootstrap and
 resolve only after the saved Stage tree is restored. Stage-attached drag

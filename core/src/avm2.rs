@@ -213,6 +213,7 @@ pub struct Avm2<'gc> {
 pub(crate) struct Avm2RegistryBackup<'gc> {
     domains: Vec<DomainWeak<'gc>>,
     translation_units: Vec<TranslationUnitWeak<'gc>>,
+    domain_states: Vec<crate::avm2::domain::DomainStateBackup<'gc>>,
 }
 
 impl<'gc> Avm2<'gc> {
@@ -463,15 +464,28 @@ impl<'gc> Avm2<'gc> {
     }
 
     /// Preserve stable IDs while a player-state restore mutates the registries.
-    pub(crate) fn registry_backup(&self) -> Avm2RegistryBackup<'gc> {
+    pub(crate) fn registry_backup(&self, mc: &Mutation<'gc>) -> Avm2RegistryBackup<'gc> {
         Avm2RegistryBackup {
             domains: self.domains.clone(),
             translation_units: self.translation_units.clone(),
+            domain_states: self
+                .domains
+                .iter()
+                .filter_map(|domain| domain.upgrade(mc))
+                .map(Domain::state_backup)
+                .collect(),
         }
     }
 
     /// Reinstate the exact registry slots that existed before a failed restore.
-    pub(crate) fn restore_registry_backup(&mut self, backup: Avm2RegistryBackup<'gc>) {
+    pub(crate) fn restore_registry_backup(
+        &mut self,
+        mc: &Mutation<'gc>,
+        backup: Avm2RegistryBackup<'gc>,
+    ) {
+        for domain_state in backup.domain_states {
+            domain_state.restore(mc);
+        }
         self.domains = backup.domains;
         self.translation_units = backup.translation_units;
     }

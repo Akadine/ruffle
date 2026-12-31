@@ -66,12 +66,56 @@ struct DomainDataMut<'gc> {
     children: Vec<DomainWeak<'gc>>,
 }
 
+/// GC-rooted snapshot of the mutable definition tables for one existing domain.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct DomainStateBackup<'gc> {
+    domain: Domain<'gc>,
+    defs: PropertyMap<'gc, Script<'gc>>,
+    classes: PropertyMap<'gc, Class<'gc>>,
+    #[cfg(feature = "egui")]
+    children: Vec<DomainWeak<'gc>>,
+}
+
+impl<'gc> DomainStateBackup<'gc> {
+    pub(crate) fn restore(self, mc: &Mutation<'gc>) {
+        self.domain.restore_state_backup(mc, self);
+    }
+}
+
 const MIN_DOMAIN_MEMORY_LENGTH: usize = 1024;
 
 impl<'gc> Domain<'gc> {
     /// Create a weak handle for the AVM2 domain registry.
     pub(crate) fn downgrade(self) -> DomainWeak<'gc> {
         DomainWeak(Gc::downgrade(self.0))
+    }
+
+    /// Snapshot this domain's mutable definitions before a Player restore.
+    pub(crate) fn state_backup(self) -> DomainStateBackup<'gc> {
+        let data = self.cell();
+        DomainStateBackup {
+            domain: self,
+            defs: data.defs.clone(),
+            classes: data.classes.clone(),
+            #[cfg(feature = "egui")]
+            children: data.children.clone(),
+        }
+    }
+
+    /// Restore definition tables changed during a failed Player restore.
+    pub(crate) fn restore_state_backup(self, mc: &Mutation<'gc>, backup: DomainStateBackup<'gc>) {
+        debug_assert!(std::ptr::eq(
+            Gc::as_ptr(self.0),
+            Gc::as_ptr(backup.domain.0)
+        ));
+        let mut data = self.cell_mut(mc);
+        data.defs = backup.defs;
+        data.classes = backup.classes;
+        #[cfg(feature = "egui")]
+        {
+            data.children = backup.children;
+        }
     }
 
     fn cell(self) -> Ref<'gc, DomainDataMut<'gc>> {
