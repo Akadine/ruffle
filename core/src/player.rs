@@ -14108,6 +14108,176 @@ mod player_state_tests {
         assert!(nested_state_restored);
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_restore_late_failure_reinstates_nested_avm2_class_state() {
+        fn install_class_graph(context: &mut UpdateContext<'_>, marker: i32) -> bool {
+            let Some(root) = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+            else {
+                return false;
+            };
+            let Some(root_object) = root.object2() else {
+                return false;
+            };
+            let class = root_object.base().instance_class();
+            let Some(class_object) = class.class_object() else {
+                return false;
+            };
+            let Some(peer_class_object) = root
+                .iter_render_list()
+                .find_map(|child| child.as_avm2_button())
+                .and_then(|button| button.object2())
+                .and_then(|object| object.base().instance_class().class_object())
+            else {
+                return false;
+            };
+            if class.abc_class_index().is_none()
+                || root
+                    .iter_render_list()
+                    .find_map(|child| child.as_avm2_button())
+                    .and_then(|button| button.object2())
+                    .is_none_or(|object| object.base().instance_class().abc_class_index().is_none())
+            {
+                return false;
+            }
+
+            let Some(global) = context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context)
+                .into_iter()
+                .filter(|unit| unit.live)
+                .filter_map(|unit| {
+                    context
+                        .avm2
+                        .translation_unit_by_id(context.gc_context, unit.id)
+                })
+                .flat_map(|unit| {
+                    (0..unit.abc().scripts.len()).filter_map(move |index| unit.get_script(index))
+                })
+                .find(|script| !script.domain().is_playerglobals_domain(&context.avm2))
+                .and_then(|script| match script.global_object_for_snapshot() {
+                    crate::avm2::Object::ScriptObject(global) => Some(global),
+                    _ => None,
+                })
+            else {
+                return false;
+            };
+
+            let mc = context.gc_context;
+            class_object.set_dynamic_property(
+                AvmString::new_utf8(mc, "rollbackPeer"),
+                crate::avm2::Value::Object(peer_class_object.into()),
+                mc,
+            );
+            peer_class_object.set_dynamic_property(
+                AvmString::new_utf8(mc, "nestedRollbackMarker"),
+                crate::avm2::Value::Integer(marker),
+                mc,
+            );
+            global.set_dynamic_property(
+                AvmString::new_utf8(mc, "rollbackClassRoot"),
+                crate::avm2::Value::Object(class_object.into()),
+                mc,
+            );
+            true
+        }
+
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/simplebutton_symbolclass/test.swf");
+        let swf_hash = "e".repeat(64);
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        assert!(source.mutate_with_update_context(|context| install_class_graph(context, 344)));
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert!(
+            archive
+                .nodes
+                .iter()
+                .filter(|node| { node.type_tag == "ruffle.avm2.class_object.v1" })
+                .count()
+                >= 2
+        );
+        drop(source);
+
+        let mut malformed_json = serde_json::to_value(&archive).unwrap();
+        malformed_json["drag_object"] = serde_json::json!({
+            "target": {
+                "anchor": "stage",
+                "segments": [{
+                    "depth": 1234,
+                    "name": null,
+                    "kind": "movie_clip",
+                }],
+            },
+            "target_node_id": null,
+            "detached_root_state": null,
+            "last_mouse_position_twips": [0, 0],
+            "lock_center": false,
+            "constraint_twips": [0, 0, 0, 0],
+        });
+        let late_failure_archive =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&malformed_json).unwrap())
+                .expect("the missing drag target should fail after class graph restore");
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.set_is_playing(true);
+        target.run_frame();
+        target.set_is_playing(false);
+        assert!(target.mutate_with_update_context(|context| install_class_graph(context, 877)));
+        assert!(
+            target
+                .restore_runtime_archive(&late_failure_archive, &swf_hash)
+                .is_err()
+        );
+        let nested_marker_restored = target.mutate_with_update_context(|context| {
+            let Some(root) = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+            else {
+                return false;
+            };
+            let Some(root_object) = root.object2() else {
+                return false;
+            };
+            let Some(peer_class_object) = root
+                .iter_render_list()
+                .find_map(|child| child.as_avm2_button())
+                .and_then(|button| button.object2())
+                .and_then(|object| object.base().instance_class().class_object())
+            else {
+                return false;
+            };
+            matches!(
+                peer_class_object.get_dynamic_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "nestedRollbackMarker",
+                )),
+                Some(crate::avm2::Value::Integer(877))
+            )
+        });
+        assert!(
+            nested_marker_restored,
+            "late failure must restore nested target ClassObject state"
+        );
+    }
+
     #[test]
     fn full_runtime_archive_cold_restores_avm1_and_avm2_script_globals() {
         fn archived_marker_is_present(context: &mut UpdateContext<'_>) -> bool {
