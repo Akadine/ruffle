@@ -30,6 +30,27 @@ impl<'gc> FileReferenceObject<'gc> {
         self.0.post_data.get()
     }
 
+    pub(crate) fn snapshot_state(self) -> FileReferenceRestoreState<'gc> {
+        FileReferenceRestoreState(self.0.as_ref().clone())
+    }
+
+    pub(crate) fn restore_state(
+        self,
+        mc: &gc_arena::Mutation<'gc>,
+        state: FileReferenceRestoreState<'gc>,
+    ) {
+        let write = Gc::write(mc, self.0);
+        self.0.is_initialised.set(state.0.is_initialised.get());
+        unlock!(write, FileReferenceData, creation_date).set(state.0.creation_date.get());
+        unlock!(write, FileReferenceData, creator).set(state.0.creator.get());
+        unlock!(write, FileReferenceData, modification_date).set(state.0.modification_date.get());
+        unlock!(write, FileReferenceData, name).set(state.0.name.get());
+        unlock!(write, FileReferenceData, post_data).set(state.0.post_data.get());
+        self.0.size.set(state.0.size.get());
+        unlock!(write, FileReferenceData, file_type).set(state.0.file_type.get());
+        *self.0.data.borrow_mut() = state.0.data.into_inner();
+    }
+
     pub fn init_from_file_selection(
         self,
         activation: &mut Activation<'_, 'gc>,
@@ -87,6 +108,10 @@ pub struct FileReferenceData<'gc> {
     /// We track this here so that it can be referenced in FileReference.upload
     data: RefCell<Vec<u8>>,
 }
+
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct FileReferenceRestoreState<'gc>(FileReferenceData<'gc>);
 
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "name" => property(name; DONT_ENUM);

@@ -14297,6 +14297,13 @@ mod player_state_tests {
                 mc,
                 crate::avm1::NativeObject::XmlSocket(xml_socket),
             ));
+            let avm1_file_reference_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let file_reference = crate::avm1::globals::file_reference::FileReferenceObject::new(mc);
+            assert!(avm1_file_reference_object.set_native(
+                mc,
+                crate::avm1::NativeObject::FileReference(file_reference),
+            ));
 
             let avm1_bitmap_data_object =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
@@ -14455,6 +14462,7 @@ mod player_state_tests {
                 avm1_drop_shadow_filter_object,
                 avm1_convolution_filter_object,
                 avm1_xml_socket_object,
+                avm1_file_reference_object,
                 avm1_bitmap_data_object,
                 avm1_displacement_filter_object,
                 avm1_style_sheet,
@@ -14773,6 +14781,14 @@ mod player_state_tests {
             .expect("AVM1 ConvolutionFilter matrix setter should succeed");
             xml_socket.set_timeout(4321);
             xml_socket.read_buffer().extend([0x11, 0x22, 0x33]);
+            crate::avm1::globals::file_reference::set_post_data(
+                &mut avm1_activation,
+                avm1_file_reference_object,
+                &[crate::avm1::Value::String(crate::string::AvmString::new_utf8(
+                    mc, "mutated-post-data",
+                ))],
+            )
+            .expect("AVM1 FileReference postData setter should succeed");
             let changed_map_point = crate::avm1::Object::new(
                 avm1_activation.strings(),
                 None::<crate::avm1::Value<'_>>,
@@ -14938,6 +14954,7 @@ mod player_state_tests {
                 && convolution_filter.filter() == convolution_filter_baseline
                 && xml_socket.timeout() == xml_socket_timeout_baseline
                 && xml_socket.read_buffer().is_empty()
+                && file_reference.post_data().is_none()
                 && !avm1_bitmap_data.disposed()
                 && avm1_bitmap_data.width() == 2
                 && avm1_bitmap_data.height() == 1
