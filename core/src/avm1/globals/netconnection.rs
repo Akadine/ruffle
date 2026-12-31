@@ -29,6 +29,23 @@ struct NetConnectionData {
 pub struct NetConnection<'gc>(Gc<'gc, NetConnectionData>);
 
 impl<'gc> NetConnection<'gc> {
+    pub(crate) fn new(gc_context: &gc_arena::Mutation<'gc>) -> Self {
+        Self(Gc::new(
+            gc_context,
+            NetConnectionData {
+                handle: Cell::new(None),
+            },
+        ))
+    }
+
+    pub(crate) fn snapshot_state(self) -> NetConnectionRestoreState {
+        NetConnectionRestoreState(self.handle())
+    }
+
+    pub(crate) fn restore_state(self, state: NetConnectionRestoreState) {
+        self.0.handle.set(state.0);
+    }
+
     pub fn handle(self) -> Option<NetConnectionHandle> {
         self.0.handle.get()
     }
@@ -151,17 +168,16 @@ impl<'gc> NetConnection<'gc> {
     }
 }
 
+#[derive(Copy, Clone, Collect)]
+#[collect(require_static)]
+pub(crate) struct NetConnectionRestoreState(Option<NetConnectionHandle>);
+
 pub fn constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let net_connection = NetConnection(Gc::new(
-        activation.gc(),
-        NetConnectionData {
-            handle: Cell::new(None),
-        },
-    ));
+    let net_connection = NetConnection::new(activation.gc());
 
     this.set_native(activation.gc(), NativeObject::NetConnection(net_connection));
     Ok(Value::Undefined)

@@ -14304,6 +14304,16 @@ mod player_state_tests {
                 mc,
                 crate::avm1::NativeObject::FileReference(file_reference),
             ));
+            let avm1_net_connection_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let net_connection = crate::avm1::globals::netconnection::NetConnection::new(mc);
+            let net_connection_handle =
+                <crate::net_connection::NetConnectionHandle as slotmap::Key>::null();
+            net_connection.set_handle(Some(net_connection_handle));
+            assert!(avm1_net_connection_object.set_native(
+                mc,
+                crate::avm1::NativeObject::NetConnection(net_connection),
+            ));
 
             let avm1_bitmap_data_object =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
@@ -14463,6 +14473,7 @@ mod player_state_tests {
                 avm1_convolution_filter_object,
                 avm1_xml_socket_object,
                 avm1_file_reference_object,
+                avm1_net_connection_object,
                 avm1_bitmap_data_object,
                 avm1_displacement_filter_object,
                 avm1_style_sheet,
@@ -14789,6 +14800,7 @@ mod player_state_tests {
                 ))],
             )
             .expect("AVM1 FileReference postData setter should succeed");
+            net_connection.set_handle(None);
             let changed_map_point = crate::avm1::Object::new(
                 avm1_activation.strings(),
                 None::<crate::avm1::Value<'_>>,
@@ -14955,6 +14967,7 @@ mod player_state_tests {
                 && xml_socket.timeout() == xml_socket_timeout_baseline
                 && xml_socket.read_buffer().is_empty()
                 && file_reference.post_data().is_none()
+                && net_connection.handle() == Some(net_connection_handle)
                 && !avm1_bitmap_data.disposed()
                 && avm1_bitmap_data.width() == 2
                 && avm1_bitmap_data.height() == 1

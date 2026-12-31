@@ -14,6 +14,7 @@ use crate::avm1::globals::drop_shadow_filter::{DropShadowFilter, DropShadowFilte
 use crate::avm1::globals::file_reference::{FileReferenceObject, FileReferenceRestoreState};
 use crate::avm1::globals::glow_filter::GlowFilter;
 use crate::avm1::globals::gradient_filter::{GradientFilter, GradientFilterRestoreState};
+use crate::avm1::globals::netconnection::{NetConnection, NetConnectionRestoreState};
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
 use crate::avm1::globals::xml::XmlRestoreBackup;
@@ -223,6 +224,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     xml_node_payload: Vec<XmlNodeRestoreBackup<'gc>>,
     xml_socket_payload: Option<(XmlSocket<'gc>, XmlSocketRestoreState)>,
     file_reference_payload: Option<(FileReferenceObject<'gc>, FileReferenceRestoreState<'gc>)>,
+    net_connection_payload: Option<(NetConnection<'gc>, NetConnectionRestoreState)>,
     properties: PropertyMap<'gc, Property<'gc>>,
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
@@ -380,6 +382,12 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     }
                     _ => None,
                 },
+                net_connection_payload: match native {
+                    NativeObject::NetConnection(net_connection) => {
+                        Some((net_connection, net_connection.snapshot_state()))
+                    }
+                    _ => None,
+                },
                 properties: data.properties.clone(),
                 interfaces: data.interfaces.clone(),
                 watchers: data.watchers.clone(),
@@ -455,6 +463,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         }
         if let Some((file_reference, state)) = self.file_reference_payload {
             file_reference.restore_state(mc, state);
+        }
+        if let Some((net_connection, state)) = self.net_connection_payload {
+            net_connection.restore_state(state);
         }
         for node in self.xml_node_payload {
             node.restore(mc);
