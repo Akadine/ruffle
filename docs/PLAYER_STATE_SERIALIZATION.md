@@ -79,8 +79,9 @@ Archive validation checks detached AVM2 MovieClip child paths and detached
 AVM1 Button/EditText tree paths against saved records before bootstrap, so a
 stale target path is rejected before runtime mutation. Other failures discovered
 after graph reconstruction still need a transactional rollback boundary.
-The host popup is recreated by the Desktop UI; detached callback targets and
-unsupported callback graphs fail closed. AVM1 `loadSound()` external
+Context-menu AVM1/AVM2 callback node families are also checked before graph
+reconstruction. The host popup is recreated by the Desktop UI; detached callback
+targets and unsupported callback graphs fail closed. AVM1 `loadSound()` external
 sources/streaming, timeline substreams, looped or enveloped sounds remain
 fail-closed.
 

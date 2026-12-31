@@ -1856,6 +1856,7 @@ impl PlayerStateArchive {
         }
         if self.current_context_menu.as_ref().is_some_and(|menu| {
             !menu.is_valid()
+                || !menu.has_valid_node_types(&self.nodes)
                 || menu.root_node_ids().iter().any(|node_id| {
                     !self.nodes.iter().any(|node| node.id == *node_id)
                         || !self.root_nodes.contains(node_id)

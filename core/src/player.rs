@@ -15850,10 +15850,42 @@ mod player_state_tests {
             context.mouse_data.pressed = Some(interactive);
             context.mouse_data.right_pressed = Some(interactive);
             context.mouse_data.middle_pressed = Some(interactive);
+            let mut menu = crate::context_menu::ContextMenuState::new();
+            menu.push(
+                crate::context_menu::ContextMenuItem {
+                    enabled: true,
+                    separator_before: false,
+                    checked: false,
+                    caption: "detached target".to_owned(),
+                },
+                crate::context_menu::ContextMenuCallback::Avm2 {
+                    item: crate::avm2::Object::StageObject(
+                        target
+                            .object2()
+                            .expect("detached MovieClip should have an AVM2 object"),
+                    ),
+                },
+            );
+            *context.current_context_menu = Some(menu);
         });
 
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         let archive_json = serde_json::to_value(&archive).unwrap();
+        let menu_callback = &archive_json["current_context_menu"]["callbacks"][0];
+        let menu_item_node = menu_callback["Avm2"]["item_node"]
+            .as_u64()
+            .expect("custom menu item should be graph-rooted");
+        let mut mismatched_menu_callback = archive_json.clone();
+        mismatched_menu_callback["current_context_menu"]["callbacks"][0] = serde_json::json!({"Avm1": {
+            "item_node": menu_item_node,
+            "callback_node": menu_item_node,
+        }});
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&mismatched_menu_callback).unwrap())
+                .is_err()
+        );
+        let malformed_menu_archive: PlayerStateArchive =
+            serde_json::from_value(mismatched_menu_callback).unwrap();
         assert_eq!(
             archive_json["mouse_data"]["hovered"]["anchor"],
             "detached_root"
@@ -15886,6 +15918,52 @@ mod player_state_tests {
         );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
+
+        let malformed_player = make_player();
+        let mut malformed_target = malformed_player.lock().unwrap();
+        while !malformed_target.preload(&mut ExecutionLimit::none()) {}
+        let before_malformed_menu_restore =
+            malformed_target.mutate_with_update_context(|context| {
+                (
+                    context.avm2.snapshot_domain_registry(context.gc_context),
+                    context
+                        .avm2
+                        .snapshot_translation_unit_registry(context.gc_context),
+                    context.load_manager.loader_handles(),
+                    context.post_frame_callbacks.len(),
+                    context.current_context_menu.is_some(),
+                    context
+                        .stage
+                        .root_clip()
+                        .and_then(DisplayObject::as_movie_clip)
+                        .unwrap()
+                        .current_frame(),
+                )
+            });
+        assert!(
+            malformed_target
+                .restore_runtime_archive(&malformed_menu_archive, &swf_hash)
+                .is_err()
+        );
+        let after_malformed_menu_restore = malformed_target.mutate_with_update_context(|context| {
+            (
+                context.avm2.snapshot_domain_registry(context.gc_context),
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context),
+                context.load_manager.loader_handles(),
+                context.post_frame_callbacks.len(),
+                context.current_context_menu.is_some(),
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .unwrap()
+                    .current_frame(),
+            )
+        });
+        assert_eq!(after_malformed_menu_restore, before_malformed_menu_restore);
+        drop(malformed_target);
 
         let restored_player = make_player();
         let mut restored = restored_player.lock().unwrap();

@@ -14,6 +14,7 @@ use crate::i18n::core_text;
 use crate::player_state::{
     DisplayObjectPathAnchor, DisplayObjectPathKind, DisplayObjectPathSnapshot, NodeId,
     PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError, RestoredPlayerGraph,
+    RuntimeNodeRecord,
 };
 use gc_arena::Collect;
 use ruffle_render::quality::StageQuality;
@@ -359,6 +360,25 @@ impl ContextMenuStateSnapshot {
                 _ => Vec::new(),
             })
             .collect()
+    }
+
+    /// Verify callback graph roots can be reconstructed as the archived AVM
+    /// object family before Player restore begins mutating its runtime.
+    pub(crate) fn has_valid_node_types(&self, nodes: &[RuntimeNodeRecord]) -> bool {
+        let is_type = |id: NodeId, prefix: &str| {
+            nodes
+                .iter()
+                .find(|node| node.id == id)
+                .is_some_and(|node| node.type_tag.starts_with(prefix))
+        };
+        self.callbacks.iter().all(|callback| match callback {
+            ContextMenuCallbackSnapshot::Avm1 {
+                item_node,
+                callback_node,
+            } => is_type(*item_node, "avm1.") && is_type(*callback_node, "avm1."),
+            ContextMenuCallbackSnapshot::Avm2 { item_node } => is_type(*item_node, "ruffle.avm2."),
+            _ => true,
+        })
     }
 
     /// Recreate callbacks after the archived runtime graph and Stage are restored.

@@ -148,9 +148,10 @@ detached AVM1/AVM2 drag targets through graph-root IDs, preserving the target
 object alongside pointer and constraint state. Schema 55 preserves detached
 root transforms and visibility. Schema 56 graph-roots detached MouseData hover
 and press targets and rejects inconsistent detached AVM2 MovieClip and AVM1
-Button/EditText paths during archive validation, before Player mutation. Cold restore structurally
-validates mouse/drag paths before bootstrap and resolves them only
-after rebuilding the saved display tree. A full-Player cold-restore regression
+Button/EditText paths and wrong AVM1/AVM2 context-menu callback node families
+during archive validation, before Player mutation. Cold restore structurally
+validates mouse/drag paths before bootstrap and resolves them only after
+rebuilding the saved display tree. A full-Player cold-restore regression
 roots a live button from an application Script global.
 
 ## Checkpoint code and debug scalars
