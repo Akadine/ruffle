@@ -22,6 +22,7 @@ RECOVER_*.fla
 
 # Local debug artifacts
 /debug-tmp/
+/docs/PULL_REQUEST_SAVE_STATES.md
 
 # Optional contributor-local agent instructions and configuration
 /.agents/
