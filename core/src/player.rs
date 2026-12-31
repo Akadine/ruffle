@@ -2647,12 +2647,20 @@ impl Player {
                 graph.add_root(node);
                 sound_object_nodes.insert(instance, node);
             }
+            let active_avm1_sounds = context.audio_manager.active_avm1_sound_objects();
+            let mut avm1_sound_nodes = std::collections::HashMap::new();
+            for (instance, sound_object) in active_avm1_sounds {
+                let node = sound_object.snapshot_node(context.gc_context, &mut graph)?;
+                graph.add_root(node);
+                avm1_sound_nodes.insert(instance, node);
+            }
             let active_sounds = context
                 .audio_manager
                 .snapshot_active_event_sounds_with_channels(
                     context.audio,
                     &channel_nodes,
                     &sound_object_nodes,
+                    &avm1_sound_nodes,
                 )
                 .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
             let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
@@ -2747,12 +2755,8 @@ impl Player {
             }
             avm1_runtime.refresh_native_callable_aliases(&graph)?;
             graph.set_avm1_runtime(avm1_runtime);
-            let mut archive = graph.finish()?;
-            archive.avm1_shared_objects = avm1_shared_objects;
-            archive.avm2_shared_objects = avm2_shared_object_records;
-            archive.avm2_orphan_roots = avm2_orphan_roots;
             let global_transform = context.audio_manager.global_sound_transform();
-            archive.audio_manager = Some(AudioManagerSnapshot {
+            graph.set_audio_manager(AudioManagerSnapshot {
                 global_transform: SoundTransformSnapshot {
                     volume: global_transform.volume,
                     left_to_left: global_transform.left_to_left,
@@ -2763,6 +2767,10 @@ impl Player {
                 stream_buffer_time: context.audio_manager.stream_buffer_time(),
                 active_sounds,
             });
+            let mut archive = graph.finish()?;
+            archive.avm1_shared_objects = avm1_shared_objects;
+            archive.avm2_shared_objects = avm2_shared_object_records;
+            archive.avm2_orphan_roots = avm2_orphan_roots;
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
             let mouse_data = crate::player_state::MouseDataSnapshot::capture(context.mouse_data);
@@ -2797,6 +2805,7 @@ impl Player {
             archive.avm2_translation_units = context
                 .avm2
                 .snapshot_translation_unit_registry(context.gc_context);
+            archive.validate()?;
             Ok(archive)
         })
     }
@@ -5205,9 +5214,26 @@ impl Player {
                             &sound_object_handles,
                         )
                         .ok_or_else(|| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
-                    for (sound, (instance, _sound_handle)) in
+                    for (sound, (instance, sound_handle)) in
                         audio_manager.active_sounds.iter().zip(restored_instances)
                     {
+                        if let Some(avm1_sound_node) = sound.avm1_sound_node {
+                            let avm1_object = crate::avm1::Object::from_snapshot_node(
+                                &graph,
+                                avm1_sound_node,
+                            )?;
+                            let crate::avm1::NativeObject::Sound(avm1_sound) =
+                                avm1_object.native()
+                            else {
+                                return Err(
+                                    PlayerStateRestoreError::InvalidNodeData.into(),
+                                );
+                            };
+                            avm1_sound.restore_active_handles(sound_handle, instance);
+                            context
+                                .audio_manager
+                                .attach_avm1_sound_object(instance, avm1_object);
+                        }
                         if let Some(channel_node) = sound.sound_channel_node {
                             let crate::avm2::Object::SoundChannelObject(channel) =
                                 crate::avm2::player_state::restore_object_root(
@@ -6024,6 +6050,7 @@ mod player_state_tests {
                     context.audio,
                     &channel_nodes,
                     &sound_object_nodes,
+                    &std::collections::HashMap::new(),
                 )
                 .unwrap()
         });
@@ -6066,6 +6093,155 @@ mod player_state_tests {
                 right_to_right: 72,
             }
         );
+    }
+
+    #[cfg(all(feature = "audio", feature = "serde"))]
+    #[test]
+    fn full_runtime_archive_cold_restores_active_avm1_sound_source_and_instance() {
+        let movie = crate::tag_utils::SwfMovieData::empty(10, None);
+        let source_player = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.mutate_with_update_context(|context| {
+            let data = vec![0_u8; 44_100 * 4];
+            let sound_handle = context
+                .audio
+                .register_sound(&crate::backend::audio::swf::Sound {
+                    id: 2,
+                    format: crate::backend::audio::swf::SoundFormat {
+                        compression: crate::backend::audio::swf::AudioCompression::Uncompressed,
+                        sample_rate: 44_100,
+                        is_stereo: true,
+                        is_16_bit: true,
+                    },
+                    num_samples: 44_100,
+                    data: &data,
+                })
+                .unwrap();
+            let sound = crate::avm1::globals::sound::Sound::empty(context.gc_context, None);
+            let avm1_object = crate::avm1::Object::new_without_proto(context.gc_context);
+            assert!(
+                avm1_object
+                    .set_native(context.gc_context, crate::avm1::NativeObject::Sound(sound),)
+            );
+            let _first_instance = context
+                .audio_manager
+                .start_sound(
+                    context.audio,
+                    sound_handle,
+                    &crate::backend::audio::swf::SoundInfo {
+                        event: crate::backend::audio::swf::SoundEvent::Start,
+                        in_sample: Some(0),
+                        out_sample: None,
+                        num_loops: 1,
+                        envelope: None,
+                    },
+                    None,
+                    None,
+                    Some(avm1_object),
+                )
+                .expect("AVM1 event sound should start");
+            let second_instance = context
+                .audio_manager
+                .start_sound(
+                    context.audio,
+                    sound_handle,
+                    &crate::backend::audio::swf::SoundInfo {
+                        event: crate::backend::audio::swf::SoundEvent::Start,
+                        in_sample: Some(0),
+                        out_sample: None,
+                        num_loops: 1,
+                        envelope: None,
+                    },
+                    None,
+                    None,
+                    Some(avm1_object),
+                )
+                .expect("second AVM1 event sound should start");
+            sound.restore_active_handles(sound_handle, second_instance);
+            context.audio.tick();
+        });
+
+        let archive = source.snapshot_runtime_archive(&"c".repeat(64)).unwrap();
+        let saved_sound = archive
+            .audio_manager
+            .as_ref()
+            .and_then(|audio| audio.active_sounds.first())
+            .expect("archive should contain the active AVM1 event sounds");
+        assert_eq!(
+            archive.audio_manager.as_ref().unwrap().active_sounds.len(),
+            2
+        );
+        let sound_node = saved_sound
+            .avm1_sound_node
+            .expect("active AVM1 sound should link its wrapper graph node");
+        assert!(archive.nodes.iter().any(|node| {
+            node.id == sound_node
+                && node.type_tag == "avm1.object.v1"
+                && node.payload["native"] == "sound"
+                && node.payload["native_value"]["has_source"] == true
+                && node.payload["native_value"]["has_instance"] == true
+        }));
+        let archive =
+            crate::player_state::PlayerStateArchive::from_json(&archive.to_json().unwrap())
+                .unwrap();
+        drop(source);
+
+        let restored_player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored
+            .restore_runtime_archive(&archive, &"c".repeat(64))
+            .unwrap();
+        let avm1_source_reconnected = restored.mutate_with_update_context(|context| {
+            let active = context.audio_manager.active_avm1_sound_objects();
+            let Some((_, object)) = active.first().copied() else {
+                return false;
+            };
+            let crate::avm1::NativeObject::Sound(sound) = object.native() else {
+                return false;
+            };
+            sound
+                .sound_instance()
+                .is_some_and(|instance| active.iter().any(|(active, _)| *active == instance))
+                && sound.sound().is_some_and(|handle| {
+                    context.audio_manager.is_sound_playing_with_handle(handle)
+                })
+        });
+        assert!(avm1_source_reconnected);
+        let source_stop_reconnected = restored.mutate_with_update_context(|context| {
+            let active_instances = context
+                .audio_manager
+                .active_avm1_sound_objects()
+                .into_iter()
+                .map(|(instance, _)| instance)
+                .collect::<Vec<_>>();
+            let Some((_, object)) = context
+                .audio_manager
+                .active_avm1_sound_objects()
+                .first()
+                .copied()
+            else {
+                return false;
+            };
+            let crate::avm1::NativeObject::Sound(sound) = object.native() else {
+                return false;
+            };
+            let Some(sound_handle) = sound.sound() else {
+                return false;
+            };
+            context.stop_sounds_with_handle(sound_handle);
+            active_instances
+                .iter()
+                .all(|instance| !context.audio_manager.is_sound_playing(*instance))
+        });
+        assert!(source_stop_reconnected);
     }
 
     #[cfg(all(feature = "audio", feature = "serde"))]

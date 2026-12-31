@@ -560,6 +560,20 @@ impl<'gc> AudioManager<'gc> {
         }
     }
 
+    pub fn attach_avm1_sound_object(
+        &mut self,
+        instance: SoundInstanceHandle,
+        avm1_object: Avm1Object<'gc>,
+    ) {
+        if let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|sound| sound.instance == instance)
+        {
+            sound.avm1_object = Some(avm1_object);
+        }
+    }
+
     pub fn stop_sound(&mut self, audio: &mut dyn AudioBackend, instance: SoundInstanceHandle) {
         if let Some(i) = self
             .sounds
@@ -680,6 +694,14 @@ impl<'gc> AudioManager<'gc> {
             .collect()
     }
 
+    /// Return active AVM1 Sound wrappers and their audio instances.
+    pub fn active_avm1_sound_objects(&self) -> Vec<(SoundInstanceHandle, Avm1Object<'gc>)> {
+        self.sounds
+            .iter()
+            .filter_map(|sound| sound.avm1_object.map(|object| (sound.instance, object)))
+            .collect()
+    }
+
     /// Number of active sound instances associated with AVM2 SoundChannel objects.
     pub fn avm2_sound_channel_count(&self) -> usize {
         self.sounds
@@ -699,6 +721,7 @@ impl<'gc> AudioManager<'gc> {
             audio,
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
         )
     }
 
@@ -709,14 +732,14 @@ impl<'gc> AudioManager<'gc> {
         audio: &dyn AudioBackend,
         channel_nodes: &std::collections::HashMap<SoundInstanceHandle, NodeId>,
         sound_object_nodes: &std::collections::HashMap<SoundInstanceHandle, NodeId>,
+        avm1_sound_nodes: &std::collections::HashMap<SoundInstanceHandle, NodeId>,
     ) -> Option<Vec<ActiveSoundSnapshot>> {
         self.sounds
             .iter()
             .map(|sound| {
                 let sound_handle = sound.sound?;
                 let settings = sound.sound_info.as_ref()?;
-                if sound.avm1_object.is_some()
-                    || sound.stream_start_frame.is_some()
+                if sound.stream_start_frame.is_some()
                     || settings.num_loops != 1
                     || settings.envelope.is_some()
                 {
@@ -729,6 +752,11 @@ impl<'gc> AudioManager<'gc> {
                 };
                 let sound_object_node = if sound.avm2_sound_object.is_some() {
                     Some(*sound_object_nodes.get(&sound.instance)?)
+                } else {
+                    None
+                };
+                let avm1_sound_node = if sound.avm1_object.is_some() {
+                    Some(*avm1_sound_nodes.get(&sound.instance)?)
                 } else {
                     None
                 };
@@ -772,6 +800,7 @@ impl<'gc> AudioManager<'gc> {
                     display_path,
                     sound_channel_node,
                     sound_object_node,
+                    avm1_sound_node,
                 })
             })
             .collect()
@@ -787,6 +816,7 @@ impl<'gc> AudioManager<'gc> {
         sound_object_handles: &std::collections::HashMap<NodeId, SoundHandle>,
     ) -> Option<Vec<(SoundInstanceHandle, SoundHandle)>> {
         let mut restored: Vec<SoundInstance<'gc>> = Vec::with_capacity(snapshots.len());
+        let mut avm1_source_handles = std::collections::HashMap::new();
         for snapshot in snapshots {
             let Some(compression) = swf::AudioCompression::from_u8(snapshot.asset.compression)
             else {
@@ -833,6 +863,19 @@ impl<'gc> AudioManager<'gc> {
                     return None;
                 }
                 sound_handle
+            } else if let Some(node_id) = snapshot.avm1_sound_node {
+                if let Some(sound_handle) = avm1_source_handles.get(&node_id).copied() {
+                    sound_handle
+                } else {
+                    let Ok(Some(sound_handle)) = audio.restore_sound_asset(&asset) else {
+                        for sound in restored {
+                            audio.stop_sound(sound.instance);
+                        }
+                        return None;
+                    };
+                    avm1_source_handles.insert(node_id, sound_handle);
+                    sound_handle
+                }
             } else {
                 let Ok(Some(sound_handle)) = audio.restore_sound_asset(&asset) else {
                     for sound in restored {

@@ -335,7 +335,7 @@ impl<'gc> Object<'gc> {
                     json!({"name":shared_object.borrow().name()}),
                 ),
                 NativeObject::Sound(sound) => {
-                    let (target, position, duration) = sound
+                    let (target, position, duration, has_source, has_instance) = sound
                         .snapshot_wrapper_state()
                         .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
                     (
@@ -349,6 +349,8 @@ impl<'gc> Object<'gc> {
                             }),
                             "position": position,
                             "duration": duration,
+                            "has_source": has_source,
+                            "has_instance": has_instance,
                         }),
                     )
                 }
@@ -1764,7 +1766,17 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     && (payload["native_value"]["duration"].is_null()
                         || payload["native_value"]["duration"]
                             .as_u64()
-                            .is_some_and(|value| u32::try_from(value).is_ok())) =>
+                            .is_some_and(|value| u32::try_from(value).is_ok()))
+                    && (payload["native_value"]["has_source"].is_null()
+                        || payload["native_value"]["has_source"].as_bool().is_some())
+                    && (payload["native_value"]["has_instance"].is_null()
+                        || payload["native_value"]["has_instance"].as_bool().is_some())
+                    && (!payload["native_value"]["has_instance"]
+                        .as_bool()
+                        .unwrap_or(false)
+                        || payload["native_value"]["has_source"]
+                            .as_bool()
+                            .unwrap_or(false)) =>
             {
                 NativeObject::None
             }
@@ -2482,12 +2494,14 @@ mod snapshot_tests {
             let NativeObject::Sound(restored_sound) = restored_sound.0.borrow().native else {
                 panic!("AVM1 Sound should retain its native wrapper");
             };
-            let (target, position, duration) = restored_sound
+            let (target, position, duration, has_source, has_instance) = restored_sound
                 .snapshot_wrapper_state()
                 .expect("empty AVM1 Sound should remain restorable");
             assert_eq!(target.unwrap().to_utf8_lossy(), "_root.owner");
             assert_eq!(position, 1234);
             assert_eq!(duration, Some(4321));
+            assert!(!has_source);
+            assert!(!has_instance);
         });
     }
 }

@@ -74,7 +74,13 @@ directories. These replay files are not runtime save states. Pass Ruffle's file
 back as `--ruffle-route-file` and NSR's matching file as `--route-file` to
 resume a side-by-side route.
 
-Core's current full-runtime archive is schema version 49, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
+Runtime save/load is intentionally exposed only in the Desktop application and
+headless worker. The Web Player has no save-state UI or web-facing API, avoiding
+implicit archive export for remotely hosted SWFs. Do not wire the core archive
+methods into the Web Player; future web support would require a separate product
+decision and must remain disabled by default.
+
+Core's current full-runtime archive is schema version 50, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
 cursor, and wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with typed node
 records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
 Production codecs cover AVM1 `MovieClipReference`, values, plain script objects/Array markers, `SuperObject` (`this`
@@ -123,10 +129,11 @@ wrappers, preserving properties, slots, prototype edges, and identity while
 reconnecting the restored channel to its resumed event sound. Schema 48 adds
 loaded AVM2 Sound object roots with source-asset bytes, ID3 identity, and script
 graph state. Active event sounds preserve their shared source SoundHandle with
-the captured Sound object, keeping Sound.stop() identity intact. Schema 49
-preserves empty AVM1 Sound wrapper targets and position/duration state. AVM1
-Sounds with attached/external sources or active instances, timeline streams/
-substreams, looped or enveloped sounds, and unsupported backends remain
+the captured Sound object, keeping Sound.stop() identity intact. Schema 49 preserves empty AVM1 Sound wrapper targets and position/duration
+state. Schema 50 reconnects active AVM1 Sound wrappers and multiple active
+single-pass event instances to a shared restored source handle, preserving
+`Sound.stop()` semantics. External `loadSound()` sources/streaming, timeline
+streams/substreams, looped or enveloped sounds, and unsupported backends remain
 fail-closed. Unsupported button subclasses and state-child node kinds also
 remain fail-closed; supported state roots retain nested display graphs,
 including shape children inside MovieClips. Cold restore

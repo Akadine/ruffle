@@ -403,7 +403,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 49;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 50;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -665,6 +665,9 @@ pub struct ActiveSoundSnapshot {
     /// Graph identity for the loaded AVM2 Sound source wrapper, when present.
     #[cfg_attr(feature = "serde", serde(default))]
     pub sound_object_node: Option<NodeId>,
+    /// Graph identity for the AVM1 Sound wrapper associated with this instance.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avm1_sound_node: Option<NodeId>,
 }
 
 impl ActiveSoundSnapshot {
@@ -1177,6 +1180,7 @@ impl PlayerStateArchive {
                     | 46
                     | 47
                     | 48
+                    | 49
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1243,9 +1247,52 @@ impl PlayerStateArchive {
                                             != sound.asset.skip_sample_frames
                                 })
                     })
+                    || sound.avm1_sound_node.is_some_and(|node_id| {
+                        !self.root_nodes.contains(&node_id)
+                            || !self.nodes.iter().any(|node| {
+                                node.id == node_id
+                                    && node.type_tag == "avm1.object.v1"
+                                    && node.payload["native"] == "sound"
+                                    && node.payload["native_value"]["has_source"]
+                                        .as_bool()
+                                        .unwrap_or(false)
+                                    && node.payload["native_value"]["has_instance"]
+                                        .as_bool()
+                                        .unwrap_or(false)
+                            })
+                    })
             })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        for node in self
+            .nodes
+            .iter()
+            .filter(|node| node.type_tag == "avm1.object.v1" && node.payload["native"] == "sound")
+        {
+            let has_source = node.payload["native_value"]["has_source"]
+                .as_bool()
+                .unwrap_or(false);
+            let has_instance = node.payload["native_value"]["has_instance"]
+                .as_bool()
+                .unwrap_or(false);
+            if has_source || has_instance {
+                let Some(audio) = &self.audio_manager else {
+                    return Err(PlayerStateArchiveError::InvalidArchive);
+                };
+                let linked_sounds = audio
+                    .active_sounds
+                    .iter()
+                    .filter(|sound| sound.avm1_sound_node == Some(node.id))
+                    .collect::<Vec<_>>();
+                if linked_sounds.is_empty()
+                    || linked_sounds
+                        .iter()
+                        .any(|sound| sound.asset != linked_sounds[0].asset)
+                {
+                    return Err(PlayerStateArchiveError::InvalidArchive);
+                }
+            }
         }
         let mut shared_object_keys = std::collections::HashSet::new();
         if self.avm1_shared_objects.iter().any(|shared_object| {
@@ -1685,6 +1732,11 @@ impl PlayerStateGraphBuilder {
     /// Attach AVM1 interpreter state captured during this same graph traversal.
     pub fn set_avm1_runtime(&mut self, snapshot: Avm1RuntimeSnapshot) {
         self.archive.avm1_runtime = Some(snapshot);
+    }
+
+    /// Attach audio manager state before final graph validation.
+    pub fn set_audio_manager(&mut self, snapshot: AudioManagerSnapshot) {
+        self.archive.audio_manager = Some(snapshot);
     }
 
     /// Add parsed dynamic SWF data to this archive and return its stable ID.
