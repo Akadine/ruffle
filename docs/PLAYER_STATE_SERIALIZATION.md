@@ -92,8 +92,13 @@ LoadManager entries and pending Loader callbacks created by the failed attempt
 (the target must be cold, so those are attempt-owned), restores the target's
 prior timer scheduler, and reinstates the exact AVM2 domain and TranslationUnit
 registry slots present before the attempt. It also restores definition and class
-maps for domains that existed at entry. Display-tree mutations and state outside
-those domain maps still need a general transaction boundary.
+maps for domains that existed at entry. Existing display containers are retained
+as GC-rooted child-list snapshots; on failure their children and parent links are
+restored, along with MovieClip frame, tag cursor, and play state. A late unresolved
+drag-target regression verifies the loaded display tree is removed while keeping
+the target root identity. This does not restore arbitrary mutations to existing
+display-object internals or other script/runtime state, which still need a general
+transaction boundary.
 
 Mouse and drag target paths are structurally validated before bootstrap and
 resolve only after the saved Stage tree is restored. Stage-attached drag

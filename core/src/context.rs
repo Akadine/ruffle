@@ -190,6 +190,10 @@ pub struct UpdateContext<'gc> {
     /// AVM2 stable registry IDs held across a full-player restore attempt.
     pub(crate) restore_avm2_registry_backup: &'gc mut Option<crate::avm2::Avm2RegistryBackup<'gc>>,
 
+    /// Existing display containers retained while a full-player restore is staged.
+    pub(crate) restore_display_tree_backup:
+        &'gc mut Option<crate::player::DisplayTreeRestoreBackup<'gc>>,
+
     pub current_context_menu: &'gc mut Option<ContextMenuState<'gc>>,
 
     /// The AVM1 global state.

@@ -159,7 +159,9 @@ during that restore, restore the target AudioManager settings, and clear
 LoadManager entries and pending Loader callbacks created by the failed attempt,
 and restore the target's previous timer scheduler, AVM2 domain/TranslationUnit
 registry slots, and definition/class maps of domains that existed at entry.
-Display-tree mutations and state outside those domain maps still need rollback.
+GC-rooted display-container checkpoints now restore the original child lists,
+parent links, and MovieClip frame/tag/play cursors after a late failure. Script
+state and arbitrary mutations to existing display objects still need rollback.
 
 ## Checkpoint code and debug scalars
 

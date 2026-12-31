@@ -14,7 +14,7 @@ use crate::display_object::{Depth, DisplayObject, TDisplayObject, TInteractiveOb
 use crate::focus_tracker::TabOrder;
 use crate::string::WStr;
 use crate::tag_utils::SwfMovieData;
-use gc_arena::{Collect, Mutation};
+use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
 use ruffle_render::commands::CommandHandler;
 use std::cell::{Ref, RefMut};
@@ -634,7 +634,78 @@ pub struct ChildContainer<'gc> {
     tab_children: bool,
 }
 
+/// GC-rooted snapshot of a display container's child lists for restore rollback.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct DisplayContainerBackup<'gc> {
+    container: DisplayObjectContainer<'gc>,
+    children: ChildContainer<'gc>,
+    movie_clip_cursor: Option<(MovieClip<'gc>, u16, u64, bool)>,
+}
+
+impl<'gc> DisplayContainerBackup<'gc> {
+    pub(crate) fn capture(container: DisplayObjectContainer<'gc>) -> Self {
+        Self {
+            container,
+            children: container.raw_container().clone(),
+            movie_clip_cursor: match container {
+                DisplayObjectContainer::MovieClip(clip) => Some((
+                    clip,
+                    clip.current_frame(),
+                    clip.tag_stream_position(),
+                    clip.playing(),
+                )),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn children(&self) -> impl Iterator<Item = DisplayObject<'gc>> + '_ {
+        self.children.all_children().into_iter()
+    }
+
+    pub(crate) fn restore(&self, context: &mut UpdateContext<'gc>) {
+        let current = self.container.raw_container().all_children();
+        let saved = self.children.all_children();
+        for child in current {
+            if saved
+                .iter()
+                .all(|saved| !DisplayObject::ptr_eq(*saved, child))
+            {
+                let write = Gc::write(context.gc(), child.base());
+                super::DisplayObjectBase::set_parent_ignoring_orphan_list(write, None);
+            }
+        }
+
+        *self.container.raw_container_mut(context.gc()) = self.children.clone();
+        let parent = self.container.into();
+        for child in saved {
+            let write = Gc::write(context.gc(), child.base());
+            super::DisplayObjectBase::set_parent_ignoring_orphan_list(write, Some(parent));
+        }
+        if let Some((clip, current_frame, tag_stream_position, playing)) = self.movie_clip_cursor {
+            clip.set_current_frame(current_frame);
+            clip.set_tag_stream_position(tag_stream_position);
+            clip.restore_playing_state(playing);
+        }
+        parent.invalidate_cached_bitmap();
+    }
+}
+
 impl<'gc> ChildContainer<'gc> {
+    fn all_children(&self) -> Vec<DisplayObject<'gc>> {
+        let mut children = self.render_list.as_ref().clone();
+        for child in self.depth_list.values() {
+            if children
+                .iter()
+                .all(|existing| !DisplayObject::ptr_eq(*existing, *child))
+            {
+                children.push(*child);
+            }
+        }
+        children
+    }
+
     pub fn new(movie: &SwfMovieData) -> Self {
         Self {
             render_list: Rc::new(Vec::new()),

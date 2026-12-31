@@ -363,6 +363,9 @@ struct GcRootData<'gc> {
     /// Rooted AVM2 registry checkpoint during a transactional restore attempt.
     restore_avm2_registry_backup: Option<crate::avm2::Avm2RegistryBackup<'gc>>,
 
+    /// Existing display tree retained across a transactional restore attempt.
+    restore_display_tree_backup: Option<DisplayTreeRestoreBackup<'gc>>,
+
     current_context_menu: Option<ContextMenuState<'gc>>,
 
     /// External interface for (for example) JavaScript <-> ActionScript interaction
@@ -390,6 +393,34 @@ struct GcRootData<'gc> {
     restore_shells: Vec<Gc<'gc, ()>>,
 
     post_frame_callbacks: Vec<PostFrameCallback<'gc>>,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct DisplayTreeRestoreBackup<'gc> {
+    containers: Vec<crate::display_object::DisplayContainerBackup<'gc>>,
+}
+
+impl<'gc> DisplayTreeRestoreBackup<'gc> {
+    fn capture(stage: Stage<'gc>) -> Self {
+        let mut pending = vec![DisplayObject::Stage(stage)];
+        let mut containers = Vec::new();
+        while let Some(display_object) = pending.pop() {
+            let Some(container) = display_object.as_container() else {
+                continue;
+            };
+            let backup = crate::display_object::DisplayContainerBackup::capture(container);
+            pending.extend(backup.children());
+            containers.push(backup);
+        }
+        Self { containers }
+    }
+
+    fn restore(&self, context: &mut UpdateContext<'gc>) {
+        for container in &self.containers {
+            container.restore(context);
+        }
+    }
 }
 
 #[derive(Collect)]
@@ -513,6 +544,7 @@ impl<'gc> GcRootData<'gc> {
         &mut Timers<'gc>,
         &mut Option<Timers<'gc>>,
         &mut Option<crate::avm2::Avm2RegistryBackup<'gc>>,
+        &mut Option<DisplayTreeRestoreBackup<'gc>>,
         &mut Option<ContextMenuState<'gc>>,
         &mut ExternalInterface<'gc>,
         &mut AudioManager<'gc>,
@@ -542,6 +574,7 @@ impl<'gc> GcRootData<'gc> {
             &mut self.timers,
             &mut self.restore_timers_backup,
             &mut self.restore_avm2_registry_backup,
+            &mut self.restore_display_tree_backup,
             &mut self.current_context_menu,
             &mut self.external_interface,
             &mut self.audio_manager,
@@ -4851,6 +4884,9 @@ impl Player {
             debug_assert!(context.restore_avm2_registry_backup.is_none());
             *context.restore_avm2_registry_backup =
                 Some(context.avm2.registry_backup(context.gc_context));
+            debug_assert!(context.restore_display_tree_backup.is_none());
+            *context.restore_display_tree_backup =
+                Some(DisplayTreeRestoreBackup::capture(context.stage));
             let result = (|| {
                 let _restored_domains = if archive.avm2_domains.is_empty() {
                     Vec::new()
@@ -5510,6 +5546,9 @@ impl Player {
             })();
             restore_shells.clear();
             if result.is_err() {
+                if let Some(display_tree) = context.restore_display_tree_backup.take() {
+                    display_tree.restore(context);
+                }
                 // A later Loader/display restore can fail after event
                 // sounds or timeline streams have already been started. The
                 // cold-Player preflight guarantees no pre-existing instances,
@@ -5538,6 +5577,7 @@ impl Player {
             } else {
                 *context.restore_timers_backup = None;
                 *context.restore_avm2_registry_backup = None;
+                *context.restore_display_tree_backup = None;
             }
             result
         })?;
@@ -5767,6 +5807,7 @@ impl Player {
                 timers,
                 restore_timers_backup,
                 restore_avm2_registry_backup,
+                restore_display_tree_backup,
                 current_context_menu,
                 external_interface,
                 audio_manager,
@@ -5816,6 +5857,7 @@ impl Player {
                 timers,
                 restore_timers_backup,
                 restore_avm2_registry_backup,
+                restore_display_tree_backup,
                 current_context_menu,
                 needs_render: &mut this.needs_render,
                 avm1,
@@ -9723,6 +9765,63 @@ mod player_state_tests {
         assert_eq!(button_record.payload["state"], "over");
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
+
+        let mut late_display_failure_json = serde_json::to_value(&archive).unwrap();
+        late_display_failure_json["drag_object"] = serde_json::json!({
+            "target": {
+                "anchor": "stage",
+                "segments": [{
+                    "depth": 1234,
+                    "name": null,
+                    "kind": "movie_clip",
+                }],
+            },
+            "target_node_id": null,
+            "detached_root_state": null,
+            "last_mouse_position_twips": [0, 0],
+            "lock_center": false,
+            "constraint_twips": [0, 0, 0, 0],
+        });
+        let late_display_failure_archive =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&late_display_failure_json).unwrap())
+                .expect("missing drag target should fail after display-tree restore");
+        let late_failure_player = make_player();
+        let mut late_failure_target = late_failure_player.lock().unwrap();
+        while !late_failure_target.preload(&mut ExecutionLimit::none()) {}
+        let (root_handle, root_frame, root_tag_position, root_playing) = late_failure_target
+            .mutate_with_update_context(|context| {
+                let root = context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .expect("preloaded target should have a root MovieClip");
+                assert_eq!(root.num_children(), 0);
+                (
+                    crate::display_object::MovieClipHandle::stash(context, root),
+                    root.current_frame(),
+                    root.tag_stream_position(),
+                    root.playing(),
+                )
+            });
+        assert!(
+            late_failure_target
+                .restore_runtime_archive(&late_display_failure_archive, &swf_hash)
+                .is_err()
+        );
+        assert!(late_failure_target.mutate_with_update_context(|context| {
+            let root = root_handle.fetch(context);
+            context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .is_some_and(|restored_root| {
+                    std::ptr::eq(restored_root.as_ptr(), root.as_ptr())
+                        && restored_root.num_children() == 0
+                        && restored_root.current_frame() == root_frame
+                        && restored_root.tag_stream_position() == root_tag_position
+                        && restored_root.playing() == root_playing
+                })
+        }));
 
         let restored_player = make_player();
         let mut restored = restored_player.lock().unwrap();
@@ -14585,6 +14684,64 @@ mod player_state_tests {
     }
 
     #[test]
+    fn display_tree_restore_backup_preserves_child_identity_and_movie_clip_cursor() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/array_holes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+
+        let restored = player.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("preloaded movie should have a root clip");
+            let original_child =
+                crate::display_object::MovieClip::new(root.movie(), context.gc_context);
+            root.replace_at_depth(context, original_child.into(), 77);
+            root.set_tag_stream_position(19);
+            root.restore_playing_state(false);
+            let original_frame = root.current_frame();
+            let original_position = root.tag_stream_position();
+            let original_playing = root.playing();
+
+            *context.restore_display_tree_backup =
+                Some(DisplayTreeRestoreBackup::capture(context.stage));
+            let replacement =
+                crate::display_object::MovieClip::new(root.movie(), context.gc_context);
+            root.replace_at_depth(context, replacement.into(), 77);
+            root.set_current_frame(original_frame.wrapping_add(1));
+            root.set_tag_stream_position(original_position + 5);
+            root.restore_playing_state(!original_playing);
+
+            context
+                .restore_display_tree_backup
+                .take()
+                .expect("display backup should stay GC-rooted during mutation")
+                .restore(context);
+
+            (
+                root.child_by_depth(77)
+                    .is_some_and(|child| DisplayObject::ptr_eq(child, original_child.into())),
+                original_child
+                    .parent()
+                    .is_some_and(|parent| DisplayObject::ptr_eq(parent, root.into())),
+                replacement.parent().is_none(),
+                root.current_frame() == original_frame,
+                root.tag_stream_position() == original_position,
+                root.playing() == original_playing,
+            )
+        });
+
+        assert_eq!(restored, (true, true, true, true, true, true));
+    }
+
+    #[test]
     fn avm2_function_archive_cold_restores_method_scope_receiver_and_prototype_cycle() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/function_unbound_this/test.swf");
@@ -16953,6 +17110,7 @@ impl PlayerBuilder {
             timers: Timers::new(timer_clock),
             restore_timers_backup: None,
             restore_avm2_registry_backup: None,
+            restore_display_tree_backup: None,
             unbound_text_fields: Vec::new(),
             stream_manager: StreamManager::new(),
             sockets: Sockets::empty(),

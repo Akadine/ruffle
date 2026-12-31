@@ -47,6 +47,7 @@ mod video;
 
 use crate::avm1::Activation;
 use crate::display_object::bitmap::BitmapWeak;
+pub(crate) use crate::display_object::container::DisplayContainerBackup;
 pub use crate::display_object::container::{
     DisplayObjectContainer, TDisplayObjectContainer, dispatch_added_event_only,
     dispatch_added_to_stage_event_only,
