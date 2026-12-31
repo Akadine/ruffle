@@ -4,10 +4,12 @@ use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
 use crate::avm1::globals::color_transform::ColorTransformObject;
 use crate::avm1::globals::date::Date;
 use crate::avm1::globals::shared_object::SharedObject;
+use crate::avm1::globals::sound::Sound;
 use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
 use crate::avm1::{Avm1ValueSnapshot, ObjectPtr, Value};
+use crate::backend::audio::{SoundHandle, SoundInstanceHandle};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
@@ -156,6 +158,18 @@ struct ObjectData<'gc> {
 /// Checkpoint mutable base state for an AVM1 object reachable from a global root.
 #[derive(Collect)]
 #[collect(no_drop)]
+struct SoundWrapperStateRestoreBackup<'gc> {
+    sound: Sound<'gc>,
+    position: u32,
+    duration: Option<u32>,
+    #[collect(require_static)]
+    source: Option<SoundHandle>,
+    #[collect(require_static)]
+    instance: Option<SoundInstanceHandle>,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
 pub(crate) struct ObjectStateRestoreBackup<'gc> {
     object: Object<'gc>,
     native: NativeObject<'gc>,
@@ -163,6 +177,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     color_transform_payload: Option<(Gc<'gc, ColorTransformObject>, [u64; 8])>,
     text_format_payload: Option<(Gc<'gc, RefCell<TextFormat>>, TextFormat)>,
     shared_object_payload: Option<(Gc<'gc, RefCell<SharedObject>>, SharedObject)>,
+    sound_payload: Option<SoundWrapperStateRestoreBackup<'gc>>,
     properties: PropertyMap<'gc, Property<'gc>>,
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
@@ -220,6 +235,16 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     }
                     _ => None,
                 },
+                sound_payload: match native {
+                    NativeObject::Sound(sound) => Some(SoundWrapperStateRestoreBackup {
+                        sound,
+                        position: sound.position(),
+                        duration: sound.duration(),
+                        source: sound.sound(),
+                        instance: sound.sound_instance(),
+                    }),
+                    _ => None,
+                },
                 properties: data.properties.clone(),
                 interfaces: data.interfaces.clone(),
                 watchers: data.watchers.clone(),
@@ -246,6 +271,14 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         }
         if let Some((shared_object, snapshot)) = self.shared_object_payload {
             *shared_object.as_ref().borrow_mut() = snapshot;
+        }
+        if let Some(sound) = self.sound_payload {
+            sound.sound.restore_wrapper_checkpoint_state(
+                sound.position,
+                sound.duration,
+                sound.source,
+                sound.instance,
+            );
         }
     }
 }

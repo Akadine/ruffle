@@ -14081,11 +14081,19 @@ mod player_state_tests {
                     .set_native(mc, crate::avm1::NativeObject::SharedObject(shared_object),)
             );
 
+            let avm1_sound =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let sound = crate::avm1::globals::sound::Sound::empty(mc, None);
+            sound.set_position(17);
+            sound.set_duration(Some(93));
+            assert!(avm1_sound.set_native(mc, crate::avm1::NativeObject::Sound(sound)));
+
             let avm1_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable([
                 avm1_date,
                 avm1_color_transform,
                 avm1_text_format,
                 avm1_shared_object,
+                avm1_sound,
             ]);
             date_cell.set(crate::avm1::globals::date::Date::from_raw_time(250.0));
             color_transform.restore_snapshot_bits([2.0f64.to_bits(); 8]);
@@ -14094,13 +14102,17 @@ mod player_state_tests {
                 .as_ref()
                 .borrow_mut()
                 .set_name("mutated".to_owned());
+            sound.set_position(55);
+            sound.set_duration(None);
             for object in avm1_backup {
                 object.restore(mc);
             }
             let avm1_restored = date_cell.get().time().to_bits() == 125.0f64.to_bits()
                 && color_transform.snapshot_bits() == color_transform_baseline
                 && text_format.as_ref().borrow().bold.is_none()
-                && shared_object.as_ref().borrow().name() == "baseline";
+                && shared_object.as_ref().borrow().name() == "baseline"
+                && sound.position() == 17
+                && sound.duration() == Some(93);
 
             let script = context
                 .avm2
@@ -14243,7 +14255,7 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn full_runtime_restore_late_failure_reinstates_nested_avm2_class_state() {
+    fn full_runtime_restore_late_failure_reinstates_nested_avm2_intrinsic_aliases() {
         fn install_class_graph(context: &mut UpdateContext<'_>, marker: i32) -> bool {
             let Some(root) = context
                 .stage
@@ -14308,6 +14320,15 @@ mod player_state_tests {
             peer_class_object.set_dynamic_property(
                 AvmString::new_utf8(mc, "nestedRollbackMarker"),
                 crate::avm2::Value::Integer(marker),
+                mc,
+            );
+            let nested_array = crate::avm2::object::ArrayObject::from_iter(
+                context,
+                [crate::avm2::Value::Integer(marker)],
+            );
+            peer_class_object.set_dynamic_property(
+                AvmString::new_utf8(mc, "nestedRollbackArray"),
+                crate::avm2::Value::Object(nested_array.into()),
                 mc,
             );
             global.set_dynamic_property(
@@ -14394,17 +14415,26 @@ mod player_state_tests {
             else {
                 return false;
             };
-            matches!(
+            let marker_restored = matches!(
                 peer_class_object.get_dynamic_property(AvmString::new_utf8(
                     context.gc_context,
                     "nestedRollbackMarker",
                 )),
                 Some(crate::avm2::Value::Integer(877))
-            )
+            );
+            let array_restored = matches!(
+                peer_class_object.get_dynamic_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "nestedRollbackArray",
+                )),
+                Some(crate::avm2::Value::Object(crate::avm2::Object::ArrayObject(array)))
+                    if matches!(array.storage().get(0), Some(crate::avm2::Value::Integer(877)))
+            );
+            marker_restored && array_restored
         });
         assert!(
             nested_marker_restored,
-            "late failure must restore nested target ClassObject state"
+            "late failure must restore nested ClassObject and AVM2 Array state"
         );
     }
 

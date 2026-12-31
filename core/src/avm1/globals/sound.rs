@@ -214,6 +214,20 @@ impl<'gc> Sound<'gc> {
         self.0.sound_instance.set(Some(sound_instance));
     }
 
+    /// Restore the wrapper fields while preserving the Sound object's identity.
+    pub(crate) fn restore_wrapper_checkpoint_state(
+        self,
+        position: u32,
+        duration: Option<u32>,
+        sound: Option<SoundHandle>,
+        sound_instance: Option<SoundInstanceHandle>,
+    ) {
+        self.0.position.set(position);
+        self.0.duration.set(duration);
+        self.0.sound.set(sound);
+        self.0.sound_instance.set(sound_instance);
+    }
+
     pub fn set_sound(
         self,
         activation: &mut Activation<'_, 'gc>,
