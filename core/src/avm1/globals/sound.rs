@@ -178,6 +178,17 @@ impl<'gc> Sound<'gc> {
         self.0.sound.get()
     }
 
+    /// Snapshot state for a Sound wrapper whose source/active audio is handled
+    /// separately by the player audio checkpoint.
+    pub(crate) fn snapshot_wrapper_state(
+        self,
+    ) -> Option<(Option<AvmString<'gc>>, u32, Option<u32>)> {
+        if self.sound().is_some() || self.sound_instance().is_some() || self.external().is_some() {
+            return None;
+        }
+        Some((self.0.target, self.position(), self.duration()))
+    }
+
     pub fn set_sound(
         self,
         activation: &mut Activation<'_, 'gc>,

@@ -5962,6 +5962,18 @@ mod player_state_tests {
             )
             .is_err()
         );
+        let mut schema48_compatible = serde_json::to_value(&archive).unwrap();
+        schema48_compatible["version"] = serde_json::json!(48);
+        schema48_compatible["audio_manager"]["active_sounds"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("sound_object_node");
+        assert!(
+            crate::player_state::PlayerStateArchive::from_json(
+                &serde_json::to_vec(&schema48_compatible).unwrap()
+            )
+            .is_ok()
+        );
         let saved_position = saved_sound.position_ms;
         let mut schema46_compatible = serde_json::to_value(&archive).unwrap();
         schema46_compatible["version"] = serde_json::json!(46);

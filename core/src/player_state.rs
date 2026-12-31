@@ -403,7 +403,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 48;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 49;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1176,6 +1176,7 @@ impl PlayerStateArchive {
                     | 45
                     | 46
                     | 47
+                    | 48
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION

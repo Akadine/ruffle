@@ -334,6 +334,24 @@ impl<'gc> Object<'gc> {
                     None,
                     json!({"name":shared_object.borrow().name()}),
                 ),
+                NativeObject::Sound(sound) => {
+                    let (target, position, duration) = sound
+                        .snapshot_wrapper_state()
+                        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                    (
+                        OBJECT_SNAPSHOT_TYPE_TAG,
+                        "sound",
+                        true,
+                        None,
+                        json!({
+                            "target": target.map(|target| {
+                                SnapshotString::from_wstr(target.as_wstr()).to_json_value()
+                            }),
+                            "position": position,
+                            "duration": duration,
+                        }),
+                    )
+                }
                 NativeObject::MovieClip(clip) => (
                     DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
                     "movie_clip",
@@ -1735,6 +1753,21 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             Some("shared_object") if payload["native_value"]["name"].as_str().is_some() => {
                 NativeObject::None
             }
+            Some("sound")
+                if (payload["native_value"]["target"].is_null()
+                    || SnapshotString::from_json_value(&payload["native_value"]["target"])
+                        .and_then(|value| value.to_wstring())
+                        .is_some())
+                    && payload["native_value"]["position"]
+                        .as_u64()
+                        .is_some_and(|value| u32::try_from(value).is_ok())
+                    && (payload["native_value"]["duration"].is_null()
+                        || payload["native_value"]["duration"]
+                            .as_u64()
+                            .is_some_and(|value| u32::try_from(value).is_ok())) =>
+            {
+                NativeObject::None
+            }
             Some("string")
                 if SnapshotString::from_json_value(&payload["native_value"])
                     .and_then(|value| value.to_wstring())
@@ -1817,6 +1850,31 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     mc,
                     RefCell::new(shared_object),
                 )))
+            }
+            Some("sound") => {
+                let target = if record.payload["native_value"]["target"].is_null() {
+                    None
+                } else {
+                    Some(snapshot_string_from_json(
+                        mc,
+                        &record.payload["native_value"]["target"],
+                    )?)
+                };
+                let position = u32::try_from(
+                    record.payload["native_value"]["position"]
+                        .as_u64()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                )
+                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                let duration = record.payload["native_value"]["duration"]
+                    .as_u64()
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                let sound = crate::avm1::globals::sound::Sound::empty(mc, target);
+                sound.set_position(position);
+                sound.set_duration(duration);
+                Some(NativeObject::Sound(sound))
             }
             _ if record.payload["native_value"].is_null() => None,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
@@ -2342,12 +2400,21 @@ mod snapshot_tests {
                 mc,
                 ColorTransformObject::from_snapshot_bits(color_bits),
             ));
+            let boxed_sound = Object::new_without_proto(mc);
+            let sound = crate::avm1::globals::sound::Sound::empty(
+                mc,
+                Some(AvmString::new_utf8(mc, "_root.owner")),
+            );
+            sound.set_position(1234);
+            sound.set_duration(Some(4321));
+            boxed_sound.0.borrow_mut(mc).native = NativeObject::Sound(sound);
             let objects = [
                 boxed_bool,
                 boxed_number,
                 boxed_string,
                 boxed_date,
                 boxed_color_transform,
+                boxed_sound,
             ];
             let mut writer = PlayerStateGraphBuilder::new(
                 "4".repeat(64),
@@ -2411,6 +2478,16 @@ mod snapshot_tests {
                 restored_color_transform.0.borrow().native,
                 NativeObject::ColorTransform(value) if value.snapshot_bits() == color_bits
             ));
+            let restored_sound = Object::from_snapshot_node(&graph, ids[5]).unwrap();
+            let NativeObject::Sound(restored_sound) = restored_sound.0.borrow().native else {
+                panic!("AVM1 Sound should retain its native wrapper");
+            };
+            let (target, position, duration) = restored_sound
+                .snapshot_wrapper_state()
+                .expect("empty AVM1 Sound should remain restorable");
+            assert_eq!(target.unwrap().to_utf8_lossy(), "_root.owner");
+            assert_eq!(position, 1234);
+            assert_eq!(duration, Some(4321));
         });
     }
 }
