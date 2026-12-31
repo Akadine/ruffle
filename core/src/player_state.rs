@@ -406,7 +406,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 54;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 55;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1012,7 +1012,16 @@ impl MouseDataSnapshot {
     }
 }
 
-/// Active AVM1 drag state bound to a stage-relative display target.
+/// Display-object scalar state not contained in an AVM2 StageObject graph node.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct DetachedDragTargetSnapshot {
+    matrix_bits: [u32; 4],
+    translation_twips: [i32; 2],
+    visible: bool,
+}
+
+/// Active drag state bound to a stage-relative or detached display target.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DragObjectSnapshot {
@@ -1020,6 +1029,9 @@ pub struct DragObjectSnapshot {
     /// Graph root used when the target path is anchored at a detached root.
     #[cfg_attr(feature = "serde", serde(default))]
     target_node_id: Option<NodeId>,
+    /// Root transform/visibility omitted by the standalone AVM2 object codecs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    detached_root_state: Option<DetachedDragTargetSnapshot>,
     last_mouse_position_twips: [i32; 2],
     lock_center: bool,
     constraint_twips: [i32; 4],
@@ -1036,6 +1048,19 @@ impl DragObjectSnapshot {
     ) -> Result<Self, PlayerStateGraphError> {
         let (target, detached_root) =
             crate::loader::snapshot_display_object_path_with_detached_root(display_object);
+        let detached_root_state = detached_root.map(|root| {
+            let matrix = root.base().matrix();
+            DetachedDragTargetSnapshot {
+                matrix_bits: [
+                    matrix.a.to_bits(),
+                    matrix.b.to_bits(),
+                    matrix.c.to_bits(),
+                    matrix.d.to_bits(),
+                ],
+                translation_twips: [matrix.tx.get(), matrix.ty.get()],
+                visible: root.visible(),
+            }
+        });
         let target_node_id = if let Some(detached_root) = detached_root {
             let node_id = if let Some(object) = detached_root.object1() {
                 object.snapshot_node(context.gc_context, graph)?
@@ -1056,6 +1081,7 @@ impl DragObjectSnapshot {
         Ok(Self {
             target,
             target_node_id,
+            detached_root_state,
             last_mouse_position_twips: [last_mouse_position.x.get(), last_mouse_position.y.get()],
             lock_center,
             constraint_twips: [
@@ -1070,9 +1096,18 @@ impl DragObjectSnapshot {
     pub(crate) fn is_valid(&self) -> bool {
         self.target.segments.len() <= 512
             && match self.target.anchor {
-                DisplayObjectPathAnchor::Stage => self.target_node_id.is_none(),
+                DisplayObjectPathAnchor::Stage => {
+                    self.target_node_id.is_none() && self.detached_root_state.is_none()
+                }
                 DisplayObjectPathAnchor::DetachedRoot => {
-                    !self.target.segments.is_empty() && self.target_node_id.is_some()
+                    !self.target.segments.is_empty()
+                        && self.target_node_id.is_some()
+                        && self.detached_root_state.as_ref().is_none_or(|state| {
+                            state
+                                .matrix_bits
+                                .iter()
+                                .all(|bits| f32::from_bits(*bits).is_finite())
+                        })
                 }
             }
             && self.target.segments.iter().all(|segment| {
@@ -1087,7 +1122,7 @@ impl DragObjectSnapshot {
 
     fn resolve_target<'gc>(
         &self,
-        context: &UpdateContext<'gc>,
+        context: &mut UpdateContext<'gc>,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Option<DisplayObject<'gc>> {
         let detached_root = self.target_node_id.and_then(|node_id| {
@@ -1103,6 +1138,28 @@ impl DragObjectSnapshot {
                 .ok()
                 .flatten()
         });
+        if let Some(root) = detached_root {
+            let root_segment = self.target.segments.first()?;
+            root.set_depth(root_segment.depth);
+            if let Some(name) = root_segment
+                .name
+                .as_ref()
+                .and_then(|name| name.to_wstring())
+            {
+                root.set_name(context.gc_context, AvmString::new(context.gc_context, name));
+            }
+            if let Some(state) = &self.detached_root_state {
+                root.set_matrix(ruffle_render::matrix::Matrix {
+                    a: f32::from_bits(state.matrix_bits[0]),
+                    b: f32::from_bits(state.matrix_bits[1]),
+                    c: f32::from_bits(state.matrix_bits[2]),
+                    d: f32::from_bits(state.matrix_bits[3]),
+                    tx: Twips::new(state.translation_twips[0]),
+                    ty: Twips::new(state.translation_twips[1]),
+                });
+                root.set_visible(context, state.visible);
+            }
+        }
         crate::loader::resolve_display_object_path(
             &self.target,
             DisplayObject::Stage(context.stage),
@@ -1301,6 +1358,7 @@ impl PlayerStateArchive {
                     | 51
                     | 52
                     | 53
+                    | 54
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION

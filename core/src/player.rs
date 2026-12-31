@@ -15631,6 +15631,108 @@ mod player_state_tests {
     }
 
     #[test]
+    fn full_runtime_archive_cold_restores_detached_avm2_drag_target() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/statictext_text/test.swf");
+        let swf_hash = "b".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let movie = context
+                .stage
+                .root_clip()
+                .expect("AVM2 fixture should have a root MovieClip")
+                .movie();
+            let target =
+                crate::display_object::Video::new(context.gc_context, movie, 192, 108, None);
+            let stage_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                target.into(),
+                context.avm2.classes().video,
+            );
+            target.restore_avm2_stage_object(stage_object, context.gc_context);
+            target.set_name(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "detachedAvm2DragTarget"),
+            );
+            target.set_depth(4700);
+            target.set_x(swf::Twips::from_pixels(14.0));
+            target.set_y(swf::Twips::from_pixels(25.0));
+            target.set_visible(context, false);
+            *context.drag_object = Some(crate::player::DragObject {
+                display_object: target.into(),
+                last_mouse_position: swf::Point::from_pixels(12.0, 19.0),
+                lock_center: true,
+                constraint: swf::Rectangle {
+                    x_min: swf::Twips::from_pixels(2.0),
+                    y_min: swf::Twips::from_pixels(3.0),
+                    x_max: swf::Twips::from_pixels(42.0),
+                    y_max: swf::Twips::from_pixels(53.0),
+                },
+            });
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let archive_json = serde_json::to_value(&archive).unwrap();
+        assert_eq!(
+            archive_json["drag_object"]["target"]["anchor"],
+            "detached_root"
+        );
+        let target_node_id = archive_json["drag_object"]["target_node_id"]
+            .as_u64()
+            .expect("detached target should have a graph root ID");
+        assert!(archive.nodes.iter().any(|node| {
+            node.id.get() as u64 == target_node_id
+                && node.type_tag == "ruffle.avm2.character_stage_object.v1"
+        }));
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let drag_matches = restored.mutate_with_update_context(|context| {
+            context.drag_object.as_ref().is_some_and(|drag| {
+                drag.display_object.as_video().is_some()
+                    && drag.display_object.parent().is_none()
+                    && drag.display_object.x().to_pixels() == 14.0
+                    && drag.display_object.y().to_pixels() == 25.0
+                    && !drag.display_object.visible()
+                    && drag
+                        .display_object
+                        .name()
+                        .is_some_and(|name| name.as_wstr().to_string() == "detachedAvm2DragTarget")
+                    && drag.last_mouse_position.x.get() == 240
+                    && drag.last_mouse_position.y.get() == 380
+                    && drag.lock_center
+                    && drag.constraint.x_min.get() == 40
+                    && drag.constraint.y_min.get() == 60
+                    && drag.constraint.x_max.get() == 840
+                    && drag.constraint.y_max.get() == 1060
+            })
+        });
+        assert!(drag_matches);
+    }
+
+    #[test]
     fn full_runtime_archive_cold_restores_detached_runtime_edit_text_root() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/textfield_text/test.swf");
