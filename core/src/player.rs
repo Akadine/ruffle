@@ -15807,21 +15807,35 @@ mod player_state_tests {
                 .root_clip()
                 .expect("AVM2 fixture should have a root MovieClip")
                 .movie();
+            let root = crate::display_object::MovieClip::new(movie, context.gc_context);
+            let root_stage_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                root.into(),
+                context.avm2.classes().movieclip,
+            );
+            root.set_object2(context, root_stage_object);
+            root.set_name(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "detachedAvm2MouseRoot"),
+            );
+            root.set_depth(4700);
             let target = crate::display_object::MovieClip::new(movie, context.gc_context);
-            let stage_object = crate::avm2::object::StageObject::for_display_object(
+            let target_stage_object = crate::avm2::object::StageObject::for_display_object(
                 context.gc_context,
                 target.into(),
                 context.avm2.classes().movieclip,
             );
-            target.set_object2(context, stage_object);
+            target.set_object2(context, target_stage_object);
             target.set_name(
                 context.gc_context,
                 AvmString::new_utf8(context.gc_context, "detachedAvm2MouseTarget"),
             );
-            target.set_depth(4800);
+            target.set_depth(3);
             target.set_x(swf::Twips::from_pixels(16.0));
             target.set_y(swf::Twips::from_pixels(26.0));
             target.set_visible(context, false);
+            target.set_parent(context, Some(root.into()));
+            root.replace_at_depth(context, target.into(), 3);
             let interactive = crate::display_object::DisplayObject::from(target)
                 .as_interactive()
                 .expect("MovieClip should be mouse-interactive");
@@ -15850,6 +15864,13 @@ mod player_state_tests {
                 serde_json::json!(target_node_id)
             );
         }
+        let mut missing_mouse_child = archive_json.clone();
+        missing_mouse_child["mouse_data"]["hovered"]["segments"][1]["depth"] =
+            serde_json::json!(i32::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&missing_mouse_child).unwrap())
+                .is_err()
+        );
         let mut missing_mouse_root = archive_json.clone();
         missing_mouse_root["mouse_data"]["hovered_node_id"] = serde_json::json!(u32::MAX);
         assert!(
@@ -15874,7 +15895,11 @@ mod player_state_tests {
             };
             let display = hovered.as_displayobject();
             display.as_movie_clip().is_some()
-                && display.parent().is_none()
+                && display.parent().is_some_and(|parent| {
+                    parent
+                        .name()
+                        .is_some_and(|name| name.as_wstr().to_string() == "detachedAvm2MouseRoot")
+                })
                 && display.x().to_pixels() == 16.0
                 && display.y().to_pixels() == 26.0
                 && !display.visible()

@@ -1091,6 +1091,18 @@ impl MouseDataSnapshot {
         .flatten()
     }
 
+    fn detached_path_targets(&self) -> Vec<(&DisplayObjectPathSnapshot, NodeId)> {
+        [
+            (self.hovered.as_ref(), self.hovered_node_id),
+            (self.pressed.as_ref(), self.pressed_node_id),
+            (self.right_pressed.as_ref(), self.right_pressed_node_id),
+            (self.middle_pressed.as_ref(), self.middle_pressed_node_id),
+        ]
+        .into_iter()
+        .filter_map(|(path, node_id)| Some((path?, node_id?)))
+        .collect()
+    }
+
     fn resolve_target<'gc>(
         path: &DisplayObjectPathSnapshot,
         node_id: Option<NodeId>,
@@ -1466,6 +1478,91 @@ impl DisplayObjectPathSnapshot {
     }
 }
 
+fn display_kind_matches_archive_name(kind: DisplayObjectPathKind, archive_name: &str) -> bool {
+    match kind {
+        DisplayObjectPathKind::MovieClip => archive_name == "movie_clip",
+        DisplayObjectPathKind::LoaderDisplay => archive_name == "loader_display",
+        DisplayObjectPathKind::Bitmap => archive_name == "bitmap",
+        DisplayObjectPathKind::Button => archive_name == "simple_button",
+        DisplayObjectPathKind::Text => matches!(archive_name, "text" | "edit_text"),
+        DisplayObjectPathKind::TextLine => archive_name == "text_line",
+        DisplayObjectPathKind::Graphic => archive_name == "graphic",
+        DisplayObjectPathKind::MorphShape => archive_name == "morph_shape",
+        DisplayObjectPathKind::Video => archive_name == "video",
+        DisplayObjectPathKind::Other => false,
+    }
+}
+
+/// Check AVM2 MovieClip descendants against serialized child records before
+/// restore mutates the Player's domain or display state.
+fn detached_archive_path_is_consistent(
+    path: &DisplayObjectPathSnapshot,
+    root_id: NodeId,
+    nodes: &[RuntimeNodeRecord],
+) -> bool {
+    if path.anchor != DisplayObjectPathAnchor::DetachedRoot || path.segments.is_empty() {
+        return false;
+    }
+    let Some(root) = nodes.iter().find(|node| node.id == root_id) else {
+        return false;
+    };
+    let root_kind = match root.type_tag.as_str() {
+        "ruffle.avm2.movie_clip_stage_object.v1" => Some("movie_clip"),
+        "ruffle.avm2.simple_button_stage_object.v1" => Some("simple_button"),
+        "ruffle.avm2.text_line_stage_object.v1" => Some("text_line"),
+        "ruffle.avm2.loader_stage_object.v1" => Some("loader_display"),
+        "ruffle.avm2.character_stage_object.v1" => root.payload["display_kind"].as_str(),
+        _ => return true,
+    };
+    if !root_kind.is_some_and(|kind| display_kind_matches_archive_name(path.segments[0].kind, kind))
+    {
+        return false;
+    }
+    if root.type_tag != "ruffle.avm2.movie_clip_stage_object.v1" {
+        return true;
+    }
+
+    let mut parent_id = root_id;
+    for segment in path.segments.iter().skip(1) {
+        let Some(parent) = nodes.iter().find(|node| node.id == parent_id) else {
+            return false;
+        };
+        if parent.type_tag != "ruffle.avm2.movie_clip_stage_object.v1" {
+            return true;
+        }
+        let Some(children) = parent.payload["children"].as_array() else {
+            return true;
+        };
+        let child_node_id = children.iter().find_map(|child| {
+            let depth = child["depth"].as_i64()?;
+            if depth != i64::from(segment.depth)
+                || !child["display_kind"]
+                    .as_str()
+                    .is_some_and(|kind| display_kind_matches_archive_name(segment.kind, kind))
+            {
+                return None;
+            }
+            let child_name = if child["name"].is_null() {
+                None
+            } else {
+                Some(SnapshotString::from_json_value(&child["name"])?)
+            };
+            if child_name.as_ref() != segment.name.as_ref() {
+                return None;
+            }
+            child["node_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+        });
+        let Some(child_node_id) = child_node_id else {
+            return false;
+        };
+        parent_id = child_node_id;
+    }
+    true
+}
+
 impl PlayerStateArchive {
     /// Create an empty archive envelope for a specific SWF.
     pub fn new(swf_sha256: impl Into<String>, header: PlayerStateHeader) -> Self {
@@ -1588,7 +1685,12 @@ impl PlayerStateArchive {
                             ) || (node.type_tag.starts_with("ruffle.avm2.")
                                 && node.type_tag.ends_with("stage_object.v1")))
                     })
-            })
+            }) || mouse_data
+                .detached_path_targets()
+                .iter()
+                .any(|(path, node_id)| {
+                    !detached_archive_path_is_consistent(path, *node_id, &self.nodes)
+                })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
@@ -1610,6 +1712,11 @@ impl PlayerStateArchive {
                             ) || (node.type_tag.starts_with("ruffle.avm2.")
                                 && node.type_tag.ends_with("stage_object.v1")))
                     })
+                    || !detached_archive_path_is_consistent(
+                        &drag_object.target,
+                        node_id,
+                        &self.nodes,
+                    )
             })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
