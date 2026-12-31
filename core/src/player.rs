@@ -14269,6 +14269,7 @@ mod player_state_tests {
                 ruffle_render::matrix3d::Matrix3D::translate(1.0, 2.0, 3.0),
             );
             let sound_transform_class = context.avm2.classes().soundtransform;
+            let style_sheet_class = context.avm2.classes().stylesheet;
             let mut avm2_activation = crate::avm2::activation::Activation::from_nothing(context);
             let avm2_sound_transform = crate::avm2::object::sound_transform_allocator(
                 sound_transform_class,
@@ -14285,6 +14286,17 @@ mod player_state_tests {
             avm2_sound_transform.set_right_to_left(0.3);
             avm2_sound_transform.set_right_to_right(0.4);
             avm2_sound_transform.set_volume(0.5);
+            let avm2_style_sheet = crate::avm2::object::style_sheet_allocator(
+                style_sheet_class,
+                &mut avm2_activation,
+            )
+            .expect("AVM2 StyleSheet allocation should succeed");
+            let crate::avm2::Object::StyleSheetObject(avm2_style_sheet) = avm2_style_sheet else {
+                panic!("StyleSheet allocator returned another object kind");
+            };
+            let mut avm2_style = crate::html::TextFormat::empty();
+            avm2_style.bold = Some(true);
+            avm2_style_sheet.set_style(crate::string::WString::from_utf8("p"), avm2_style);
             let avm2_text_format =
                 crate::avm2::object::TextFormatObject::from_text_format(
                     &mut avm2_activation,
@@ -14383,6 +14395,11 @@ mod player_state_tests {
                 crate::avm2::Value::Object(avm2_sound_transform.into()),
                 mc,
             );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "styleSheet"),
+                crate::avm2::Value::Object(avm2_style_sheet.into()),
+                mc,
+            );
             global.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointParent"),
                 crate::avm2::Value::Object(parent),
@@ -14405,6 +14422,11 @@ mod player_state_tests {
             avm2_sound_transform.set_right_to_left(1.3);
             avm2_sound_transform.set_right_to_right(1.4);
             avm2_sound_transform.set_volume(1.5);
+            avm2_style_sheet.clear();
+            avm2_style_sheet.set_style(
+                crate::string::WString::from_utf8(".changed"),
+                crate::html::TextFormat::empty(),
+            );
             child.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointValue"),
                 crate::avm2::Value::Integer(99),
@@ -14466,6 +14488,14 @@ mod player_state_tests {
             else {
                 return false;
             };
+            let Some(crate::avm2::Value::Object(
+                crate::avm2::Object::StyleSheetObject(restored_style_sheet),
+            )) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "styleSheet"))
+            else {
+                return false;
+            };
+            let style_selector = crate::string::WString::from_utf8("p");
+            let changed_style_selector = crate::string::WString::from_utf8(".changed");
             let Some(crate::avm2::Value::Object(restored_child)) =
                 restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "child"))
             else {
@@ -14563,6 +14593,14 @@ mod player_state_tests {
                 && restored_sound_transform.right_to_left() == 0.3
                 && restored_sound_transform.right_to_right() == 0.4
                 && restored_sound_transform.volume() == 0.5
+                && restored_style_sheet
+                    .style_sheet()
+                    .get_style(&style_selector)
+                    .is_some_and(|style| style.bold == Some(true))
+                && restored_style_sheet
+                    .style_sheet()
+                    .get_style(&changed_style_selector)
+                    .is_none()
         });
 
         assert!(nested_state_restored);

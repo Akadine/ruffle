@@ -118,6 +118,9 @@ enum ObjectIntrinsicStateRestoreBackup<'gc> {
     TextFormat(#[collect(require_static)] crate::html::TextFormat),
     Matrix3D([f32; 16]),
     SoundTransform([f64; 5]),
+    StyleSheet(
+        #[collect(require_static)] fnv::FnvHashMap<ruffle_wstr::WString, crate::html::TextFormat>,
+    ),
 }
 
 impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
@@ -218,6 +221,11 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                         sound_transform.volume(),
                     ]))
                 }
+                Object::StyleSheetObject(style_sheet) => {
+                    Some(ObjectIntrinsicStateRestoreBackup::StyleSheet(
+                        style_sheet.style_sheet().snapshot_state(),
+                    ))
+                }
                 Object::ClassObject(class_object) => {
                     pending.push(class_object.prototype());
                     None
@@ -301,6 +309,10 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                 sound_transform.set_right_to_right(state[3]);
                 sound_transform.set_volume(state[4]);
             }
+            (
+                Object::StyleSheetObject(style_sheet),
+                Some(ObjectIntrinsicStateRestoreBackup::StyleSheet(state)),
+            ) => style_sheet.style_sheet().restore_state(state),
             _ => {}
         }
     }

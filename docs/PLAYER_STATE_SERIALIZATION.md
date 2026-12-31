@@ -118,12 +118,12 @@ parse status and loaded state, the `idMap` graph, and connected node identity,
 value, parent/sibling/child links, attributes, and cached `childNodes` arrays.
 Nested AVM2 base properties/slots/prototypes are also checkpointed. Rollback
 restores AVM2 Array, Vector, Date, RegExp, ByteArray, XML, XMLList, TextFormat,
-Matrix3D, SoundTransform, and nested SharedObject `data` reference state. XML
-rollback preserves the wrapper's E4X node graph and node metadata; XMLList
-rollback preserves child wrappers,
-assignment target/property, dirty flag, and referenced node graphs. Other AVM1
-native-wrapper payloads and AVM2 intrinsic types remain outside these
-checkpoints and still need coverage. A late-failure archive regression now
+Matrix3D, SoundTransform, AVM2 StyleSheet rules, and nested SharedObject `data`
+reference state. XML rollback preserves the wrapper's E4X node graph and node
+metadata; XMLList rollback preserves child wrappers, assignment target/property,
+dirty flag, and referenced node graphs. Other mutable AVM1 native-wrapper
+payloads and some AVM2 intrinsic types remain outside these checkpoints and
+still need coverage. A late-failure archive regression now
 places an AVM1 Sound wrapper in the target global graph, fails after graph
 restore using an unresolved drag target, and verifies its original position
 and duration are still reachable along with the nested AVM2 ClassObject/Array
