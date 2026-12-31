@@ -74,6 +74,28 @@ impl<'gc> ColorTransformObject {
         }
     }
 
+    /// Restore a mutable native wrapper without replacing its GC identity.
+    pub(crate) fn restore_snapshot_bits(&self, bits: [u64; 8]) {
+        let [
+            red_multiplier,
+            green_multiplier,
+            blue_multiplier,
+            alpha_multiplier,
+            red_offset,
+            green_offset,
+            blue_offset,
+            alpha_offset,
+        ] = bits.map(f64::from_bits);
+        self.red_multiplier.set(red_multiplier);
+        self.green_multiplier.set(green_multiplier);
+        self.blue_multiplier.set(blue_multiplier);
+        self.alpha_multiplier.set(alpha_multiplier);
+        self.red_offset.set(red_offset);
+        self.green_offset.set(green_offset);
+        self.blue_offset.set(blue_offset);
+        self.alpha_offset.set(alpha_offset);
+    }
+
     pub fn construct(
         activation: &mut Activation<'_, 'gc>,
         color_transform: &ColorTransform,

@@ -101,6 +101,17 @@ pub(crate) struct ScriptStateBackup<'gc> {
 struct ObjectBaseStateRestoreBackup<'gc> {
     object: Object<'gc>,
     data: ScriptObjectData<'gc>,
+    intrinsic: Option<ObjectIntrinsicStateRestoreBackup<'gc>>,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+enum ObjectIntrinsicStateRestoreBackup<'gc> {
+    Array(crate::avm2::array::ArrayStorage<'gc>),
+    Vector(crate::avm2::vector::VectorStorage<'gc>),
+    Date(Option<(i64, u32)>),
+    RegExp(crate::avm2::regexp::RegExp<'gc>),
+    ByteArray(#[collect(require_static)] crate::avm2::bytearray::ByteArrayStorage),
 }
 
 impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
@@ -133,7 +144,7 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                 pending.push(prototype);
             }
 
-            match object {
+            let intrinsic = match object {
                 Object::ArrayObject(array) => {
                     pending.extend(array.storage().iter().flatten().filter_map(|value| {
                         if let crate::avm2::Value::Object(child) = value {
@@ -142,6 +153,9 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                             None
                         }
                     }));
+                    Some(ObjectIntrinsicStateRestoreBackup::Array(
+                        array.storage().clone(),
+                    ))
                 }
                 Object::VectorObject(vector) => {
                     pending.extend(vector.storage().iter().filter_map(|value| {
@@ -151,12 +165,33 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                             None
                         }
                     }));
+                    Some(ObjectIntrinsicStateRestoreBackup::Vector(
+                        vector.storage().clone(),
+                    ))
                 }
-                Object::ClassObject(class_object) => pending.push(class_object.prototype()),
-                _ => {}
-            }
+                Object::DateObject(date) => Some(ObjectIntrinsicStateRestoreBackup::Date(
+                    date.date_time().map(|date_time| {
+                        (date_time.timestamp(), date_time.timestamp_subsec_nanos())
+                    }),
+                )),
+                Object::RegExpObject(regexp) => Some(ObjectIntrinsicStateRestoreBackup::RegExp(
+                    regexp.regexp().clone(),
+                )),
+                Object::ByteArrayObject(byte_array) => Some(
+                    ObjectIntrinsicStateRestoreBackup::ByteArray(byte_array.storage().clone()),
+                ),
+                Object::ClassObject(class_object) => {
+                    pending.push(class_object.prototype());
+                    None
+                }
+                _ => None,
+            };
 
-            backups.push(Self { object, data });
+            backups.push(Self {
+                object,
+                data,
+                intrinsic,
+            });
         }
 
         backups
@@ -164,6 +199,41 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
 
     fn restore(self, mc: &Mutation<'gc>) {
         self.object.base().restore_snapshot_data(mc, &self.data);
+        match (self.object, self.intrinsic) {
+            (
+                Object::ArrayObject(array),
+                Some(ObjectIntrinsicStateRestoreBackup::Array(storage)),
+            ) => {
+                *array.storage_mut(mc) = storage;
+            }
+            (
+                Object::VectorObject(vector),
+                Some(ObjectIntrinsicStateRestoreBackup::Vector(storage)),
+            ) => {
+                *vector.storage_mut(mc) = storage;
+            }
+            (
+                Object::DateObject(date),
+                Some(ObjectIntrinsicStateRestoreBackup::Date(date_time)),
+            ) => {
+                date.set_date_time(date_time.and_then(|(seconds, nanoseconds)| {
+                    chrono::DateTime::from_timestamp(seconds, nanoseconds)
+                }));
+            }
+            (
+                Object::RegExpObject(regexp),
+                Some(ObjectIntrinsicStateRestoreBackup::RegExp(state)),
+            ) => {
+                *regexp.regexp_mut(mc) = state;
+            }
+            (
+                Object::ByteArrayObject(byte_array),
+                Some(ObjectIntrinsicStateRestoreBackup::ByteArray(storage)),
+            ) => {
+                *byte_array.storage_mut() = storage;
+            }
+            _ => {}
+        }
     }
 }
 

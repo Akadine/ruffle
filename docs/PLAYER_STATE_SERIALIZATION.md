@@ -111,10 +111,12 @@ slots, and prototype are checkpointed too; a late-failure regression checks that
 an archived Script-global marker does not leak. AVM1 global environment bindings
 constructor-registration maps, and recursively reachable AVM1 object base state
 (own properties, watchers, and interface links) are checkpointed too; late-failure
-regressions cover AVM1 global and nested native-callable markers. AVM1 Date
-native payloads and nested AVM2 base properties/slots/prototypes are also
-checkpointed. Other AVM1 native-wrapper payloads and AVM2 intrinsic storage
-remain outside these checkpoints and still need a general transaction boundary.
+regressions cover AVM1 global and nested native-callable markers. AVM1 Date,
+ColorTransform, and SharedObject native payloads and nested AVM2 base
+properties/slots/prototypes are also checkpointed. Rollback restores AVM2
+Array, Vector, Date, RegExp, and ByteArray intrinsic state. Other AVM1
+native-wrapper payloads and AVM2 intrinsic types remain outside these
+checkpoints and still need coverage.
 
 Mouse and drag target paths are structurally validated before bootstrap and
 resolve only after the saved Stage tree is restored. Stage-attached drag

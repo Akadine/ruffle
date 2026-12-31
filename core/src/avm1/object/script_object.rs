@@ -3,6 +3,7 @@ use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
 use crate::avm1::globals::color_transform::ColorTransformObject;
 use crate::avm1::globals::date::Date;
+use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
@@ -10,6 +11,7 @@ use crate::avm1::{Avm1ValueSnapshot, ObjectPtr, Value};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
+use crate::html::TextFormat;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateNodeCodec,
     PlayerStateRestoreError, RestoredPlayerGraph, RuntimeNodeRecord, SnapshotString,
@@ -158,6 +160,9 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     object: Object<'gc>,
     native: NativeObject<'gc>,
     date_payload: Option<(Gc<'gc, Cell<Date>>, u64)>,
+    color_transform_payload: Option<(Gc<'gc, ColorTransformObject>, [u64; 8])>,
+    text_format_payload: Option<(Gc<'gc, RefCell<TextFormat>>, TextFormat)>,
+    shared_object_payload: Option<(Gc<'gc, RefCell<SharedObject>>, SharedObject)>,
     properties: PropertyMap<'gc, Property<'gc>>,
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
@@ -197,6 +202,24 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     NativeObject::Date(date) => Some((date, date.get().time().to_bits())),
                     _ => None,
                 },
+                color_transform_payload: match native {
+                    NativeObject::ColorTransform(transform) => {
+                        Some((transform, transform.snapshot_bits()))
+                    }
+                    _ => None,
+                },
+                text_format_payload: match native {
+                    NativeObject::TextFormat(format) => {
+                        Some((format, format.as_ref().borrow().clone()))
+                    }
+                    _ => None,
+                },
+                shared_object_payload: match native {
+                    NativeObject::SharedObject(shared_object) => {
+                        Some((shared_object, shared_object.as_ref().borrow().clone()))
+                    }
+                    _ => None,
+                },
                 properties: data.properties.clone(),
                 interfaces: data.interfaces.clone(),
                 watchers: data.watchers.clone(),
@@ -214,6 +237,15 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         drop(data);
         if let Some((date, time_bits)) = self.date_payload {
             date.set(Date::from_raw_time(f64::from_bits(time_bits)));
+        }
+        if let Some((transform, bits)) = self.color_transform_payload {
+            transform.restore_snapshot_bits(bits);
+        }
+        if let Some((format, snapshot)) = self.text_format_payload {
+            *format.as_ref().borrow_mut() = snapshot;
+        }
+        if let Some((shared_object, snapshot)) = self.shared_object_payload {
+            *shared_object.as_ref().borrow_mut() = snapshot;
         }
     }
 }

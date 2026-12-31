@@ -14040,12 +14040,67 @@ mod player_state_tests {
                 std::cell::Cell::new(crate::avm1::globals::date::Date::from_raw_time(125.0)),
             );
             assert!(avm1_date.set_native(mc, crate::avm1::NativeObject::Date(date_cell)));
-            let avm1_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable([avm1_date]);
+
+            let avm1_color_transform =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let color_transform = gc_arena::Gc::new(
+                mc,
+                crate::avm1::globals::color_transform::ColorTransformObject::identity(),
+            );
+            let color_transform_baseline = color_transform.snapshot_bits();
+            assert!(avm1_color_transform.set_native(
+                mc,
+                crate::avm1::NativeObject::ColorTransform(color_transform),
+            ));
+
+            let avm1_text_format =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let text_format = gc_arena::Gc::new(
+                mc,
+                std::cell::RefCell::new(crate::html::TextFormat::empty()),
+            );
+            assert!(
+                avm1_text_format
+                    .set_native(mc, crate::avm1::NativeObject::TextFormat(text_format),)
+            );
+
+            let avm1_shared_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let shared_object = gc_arena::Gc::new(
+                mc,
+                std::cell::RefCell::new(
+                    crate::avm1::globals::shared_object::SharedObject::default(),
+                ),
+            );
+            shared_object
+                .as_ref()
+                .borrow_mut()
+                .set_name("baseline".to_owned());
+            assert!(
+                avm1_shared_object
+                    .set_native(mc, crate::avm1::NativeObject::SharedObject(shared_object),)
+            );
+
+            let avm1_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable([
+                avm1_date,
+                avm1_color_transform,
+                avm1_text_format,
+                avm1_shared_object,
+            ]);
             date_cell.set(crate::avm1::globals::date::Date::from_raw_time(250.0));
+            color_transform.restore_snapshot_bits([2.0f64.to_bits(); 8]);
+            text_format.as_ref().borrow_mut().bold = Some(true);
+            shared_object
+                .as_ref()
+                .borrow_mut()
+                .set_name("mutated".to_owned());
             for object in avm1_backup {
                 object.restore(mc);
             }
-            let avm1_restored = date_cell.get().time().to_bits() == 125.0f64.to_bits();
+            let avm1_restored = date_cell.get().time().to_bits() == 125.0f64.to_bits()
+                && color_transform.snapshot_bits() == color_transform_baseline
+                && text_format.as_ref().borrow().bold.is_none()
+                && shared_object.as_ref().borrow().name() == "baseline";
 
             let script = context
                 .avm2
@@ -14064,6 +14119,27 @@ mod player_state_tests {
             };
             let parent = crate::avm2::object::ScriptObject::new_object(context);
             let child = crate::avm2::object::ScriptObject::new_object(context);
+            let array = crate::avm2::object::ArrayObject::from_iter(
+                context,
+                [crate::avm2::Value::Integer(23)],
+            );
+            let crate::avm2::Object::DateObject(date) =
+                crate::avm2::object::DateObject::from_date_time(
+                    context,
+                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(123_456).unwrap(),
+                )
+            else {
+                return false;
+            };
+            let regexp = crate::avm2::object::RegExpObject::new_for_snapshot(
+                mc,
+                context.avm2.classes().regexp,
+            );
+            regexp.regexp_mut(mc).set_last_index(5);
+            let byte_array_storage =
+                crate::avm2::bytearray::ByteArrayStorage::from_vec(context, vec![11, 22, 33]);
+            let byte_array =
+                crate::avm2::object::ByteArrayObject::from_storage(context, byte_array_storage);
             child.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointValue"),
                 crate::avm2::Value::Integer(77),
@@ -14072,6 +14148,26 @@ mod player_state_tests {
             parent.set_dynamic_property(
                 AvmString::new_utf8(mc, "child"),
                 crate::avm2::Value::Object(child),
+                mc,
+            );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "array"),
+                crate::avm2::Value::Object(array.into()),
+                mc,
+            );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "date"),
+                crate::avm2::Value::Object(date.into()),
+                mc,
+            );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "regexp"),
+                crate::avm2::Value::Object(regexp.into()),
+                mc,
+            );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "byteArray"),
+                crate::avm2::Value::Object(byte_array.into()),
                 mc,
             );
             global.set_dynamic_property(
@@ -14086,6 +14182,12 @@ mod player_state_tests {
                 crate::avm2::Value::Integer(99),
                 mc,
             );
+            array
+                .storage_mut(mc)
+                .set(0, crate::avm2::Value::Integer(99));
+            date.set_date_time(None);
+            regexp.regexp_mut(mc).set_last_index(9);
+            byte_array.storage_mut().set_position(2);
             context.avm2.restore_registry_backup(mc, avm2_backup);
 
             let Some(crate::avm2::Value::Object(restored_parent)) =
@@ -14098,11 +14200,42 @@ mod player_state_tests {
             else {
                 return false;
             };
+            let Some(crate::avm2::Value::Object(crate::avm2::Object::ArrayObject(restored_array))) =
+                restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "array"))
+            else {
+                return false;
+            };
+            let Some(crate::avm2::Value::Object(crate::avm2::Object::DateObject(restored_date))) =
+                restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "date"))
+            else {
+                return false;
+            };
+            let Some(crate::avm2::Value::Object(crate::avm2::Object::RegExpObject(
+                restored_regexp,
+            ))) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "regexp"))
+            else {
+                return false;
+            };
+            let Some(crate::avm2::Value::Object(crate::avm2::Object::ByteArrayObject(
+                restored_byte_array,
+            ))) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "byteArray"))
+            else {
+                return false;
+            };
             avm1_restored
                 && matches!(
                     restored_child.get_dynamic_property(AvmString::new_utf8(mc, "checkpointValue")),
                     Some(crate::avm2::Value::Integer(77))
                 )
+                && matches!(
+                    restored_array.storage().get(0),
+                    Some(crate::avm2::Value::Integer(23))
+                )
+                && restored_date
+                    .date_time()
+                    .is_some_and(|date_time| date_time.timestamp_millis() == 123_456)
+                && restored_regexp.regexp().last_index() == 5
+                && restored_byte_array.storage().position() == 0
         });
 
         assert!(nested_state_restored);
@@ -14251,9 +14384,6 @@ mod player_state_tests {
                 .root_clip()
                 .and_then(DisplayObject::as_movie_clip)
             else {
-                return false;
-            };
-            let Some(root_object) = root.object2() else {
                 return false;
             };
             let Some(peer_class_object) = root
