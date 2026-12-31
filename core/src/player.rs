@@ -14140,6 +14140,39 @@ mod player_state_tests {
                 crate::avm1::NativeObject::GlowFilter(glow_filter),
             ));
 
+            let avm1_bevel_filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let bevel_filter_baseline = swf::BevelFilter {
+                shadow_color: swf::Color {
+                    r: 0x21,
+                    g: 0x43,
+                    b: 0x65,
+                    a: 0x87,
+                },
+                highlight_color: swf::Color {
+                    r: 0x98,
+                    g: 0xBA,
+                    b: 0xDC,
+                    a: 0xFE,
+                },
+                blur_x: swf::Fixed16::from_f64(2.5),
+                blur_y: swf::Fixed16::from_f64(3.5),
+                angle: swf::Fixed16::from_f64(0.75),
+                distance: swf::Fixed16::from_f64(4.25),
+                strength: swf::Fixed8::from_f64(1.5),
+                flags: swf::BevelFilterFlags::COMPOSITE_SOURCE
+                    | swf::BevelFilterFlags::INNER_SHADOW
+                    | swf::BevelFilterFlags::from_passes(3),
+            };
+            let bevel_filter = crate::avm1::globals::bevel_filter::BevelFilter::from_filter(
+                mc,
+                bevel_filter_baseline.clone(),
+            );
+            assert!(avm1_bevel_filter_object.set_native(
+                mc,
+                crate::avm1::NativeObject::BevelFilter(bevel_filter),
+            ));
+
             let avm1_bitmap_data_object =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let avm1_bitmap_data = crate::bitmap::bitmap_data::BitmapData::new(
@@ -14291,6 +14324,7 @@ mod player_state_tests {
                 avm1_blur_filter,
                 avm1_color_matrix_filter,
                 avm1_glow_filter,
+                avm1_bevel_filter_object,
                 avm1_bitmap_data_object,
                 avm1_displacement_filter_object,
                 avm1_style_sheet,
@@ -14353,6 +14387,54 @@ mod player_state_tests {
                 )
                 .expect("AVM1 GlowFilter setter should succeed");
             }
+            for (method, value) in [
+                (crate::avm1::globals::bevel_filter::method::SET_DISTANCE, 12.25),
+                (crate::avm1::globals::bevel_filter::method::SET_ANGLE, 137.0),
+                (
+                    crate::avm1::globals::bevel_filter::method::SET_HIGHLIGHT_COLOR,
+                    0x112233 as f64,
+                ),
+                (
+                    crate::avm1::globals::bevel_filter::method::SET_HIGHLIGHT_ALPHA,
+                    0.25,
+                ),
+                (
+                    crate::avm1::globals::bevel_filter::method::SET_SHADOW_COLOR,
+                    0x445566 as f64,
+                ),
+                (
+                    crate::avm1::globals::bevel_filter::method::SET_SHADOW_ALPHA,
+                    0.5,
+                ),
+                (crate::avm1::globals::bevel_filter::method::SET_BLUR_X, 7.25),
+                (crate::avm1::globals::bevel_filter::method::SET_BLUR_Y, 8.25),
+                (crate::avm1::globals::bevel_filter::method::SET_STRENGTH, 2.75),
+                (crate::avm1::globals::bevel_filter::method::SET_QUALITY, 9.0),
+            ] {
+                crate::avm1::globals::bevel_filter::method(
+                    &mut avm1_activation,
+                    avm1_bevel_filter_object,
+                    &[crate::avm1::Value::Number(value)],
+                    method,
+                )
+                .expect("AVM1 BevelFilter scalar setter should succeed");
+            }
+            crate::avm1::globals::bevel_filter::method(
+                &mut avm1_activation,
+                avm1_bevel_filter_object,
+                &[crate::avm1::Value::Bool(true)],
+                crate::avm1::globals::bevel_filter::method::SET_KNOCKOUT,
+            )
+            .expect("AVM1 BevelFilter knockout setter should succeed");
+            crate::avm1::globals::bevel_filter::method(
+                &mut avm1_activation,
+                avm1_bevel_filter_object,
+                &[crate::avm1::Value::String(crate::string::AvmString::new_utf8(
+                    mc, "outer",
+                ))],
+                crate::avm1::globals::bevel_filter::method::SET_TYPE,
+            )
+            .expect("AVM1 BevelFilter type setter should succeed");
             let changed_map_point = crate::avm1::Object::new(
                 avm1_activation.strings(),
                 None::<crate::avm1::Value<'_>>,
@@ -14511,6 +14593,7 @@ mod player_state_tests {
                 && blur_filter.filter() == blur_filter_baseline
                 && color_matrix_filter.filter() == color_matrix_baseline
                 && glow_filter.filter() == glow_filter_baseline
+                && bevel_filter.filter() == bevel_filter_baseline
                 && !avm1_bitmap_data.disposed()
                 && avm1_bitmap_data.width() == 2
                 && avm1_bitmap_data.height() == 1

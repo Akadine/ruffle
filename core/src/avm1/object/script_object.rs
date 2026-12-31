@@ -1,6 +1,7 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
+use crate::avm1::globals::bevel_filter::{BevelFilter, BevelFilterRestoreState};
 use crate::avm1::globals::blur_filter::BlurFilter;
 use crate::avm1::globals::color_matrix_filter::ColorMatrixFilter;
 use crate::avm1::globals::color_transform::ColorTransformObject;
@@ -194,6 +195,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     object: Object<'gc>,
     native: NativeObject<'gc>,
     date_payload: Option<(Gc<'gc, Cell<Date>>, u64)>,
+    bevel_filter_payload: Option<(BevelFilter<'gc>, BevelFilterRestoreState)>,
     blur_filter_payload: Option<(BlurFilter<'gc>, (u64, u64, i32))>,
     color_matrix_filter_payload: Option<(ColorMatrixFilter<'gc>, [u32; 4 * 5])>,
     glow_filter_payload: Option<(GlowFilter<'gc>, (u32, u8, i32, bool, bool, u64, u64, u16))>,
@@ -266,6 +268,10 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                 native,
                 date_payload: match native {
                     NativeObject::Date(date) => Some((date, date.get().time().to_bits())),
+                    _ => None,
+                },
+                bevel_filter_payload: match native {
+                    NativeObject::BevelFilter(filter) => Some((filter, filter.snapshot_state())),
                     _ => None,
                 },
                 blur_filter_payload: match native {
@@ -352,6 +358,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         drop(data);
         if let Some((date, time_bits)) = self.date_payload {
             date.set(Date::from_raw_time(f64::from_bits(time_bits)));
+        }
+        if let Some((filter, state)) = self.bevel_filter_payload {
+            filter.restore_state(state);
         }
         if let Some((filter, state)) = self.blur_filter_payload {
             filter.restore_state(state);

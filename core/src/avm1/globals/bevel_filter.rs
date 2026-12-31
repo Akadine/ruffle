@@ -78,6 +78,10 @@ struct BevelFilterData {
     type_: Cell<BevelFilterType>,
 }
 
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct BevelFilterRestoreState(BevelFilterData);
+
 impl From<&BevelFilterData> for swf::BevelFilter {
     fn from(filter: &BevelFilterData) -> swf::BevelFilter {
         let mut flags = BevelFilterFlags::COMPOSITE_SOURCE;
@@ -172,6 +176,23 @@ impl<'gc> BevelFilter<'gc> {
 
     pub(crate) fn duplicate(self, gc_context: &Mutation<'gc>) -> Self {
         Self(Gc::new(gc_context, self.0.as_ref().clone()))
+    }
+
+    pub(crate) fn snapshot_state(self) -> BevelFilterRestoreState {
+        BevelFilterRestoreState(self.0.as_ref().clone())
+    }
+
+    pub(crate) fn restore_state(self, state: BevelFilterRestoreState) {
+        self.0.distance.set(state.0.distance.get());
+        self.0.angle.set(state.0.angle.get());
+        self.0.highlight.set(state.0.highlight.get());
+        self.0.shadow.set(state.0.shadow.get());
+        self.0.quality.set(state.0.quality.get());
+        self.0.strength.set(state.0.strength.get());
+        self.0.knockout.set(state.0.knockout.get());
+        self.0.blur_x.set(state.0.blur_x.get());
+        self.0.blur_y.set(state.0.blur_y.get());
+        self.0.type_.set(state.0.type_.get());
     }
 
     fn distance(self) -> f64 {

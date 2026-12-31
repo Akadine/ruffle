@@ -170,8 +170,8 @@ watchers, and interface links are restored too. AVM1 Date, ColorTransform,
 SharedObject, Sound, StyleSheet, XML, and XMLNode wrapper payloads are also
 checkpointed. XML rollback retains document declaration/doctype/status/loaded
 state, the `idMap` graph, and connected node identities, values, parent/sibling/
-child links, attributes, and cached `childNodes` arrays. AVM1 BlurFilter,
-ColorMatrixFilter, GlowFilter, and DisplacementMapFilter fields plus nested AVM2
+child links, attributes, and cached `childNodes` arrays. AVM1 BevelFilter,
+BlurFilter, ColorMatrixFilter, GlowFilter, and DisplacementMapFilter fields plus nested AVM2
 base properties/slots/prototypes are also checkpointed. DisplacementMapFilter
 preserves its BitmapData reference/payload, point, components, scales, mode, and
 color/alpha. AVM1 BitmapData rollback synchronizes GPU writes before
