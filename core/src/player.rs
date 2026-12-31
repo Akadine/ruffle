@@ -14160,6 +14160,85 @@ mod player_state_tests {
                 crate::avm1::NativeObject::BitmapData(avm1_bitmap_data),
             ));
 
+            let displacement_map_bitmap = crate::bitmap::bitmap_data::BitmapData::new(
+                mc,
+                1,
+                1,
+                true,
+                0xFF24_68AC,
+            );
+            let displacement_map_pixel_before = crate::bitmap::operations::get_pixel32(
+                displacement_map_bitmap,
+                context.renderer,
+                0,
+                0,
+            );
+            let displacement_map_bitmap_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            assert!(displacement_map_bitmap_object.set_native(
+                mc,
+                crate::avm1::NativeObject::BitmapData(displacement_map_bitmap),
+            ));
+            let replacement_map_bitmap = crate::bitmap::bitmap_data::BitmapData::new(
+                mc,
+                1,
+                1,
+                true,
+                0xFF11_2233,
+            );
+            let replacement_map_bitmap_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            assert!(replacement_map_bitmap_object.set_native(
+                mc,
+                crate::avm1::NativeObject::BitmapData(replacement_map_bitmap),
+            ));
+            let avm1_displacement_filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let displacement_filter_baseline =
+                ruffle_render::filters::DisplacementMapFilter {
+                    color: swf::Color {
+                        r: 0x12,
+                        g: 0x34,
+                        b: 0x56,
+                        a: 0x78,
+                    },
+                    component_x: 1,
+                    component_y: 2,
+                    map_bitmap: None,
+                    map_point: (3, 4),
+                    mode: ruffle_render::filters::DisplacementMapFilterMode::Clamp,
+                    scale_x: 5.5,
+                    scale_y: 6.5,
+                    viewscale_x: 1.0,
+                    viewscale_y: 1.0,
+                };
+            let displacement_filter =
+                crate::avm1::globals::displacement_map_filter::DisplacementMapFilter::from_filter(
+                    mc,
+                    displacement_filter_baseline.clone(),
+                );
+            assert!(avm1_displacement_filter_object.set_native(
+                mc,
+                crate::avm1::NativeObject::DisplacementMapFilter(displacement_filter),
+            ));
+            let root_clip = context
+                .stage
+                .root_clip()
+                .expect("the restore regression player has a root clip");
+            let mut displacement_activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("displacement rollback setup"),
+                root_clip,
+            );
+            crate::avm1::globals::displacement_map_filter::method(
+                &mut displacement_activation,
+                avm1_displacement_filter_object,
+                &[crate::avm1::Value::Object(displacement_map_bitmap_object)],
+                crate::avm1::globals::displacement_map_filter::method::SET_MAP_BITMAP,
+            )
+            .expect("DisplacementMapFilter mapBitmap setter should succeed");
+            drop(displacement_activation);
+
             let avm1_style_sheet =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let style_sheet = crate::avm1::globals::style_sheet::StyleSheetObject::new(mc);
@@ -14213,6 +14292,7 @@ mod player_state_tests {
                 avm1_color_matrix_filter,
                 avm1_glow_filter,
                 avm1_bitmap_data_object,
+                avm1_displacement_filter_object,
                 avm1_style_sheet,
                 avm1_xml,
                 xml_text_object,
@@ -14273,6 +14353,79 @@ mod player_state_tests {
                 )
                 .expect("AVM1 GlowFilter setter should succeed");
             }
+            let changed_map_point = crate::avm1::Object::new(
+                avm1_activation.strings(),
+                None::<crate::avm1::Value<'_>>,
+            );
+            changed_map_point.set_snapshot_property(
+                mc,
+                crate::string::AvmString::new_utf8(mc, "x"),
+                crate::avm1::Value::Number(31.0),
+                crate::avm1::Attribute::empty(),
+            );
+            changed_map_point.set_snapshot_property(
+                mc,
+                crate::string::AvmString::new_utf8(mc, "y"),
+                crate::avm1::Value::Number(32.0),
+                crate::avm1::Attribute::empty(),
+            );
+            crate::avm1::globals::displacement_map_filter::method(
+                &mut avm1_activation,
+                avm1_displacement_filter_object,
+                &[crate::avm1::Value::Object(replacement_map_bitmap_object)],
+                crate::avm1::globals::displacement_map_filter::method::SET_MAP_BITMAP,
+            )
+            .expect("DisplacementMapFilter mapBitmap setter should succeed");
+            crate::avm1::globals::displacement_map_filter::method(
+                &mut avm1_activation,
+                avm1_displacement_filter_object,
+                &[crate::avm1::Value::Object(changed_map_point)],
+                crate::avm1::globals::displacement_map_filter::method::SET_MAP_POINT,
+            )
+            .expect("DisplacementMapFilter mapPoint setter should succeed");
+            for (method, value) in [
+                (
+                    crate::avm1::globals::displacement_map_filter::method::SET_COMPONENT_X,
+                    41.0,
+                ),
+                (
+                    crate::avm1::globals::displacement_map_filter::method::SET_COMPONENT_Y,
+                    42.0,
+                ),
+                (
+                    crate::avm1::globals::displacement_map_filter::method::SET_SCALE_X,
+                    43.0,
+                ),
+                (
+                    crate::avm1::globals::displacement_map_filter::method::SET_SCALE_Y,
+                    44.0,
+                ),
+                (
+                    crate::avm1::globals::displacement_map_filter::method::SET_COLOR,
+                    0xAB_CDEF as f64,
+                ),
+                (
+                    crate::avm1::globals::displacement_map_filter::method::SET_ALPHA,
+                    0.25,
+                ),
+            ] {
+                crate::avm1::globals::displacement_map_filter::method(
+                    &mut avm1_activation,
+                    avm1_displacement_filter_object,
+                    &[crate::avm1::Value::Number(value)],
+                    method,
+                )
+                .expect("DisplacementMapFilter scalar setter should succeed");
+            }
+            crate::avm1::globals::displacement_map_filter::method(
+                &mut avm1_activation,
+                avm1_displacement_filter_object,
+                &[crate::avm1::Value::String(crate::string::AvmString::new_utf8(
+                    mc, "color",
+                ))],
+                crate::avm1::globals::displacement_map_filter::method::SET_MODE,
+            )
+            .expect("DisplacementMapFilter mode setter should succeed");
             drop(avm1_activation);
             crate::bitmap::operations::set_pixel32(
                 mc,
@@ -14283,6 +14436,15 @@ mod player_state_tests {
                 0xFFAB_CDEF,
             );
             avm1_bitmap_data.dispose(mc);
+            crate::bitmap::operations::set_pixel32(
+                mc,
+                context.renderer,
+                displacement_map_bitmap,
+                0,
+                0,
+                0xFFDE_CBA9,
+            );
+            displacement_map_bitmap.dispose(mc);
             style_sheet.style_sheet().clear();
             style_sheet.set_style(
                 crate::string::WString::from_utf8(".mutated"),
@@ -14358,6 +14520,26 @@ mod player_state_tests {
                     0,
                     0,
                 ) == bitmap_pixel_before
+                && displacement_filter
+                    .map_bitmap_data()
+                    .is_some_and(|bitmap| bitmap.ptr_eq(displacement_map_bitmap))
+                && !displacement_map_bitmap.disposed()
+                && crate::bitmap::operations::get_pixel32(
+                    displacement_map_bitmap,
+                    context.renderer,
+                    0,
+                    0,
+                ) == displacement_map_pixel_before
+                && {
+                    let filter = displacement_filter.filter(context);
+                    filter.map_point == displacement_filter_baseline.map_point
+                        && filter.component_x == displacement_filter_baseline.component_x
+                        && filter.component_y == displacement_filter_baseline.component_y
+                        && filter.scale_x.to_bits() == displacement_filter_baseline.scale_x.to_bits()
+                        && filter.scale_y.to_bits() == displacement_filter_baseline.scale_y.to_bits()
+                        && filter.mode == displacement_filter_baseline.mode
+                        && filter.color == displacement_filter_baseline.color
+                }
                 && style_sheet.style_sheet().selectors().len() == 1
                 && style_sheet
                     .style_sheet()

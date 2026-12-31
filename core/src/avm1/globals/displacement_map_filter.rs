@@ -4,7 +4,7 @@ use crate::avm1::clamp::Clamp;
 use crate::avm1::object::NativeObject;
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{Activation, Error, Object, Value};
-use crate::bitmap::bitmap_data::BitmapData;
+use crate::bitmap::bitmap_data::{BitmapData, BitmapDataRestoreState};
 use crate::context::UpdateContext;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
@@ -26,6 +26,28 @@ struct DisplacementMapFilterData<'gc> {
     scale_y: Cell<f32>,
     mode: Cell<DisplacementMapFilterMode>,
     color: Cell<Color>,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct DisplacementMapFilterRestoreState<'gc> {
+    map_bitmap: Option<BitmapData<'gc>>,
+    #[collect(require_static)]
+    map_bitmap_state: Option<BitmapDataRestoreState>,
+    #[collect(require_static)]
+    map_point: (i32, i32),
+    #[collect(require_static)]
+    component_x: i32,
+    #[collect(require_static)]
+    component_y: i32,
+    #[collect(require_static)]
+    scale_x_bits: u32,
+    #[collect(require_static)]
+    scale_y_bits: u32,
+    #[collect(require_static)]
+    mode: DisplacementMapFilterMode,
+    #[collect(require_static)]
+    color: (u8, u8, u8, u8),
 }
 
 impl<'gc> From<ruffle_render::filters::DisplacementMapFilter> for DisplacementMapFilterData<'gc> {
@@ -74,6 +96,59 @@ impl<'gc> DisplacementMapFilter<'gc> {
 
     pub(crate) fn duplicate(self, gc_context: &Mutation<'gc>) -> Self {
         Self(Gc::new(gc_context, self.0.as_ref().clone()))
+    }
+
+    pub(crate) fn snapshot_state(
+        self,
+        renderer: &mut dyn ruffle_render::backend::RenderBackend,
+    ) -> DisplacementMapFilterRestoreState<'gc> {
+        let map_bitmap = self.0.map_bitmap.get();
+        let color = self.0.color.get();
+        DisplacementMapFilterRestoreState {
+            map_bitmap,
+            map_bitmap_state: map_bitmap.map(|bitmap| bitmap.snapshot_restore_state(renderer)),
+            map_point: (self.0.map_point.get().x, self.0.map_point.get().y),
+            component_x: self.0.component_x.get(),
+            component_y: self.0.component_y.get(),
+            scale_x_bits: self.0.scale_x.get().to_bits(),
+            scale_y_bits: self.0.scale_y.get().to_bits(),
+            mode: self.0.mode.get(),
+            color: (color.r, color.g, color.b, color.a),
+        }
+    }
+
+    pub(crate) fn restore_state(
+        self,
+        mc: &Mutation<'gc>,
+        state: DisplacementMapFilterRestoreState<'gc>,
+    ) {
+        let DisplacementMapFilterRestoreState {
+            map_bitmap,
+            map_bitmap_state,
+            map_point,
+            component_x,
+            component_y,
+            scale_x_bits,
+            scale_y_bits,
+            mode,
+            color,
+        } = state;
+        unlock!(Gc::write(mc, self.0), DisplacementMapFilterData, map_bitmap).set(map_bitmap);
+        self.0.map_point.set(Point::new(map_point.0, map_point.1));
+        self.0.component_x.set(component_x);
+        self.0.component_y.set(component_y);
+        self.0.scale_x.set(f32::from_bits(scale_x_bits));
+        self.0.scale_y.set(f32::from_bits(scale_y_bits));
+        self.0.mode.set(mode);
+        self.0.color.set(Color {
+            r: color.0,
+            g: color.1,
+            b: color.2,
+            a: color.3,
+        });
+        if let (Some(bitmap), Some(bitmap_state)) = (map_bitmap, map_bitmap_state) {
+            bitmap.restore_state(mc, bitmap_state);
+        }
     }
 
     fn map_bitmap(self, activation: &mut Activation<'_, 'gc>) -> Option<Object<'gc>> {

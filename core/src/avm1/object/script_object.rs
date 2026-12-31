@@ -5,6 +5,9 @@ use crate::avm1::globals::blur_filter::BlurFilter;
 use crate::avm1::globals::color_matrix_filter::ColorMatrixFilter;
 use crate::avm1::globals::color_transform::ColorTransformObject;
 use crate::avm1::globals::date::Date;
+use crate::avm1::globals::displacement_map_filter::{
+    DisplacementMapFilter, DisplacementMapFilterRestoreState,
+};
 use crate::avm1::globals::glow_filter::GlowFilter;
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
@@ -195,6 +198,10 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     color_matrix_filter_payload: Option<(ColorMatrixFilter<'gc>, [u32; 4 * 5])>,
     glow_filter_payload: Option<(GlowFilter<'gc>, (u32, u8, i32, bool, bool, u64, u64, u16))>,
     bitmap_data_payload: Option<BitmapDataStateRestoreBackup<'gc>>,
+    displacement_map_filter_payload: Option<(
+        DisplacementMapFilter<'gc>,
+        DisplacementMapFilterRestoreState<'gc>,
+    )>,
     color_transform_payload: Option<(Gc<'gc, ColorTransformObject>, [u64; 8])>,
     text_format_payload: Option<(Gc<'gc, RefCell<TextFormat>>, TextFormat)>,
     shared_object_payload: Option<(Gc<'gc, RefCell<SharedObject>>, SharedObject)>,
@@ -282,6 +289,12 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     }),
                     _ => None,
                 },
+                displacement_map_filter_payload: match native {
+                    NativeObject::DisplacementMapFilter(filter) => {
+                        Some((filter, filter.snapshot_state(renderer)))
+                    }
+                    _ => None,
+                },
                 color_transform_payload: match native {
                     NativeObject::ColorTransform(transform) => {
                         Some((transform, transform.snapshot_bits()))
@@ -351,6 +364,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         }
         if let Some(bitmap_data) = self.bitmap_data_payload {
             bitmap_data.bitmap_data.restore_state(mc, bitmap_data.state);
+        }
+        if let Some((filter, state)) = self.displacement_map_filter_payload {
+            filter.restore_state(mc, state);
         }
         if let Some((transform, bits)) = self.color_transform_payload {
             transform.restore_snapshot_bits(bits);
