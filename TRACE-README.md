@@ -80,7 +80,7 @@ implicit archive export for remotely hosted SWFs. Do not wire the core archive
 methods into the Web Player; future web support would require a separate product
 decision and must remain disabled by default.
 
-Core's current full-runtime archive is schema version 51, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
+Core's current full-runtime archive is schema version 52, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
 cursor, and wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with typed node
 records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
 Production codecs cover AVM1 `MovieClipReference`, values, plain script objects/Array markers, `SuperObject` (`this`
@@ -134,9 +134,11 @@ state. Schema 50 reconnects active AVM1 Sound wrappers and multiple active
 single-pass event instances to a shared restored source handle, preserving
 `Sound.stop()` semantics. Schema 51 checkpoints registered AVM1 Sound source
 assets even while wrappers are inactive, preserving shared source identity
-across wrappers. External `loadSound()` sources/streaming, timeline
-streams/substreams, looped or enveloped sounds, and unsupported backends remain
-fail-closed. Unsupported button subclasses and state-child node kinds also
+across wrappers. Schema 52 captures active timeline streams with owner paths,
+stream start-frame/tag cursors, and decoder positions, then rebuilds them from
+the owner MovieClip's SWF data during cold restore. External `loadSound()`
+sources/streaming, timeline substreams, looped or enveloped sounds, and
+unsupported backends remain fail-closed. Unsupported button subclasses and state-child node kinds also
 remain fail-closed; supported state roots retain nested display graphs,
 including shape children inside MovieClips. Cold restore
 structurally validates mouse/drag paths before bootstrap and resolves them only

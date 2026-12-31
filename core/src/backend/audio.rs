@@ -37,6 +37,8 @@ mod decoders {
     pub enum Error {
         #[error("Too many sounds are playing")]
         TooManySounds,
+        #[error("Audio backend cannot restore a timeline stream checkpoint")]
+        CheckpointUnsupported,
     }
 }
 
@@ -153,6 +155,25 @@ pub trait AudioBackend: Any {
         clip_data: crate::tag_utils::SwfSlice,
         handle: &swf::SoundStreamHead,
     ) -> Result<SoundInstanceHandle, DecodeError>;
+
+    /// Whether this backend can resume a timeline stream at a saved decoder position.
+    fn supports_timeline_stream_checkpoints(&self) -> bool {
+        false
+    }
+
+    /// Starts a timeline stream after consuming audio up to its saved position.
+    fn start_stream_at_position(
+        &mut self,
+        clip_data: crate::tag_utils::SwfSlice,
+        handle: &swf::SoundStreamHead,
+        position_ms: f64,
+    ) -> Result<SoundInstanceHandle, DecodeError> {
+        if position_ms == 0.0 {
+            self.start_stream(clip_data, handle)
+        } else {
+            Err(DecodeError::CheckpointUnsupported)
+        }
+    }
 
     /// Starts playing a "stream" sound, which is an audio stream that is
     /// distributed among multiple chunks of a larger data stream such as a
@@ -517,6 +538,7 @@ impl<'gc> AudioManager<'gc> {
                 avm2_object: None,
                 avm2_sound_object: None,
                 stream_start_frame: None,
+                stream_start_tag_position: None,
             };
 
             if let Some(transform) = transform {
@@ -736,6 +758,7 @@ impl<'gc> AudioManager<'gc> {
     ) -> Option<Vec<ActiveSoundSnapshot>> {
         self.sounds
             .iter()
+            .filter(|sound| sound.stream_start_frame.is_none())
             .map(|sound| {
                 let sound_handle = sound.sound?;
                 let settings = sound.sound_info.as_ref()?;
@@ -804,6 +827,62 @@ impl<'gc> AudioManager<'gc> {
                 })
             })
             .collect()
+    }
+
+    /// Snapshot active timeline streams. Their source is recoverable from the
+    /// owning MovieClip's SWF data and saved stream-start tag cursor.
+    pub fn snapshot_timeline_streams(
+        &self,
+        audio: &dyn AudioBackend,
+    ) -> Option<Vec<crate::player_state::TimelineSoundStreamSnapshot>> {
+        self.sounds
+            .iter()
+            .filter(|sound| sound.stream_start_frame.is_some())
+            .map(|sound| {
+                let clip = sound.display_object?.as_movie_clip()?;
+                let snapshot = crate::player_state::TimelineSoundStreamSnapshot {
+                    display_path: crate::loader::snapshot_display_object_path(clip.into()),
+                    start_frame: sound.stream_start_frame?,
+                    start_tag_position: sound.stream_start_tag_position?,
+                    position_ms: audio.get_sound_position(sound.instance)?,
+                };
+                snapshot.is_valid().then_some(snapshot)
+            })
+            .collect()
+    }
+
+    /// Rebuild a timeline stream from its owning MovieClip and decoder cursor.
+    pub fn restore_timeline_stream(
+        &mut self,
+        audio: &mut dyn AudioBackend,
+        movie_clip: MovieClip<'gc>,
+        start_frame: u16,
+        start_tag_position: u64,
+        position_ms: f64,
+    ) -> Option<SoundInstanceHandle> {
+        if self.sounds.len() >= Self::MAX_SOUNDS {
+            return None;
+        }
+        let (data, stream_info) = movie_clip.audio_stream_source_at(start_tag_position)?;
+        let handle = audio
+            .start_stream_at_position(data, &stream_info, position_ms)
+            .ok()?;
+        let instance = SoundInstance {
+            sound: None,
+            sound_info: None,
+            instance: handle,
+            display_object: Some(movie_clip.into()),
+            transform: display_object::SoundTransform::default(),
+            avm1_object: None,
+            avm2_object: None,
+            avm2_sound_object: None,
+            stream_start_frame: Some(start_frame),
+            stream_start_tag_position: Some(start_tag_position),
+        };
+        audio.set_sound_transform(handle, self.transform_for_sound(&instance));
+        movie_clip.set_audio_stream_handle(handle);
+        self.sounds.push(instance);
+        Some(handle)
     }
 
     /// Rebuilds supported event-sound decoders and attaches their display
@@ -964,6 +1043,7 @@ impl<'gc> AudioManager<'gc> {
                 avm2_object: None,
                 avm2_sound_object: None,
                 stream_start_frame: None,
+                stream_start_tag_position: None,
             });
         }
         for sound in &restored {
@@ -1012,6 +1092,7 @@ impl<'gc> AudioManager<'gc> {
                 avm2_object: None,
                 avm2_sound_object: None,
                 stream_start_frame: Some(clip_frame),
+                stream_start_tag_position: Some(movie_clip.tag_stream_position()),
             };
             audio.set_sound_transform(handle, self.transform_for_sound(&instance));
             self.sounds.push(instance);
@@ -1040,6 +1121,7 @@ impl<'gc> AudioManager<'gc> {
                 avm2_object: None,
                 avm2_sound_object: None,
                 stream_start_frame: None,
+                stream_start_tag_position: None,
             };
             audio.set_sound_transform(handle, self.transform_for_sound(&instance));
             self.sounds.push(instance);
@@ -1283,8 +1365,64 @@ mod tests {
             avm2_object: None,
             avm2_sound_object: None,
             stream_start_frame: None,
+            stream_start_tag_position: None,
         });
         assert!(manager.has_active_sounds());
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn timeline_stream_checkpoint_restarts_at_saved_decoder_position() {
+        let mut tag_data = Vec::new();
+        let sample_rate = 5512_u16;
+        let mut block = vec![0_u8; usize::from(sample_rate) * 2];
+        for (index, sample) in block.chunks_exact_mut(2).enumerate() {
+            sample.copy_from_slice(&(index as i16).to_le_bytes());
+        }
+        let tag_code = 19_u16;
+        let long_header = (tag_code << 6) | 63;
+        tag_data.extend_from_slice(&long_header.to_le_bytes());
+        tag_data.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        tag_data.extend_from_slice(&block);
+        tag_data.extend_from_slice(&(1_u16 << 6).to_le_bytes());
+        tag_data.extend_from_slice(&0_u16.to_le_bytes());
+
+        let format = swf::SoundFormat {
+            compression: swf::AudioCompression::Uncompressed,
+            sample_rate,
+            is_stereo: false,
+            is_16_bit: true,
+        };
+        let stream_info = swf::SoundStreamHead {
+            stream_format: format,
+            playback_format: swf::SoundFormat {
+                compression: swf::AudioCompression::UncompressedUnknownEndian,
+                sample_rate,
+                is_stereo: false,
+                is_16_bit: true,
+            },
+            num_samples_per_block: sample_rate,
+            latency_seek: 0,
+        };
+        let mut mixer = AudioMixer::new(2, u32::from(sample_rate));
+        let handle = mixer
+            .start_stream_at_position(
+                crate::tag_utils::SwfSlice::from_bytes(tag_data.clone(), 10),
+                &stream_info,
+                100.0,
+            )
+            .unwrap();
+        let position = mixer.get_sound_position(handle).unwrap();
+        assert!((100.0..=101.0).contains(&position), "position={position}");
+        assert!(
+            mixer
+                .start_stream_at_position(
+                    crate::tag_utils::SwfSlice::from_bytes(tag_data, 10),
+                    &stream_info,
+                    2000.0,
+                )
+                .is_err()
+        );
     }
 }
 
@@ -1327,6 +1465,8 @@ pub struct SoundInstance<'gc> {
     avm2_sound_object: Option<SoundObject<'gc>>,
 
     stream_start_frame: Option<u16>,
+    /// Tag cursor at the first SoundStreamBlock frame, relative to clip tags.
+    stream_start_tag_position: Option<u64>,
 }
 
 /// A sound transform for a playing sound, for use by audio backends.

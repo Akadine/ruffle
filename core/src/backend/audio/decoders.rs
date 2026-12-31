@@ -43,6 +43,9 @@ pub enum Error {
 
     #[error("Too many sounds are playing")]
     TooManySounds,
+
+    #[error("Audio backend cannot restore a timeline stream checkpoint")]
+    CheckpointUnsupported,
 }
 
 /// An audio decoder. Can be used as an `Iterator` to return stereo sample frames.

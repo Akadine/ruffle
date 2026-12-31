@@ -1056,6 +1056,30 @@ impl<'gc> MovieClip<'gc> {
         self.0.tag_stream_pos.set(position);
     }
 
+    /// Rebuild the SWF tag slice needed to resume this clip's timeline audio.
+    pub(crate) fn audio_stream_source_at(
+        self,
+        tag_position: u64,
+    ) -> Option<(SwfSlice, swf::SoundStreamHead)> {
+        let stream_info = self.0.shared_cell().audio_stream_info.clone()?;
+        let mut slice = self.0.shared.get().swf_data.clone();
+        let clip_start = slice.start;
+        let clip_end = clip_start.checked_add(self.tag_stream_len())?;
+        let tag_position = usize::try_from(tag_position).ok()?;
+        let stream_start = clip_start.checked_add(tag_position)?;
+        if stream_start > clip_end {
+            return None;
+        }
+        slice.start = stream_start;
+        slice.end = clip_end;
+        Some((slice, stream_info))
+    }
+
+    /// Attach a restored timeline audio stream to this MovieClip.
+    pub(crate) fn set_audio_stream_handle(self, handle: SoundInstanceHandle) {
+        self.0.audio_stream.set(Some(handle));
+    }
+
     /// Replace the AVM1 wrapper when restoring a MovieClip instance checkpoint.
     pub(crate) fn restore_object1(self, mc: &Mutation<'gc>, object: Avm1Object<'gc>) {
         unlock!(Gc::write(mc, self.0), MovieClipData, object1).set(Some(object));

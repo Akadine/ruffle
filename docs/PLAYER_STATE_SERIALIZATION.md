@@ -1,10 +1,10 @@
 # Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 51. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 52. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 
-Schema 50 and earlier archives remain accepted; older MovieClip records default missing
+Schema 51 and earlier archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
 
@@ -63,9 +63,13 @@ SoundChannel wrapper restoration. Schema 49 adds empty AVM1 Sound wrapper target
 state. Schema 50 reconnects active AVM1 Sound wrappers and all their restartable single-pass event
 instances to one restored source SoundHandle, preserving `Sound.stop()` behavior across multiple
 active instances. Schema 51 checkpoints registered AVM1 Sound source assets even when wrappers are
-inactive, preserving shared source identity across wrapper nodes. AVM1 `loadSound()` external
-sources/streaming, timeline streams/substreams, looped or enveloped sounds, and unsupported backends
-remain fail-closed.
+inactive, preserving shared source identity across wrapper nodes. Schema 52
+captures active timeline streams with their stage-relative MovieClip owner,
+start frame, original SWF tag cursor, and decoder position. Restore recreates
+the decoder from the owning MovieClip's SWF data, advances it to the saved
+position, and reconnects the MovieClip's stream handle; unsupported audio
+backends fail closed. AVM1 `loadSound()` external sources/streaming, timeline
+substreams, looped or enveloped sounds remain fail-closed.
 
 Mouse and drag target paths are structurally validated before bootstrap and
 resolve only after the saved Stage tree is restored. A drag target must be

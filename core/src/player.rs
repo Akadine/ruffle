@@ -2663,6 +2663,16 @@ impl Player {
                     &avm1_sound_nodes,
                 )
                 .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            let timeline_streams = context
+                .audio_manager
+                .snapshot_timeline_streams(context.audio)
+                .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            if !timeline_streams.is_empty() && !context.audio.supports_timeline_stream_checkpoints()
+            {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             let mut avm1_runtime = crate::avm1::Avm1RuntimeSnapshot::capture(
                 context.avm1,
                 DisplayObject::Stage(context.stage),
@@ -2799,6 +2809,7 @@ impl Player {
                 stream_buffer_time: context.audio_manager.stream_buffer_time(),
                 active_sounds,
                 avm1_sound_sources,
+                timeline_streams,
             });
             let mut archive = graph.finish()?;
             archive.avm1_shared_objects = avm1_shared_objects;
@@ -3893,6 +3904,16 @@ impl Player {
             .is_some_and(|audio| !audio.active_sounds.is_empty())
             && !self.mutate_with_update_context(|context| {
                 context.audio.supports_event_sound_checkpoints()
+            })
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
+        if archive
+            .audio_manager
+            .as_ref()
+            .is_some_and(|audio| !audio.timeline_streams.is_empty())
+            && !self.mutate_with_update_context(|context| {
+                context.audio.supports_timeline_stream_checkpoints()
             })
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
@@ -5334,6 +5355,31 @@ impl Player {
                                 .attach_avm2_sound_object(instance, sound_object);
                         }
                     }
+                    for stream in &audio_manager.timeline_streams {
+                        let Some(DisplayObject::MovieClip(movie_clip)) =
+                            crate::loader::resolve_display_object_path(
+                                &stream.display_path,
+                                DisplayObject::Stage(context.stage),
+                                None,
+                            )
+                        else {
+                            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                        };
+                        if stream.start_frame > movie_clip.current_frame()
+                            || context
+                                .audio_manager
+                                .restore_timeline_stream(
+                                    context.audio,
+                                    movie_clip,
+                                    stream.start_frame,
+                                    stream.start_tag_position,
+                                    stream.position_ms,
+                                )
+                                .is_none()
+                        {
+                            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                        }
+                    }
                 }
                 rebind_restored_text_field_variables(context);
                 if let Some(timers) = &archive_for_restore.timers {
@@ -6476,6 +6522,121 @@ mod player_state_tests {
                     })
         });
         assert!(restored_source_state);
+    }
+
+    #[cfg(all(feature = "audio", feature = "serde"))]
+    #[test]
+    fn full_runtime_archive_cold_restores_timeline_stream_decoder_cursor() {
+        let sample_rate = 5512_u16;
+        let first_block = vec![0_u8; usize::from(sample_rate) * 2];
+        let second_block = first_block.clone();
+        let format = crate::backend::audio::swf::SoundFormat {
+            compression: crate::backend::audio::swf::AudioCompression::Uncompressed,
+            sample_rate,
+            is_stereo: false,
+            is_16_bit: true,
+        };
+        let header = swf::Header::default_with_swf_version(10);
+        let tags = vec![
+            swf::Tag::SoundStreamHead2(swf::SoundStreamHead {
+                stream_format: format,
+                playback_format: crate::backend::audio::swf::SoundFormat {
+                    compression:
+                        crate::backend::audio::swf::AudioCompression::UncompressedUnknownEndian,
+                    sample_rate,
+                    is_stereo: false,
+                    is_16_bit: true,
+                },
+                num_samples_per_block: sample_rate,
+                latency_seek: 0,
+            }),
+            swf::Tag::SoundStreamBlock(&first_block),
+            swf::Tag::ShowFrame,
+            swf::Tag::SoundStreamBlock(&second_block),
+            swf::Tag::ShowFrame,
+            swf::Tag::End,
+        ];
+        let mut swf_bytes = Vec::new();
+        swf::write::write_swf(&header, &tags, &mut swf_bytes).unwrap();
+        let movie = crate::tag_utils::SwfMovieData::from_data(
+            &swf_bytes,
+            "file:///timeline-stream-checkpoint.swf".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let source_player = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.run_frame();
+        source.mutate_with_update_context(|context| {
+            context.audio.tick();
+            context.audio.tick();
+        });
+        let archive = source.snapshot_runtime_archive(&"f".repeat(64)).unwrap();
+        let timeline_stream = archive
+            .audio_manager
+            .as_ref()
+            .and_then(|audio| audio.timeline_streams.first())
+            .expect("archive should capture the active timeline stream");
+        assert!(timeline_stream.position_ms > 0.0);
+        assert_eq!(
+            archive
+                .audio_manager
+                .as_ref()
+                .unwrap()
+                .timeline_streams
+                .len(),
+            1
+        );
+        let saved_position = timeline_stream.position_ms;
+        let mut schema51_compatible = serde_json::to_value(&archive).unwrap();
+        schema51_compatible["version"] = serde_json::json!(51);
+        schema51_compatible["audio_manager"]
+            .as_object_mut()
+            .unwrap()
+            .remove("timeline_streams");
+        assert!(
+            crate::player_state::PlayerStateArchive::from_json(
+                &serde_json::to_vec(&schema51_compatible).unwrap()
+            )
+            .is_ok()
+        );
+        let mut invalid_cursor = serde_json::to_value(&archive).unwrap();
+        invalid_cursor["audio_manager"]["timeline_streams"][0]["position_ms"] =
+            serde_json::json!(-1.0);
+        assert!(
+            crate::player_state::PlayerStateArchive::from_json(
+                &serde_json::to_vec(&invalid_cursor).unwrap()
+            )
+            .is_err()
+        );
+        let archive =
+            crate::player_state::PlayerStateArchive::from_json(&archive.to_json().unwrap())
+                .unwrap();
+        drop(source);
+
+        let restored_player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.mutate_with_update_context(|context| context.stop_all_sounds());
+        restored
+            .restore_runtime_archive(&archive, &"f".repeat(64))
+            .unwrap();
+        let restored_position = restored.mutate_with_update_context(|context| {
+            context
+                .audio_manager
+                .snapshot_timeline_streams(context.audio)
+                .and_then(|streams| streams.first().map(|stream| stream.position_ms))
+        });
+        let restored_position = restored_position.expect("timeline stream should be active");
+        assert!((saved_position - restored_position).abs() < 2.0);
     }
 
     #[cfg(all(feature = "audio", feature = "serde"))]

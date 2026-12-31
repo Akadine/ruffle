@@ -403,7 +403,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 51;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 52;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -590,6 +590,9 @@ pub struct AudioManagerSnapshot {
     /// wrappers that have not started an active instance yet.
     #[cfg_attr(feature = "serde", serde(default))]
     pub avm1_sound_sources: Vec<Avm1SoundSourceSnapshot>,
+    /// Active timeline sound streams, resumed from their saved SWF tag cursor.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub timeline_streams: Vec<TimelineSoundStreamSnapshot>,
 }
 
 /// One portable AVM1 Sound source and the wrappers that share its handle.
@@ -602,6 +605,37 @@ pub struct Avm1SoundSourceSnapshot {
     pub asset: SoundAssetSnapshot,
     /// AVM1 Sound graph nodes that reference this source.
     pub wrapper_nodes: Vec<NodeId>,
+}
+
+/// One active SWF timeline sound stream and its decoder cursor.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TimelineSoundStreamSnapshot {
+    /// Stage-relative MovieClip that owns the stream.
+    pub display_path: DisplayObjectPathSnapshot,
+    /// MovieClip frame where this stream began, used for timeline sync.
+    pub start_frame: u16,
+    /// Tag cursor in the owning MovieClip where the stream began.
+    pub start_tag_position: u64,
+    /// Current decoder position in milliseconds.
+    pub position_ms: f64,
+}
+
+impl TimelineSoundStreamSnapshot {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.display_path.anchor == DisplayObjectPathAnchor::Stage
+            && self.display_path.segments.iter().all(|segment| {
+                segment.kind != DisplayObjectPathKind::Other
+                    && segment
+                        .name
+                        .as_ref()
+                        .is_none_or(|name| name.to_wstring().is_some())
+            })
+            && self.start_frame > 0
+            && self.position_ms.is_finite()
+            && self.position_ms >= 0.0
+            && self.position_ms * 48.0 <= f64::from(u32::MAX)
+    }
 }
 
 /// Portable registered sound data needed to recreate an event-sound decoder.
@@ -1198,6 +1232,7 @@ impl PlayerStateArchive {
                     | 48
                     | 49
                     | 50
+                    | 51
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1284,6 +1319,22 @@ impl PlayerStateArchive {
                                 }))
                     })
             })
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        if self.audio_manager.as_ref().is_some_and(|audio| {
+            audio.active_sounds.len() + audio.timeline_streams.len()
+                > crate::backend::audio::AudioManager::MAX_SOUNDS
+                || audio
+                    .timeline_streams
+                    .iter()
+                    .enumerate()
+                    .any(|(index, stream)| {
+                        !stream.is_valid()
+                            || audio.timeline_streams[..index]
+                                .iter()
+                                .any(|previous| previous.display_path == stream.display_path)
+                    })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }

@@ -608,6 +608,35 @@ impl AudioMixer {
         Ok(handle)
     }
 
+    /// Starts a timeline stream at its saved wall-clock decoder position.
+    pub fn start_stream_at_position(
+        &mut self,
+        clip_data: SwfSlice,
+        stream_info: &swf::SoundStreamHead,
+        position_ms: f64,
+    ) -> Result<SoundInstanceHandle, DecodeError> {
+        if !position_ms.is_finite() || position_ms < 0.0 {
+            return Err(DecodeError::CheckpointUnsupported);
+        }
+        let mut stream = self.make_stream_from_swf_slice(stream_info, clip_data)?;
+        let frames = position_ms * f64::from(self.output_sample_rate) / 1000.0;
+        if !frames.is_finite() || frames > f64::from(u32::MAX) {
+            return Err(DecodeError::CheckpointUnsupported);
+        }
+        for _ in 0..frames.round() as u32 {
+            if stream.is_exhausted() {
+                return Err(DecodeError::CheckpointUnsupported);
+            }
+            stream.next();
+        }
+
+        let mut sound_instances = self
+            .sound_instances
+            .lock()
+            .expect("Cannot be called reentrant");
+        Ok(sound_instances.insert(SoundInstance::new_stream(stream)))
+    }
+
     /// Starts a sound.
     ///
     /// The sound must have been registered using `AudioMixer::register_sound`.
@@ -1137,6 +1166,22 @@ macro_rules! impl_audio_mixer_backend {
             stream_info: &swf::SoundStreamHead,
         ) -> Result<SoundInstanceHandle, DecodeError> {
             self.$mixer.start_stream(clip_data, stream_info)
+        }
+
+        #[inline]
+        fn supports_timeline_stream_checkpoints(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        fn start_stream_at_position(
+            &mut self,
+            clip_data: $crate::tag_utils::SwfSlice,
+            stream_info: &swf::SoundStreamHead,
+            position_ms: f64,
+        ) -> Result<SoundInstanceHandle, DecodeError> {
+            self.$mixer
+                .start_stream_at_position(clip_data, stream_info, position_ms)
         }
 
         #[inline]
