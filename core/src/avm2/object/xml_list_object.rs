@@ -1,8 +1,8 @@
 use crate::avm2::activation::Activation;
 use crate::avm2::api_version::ApiVersion;
 use crate::avm2::e4x::{
-    E4XNamespace, E4XNode, E4XNodeKind, handle_input_multiname, namespace_for_multiname,
-    string_to_multiname,
+    E4XNamespace, E4XNode, E4XNodeKind, E4XNodeRestoreBackup, handle_input_multiname,
+    namespace_for_multiname, string_to_multiname,
 };
 use crate::avm2::error::make_error_1089;
 use crate::avm2::function::FunctionArgs;
@@ -92,6 +92,17 @@ impl<'gc> XmlListObject<'gc> {
 
     pub fn set_dirty_flag(self) {
         self.0.target_dirty.set(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_test_is_clean(self) -> bool {
+        !self.0.target_dirty.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_test_target_is(self, expected: Object<'gc>) -> bool {
+        self.target_object()
+            .is_some_and(|target| Object::ptr_eq(target.as_object(), expected))
     }
 
     pub fn length(self) -> usize {
@@ -368,6 +379,71 @@ pub struct XmlListObjectData<'gc> {
     target_property: RefLock<Option<Multiname<'gc>>>,
 
     target_dirty: Cell<bool>,
+}
+
+/// Rollback snapshot of XMLList's intrinsic children and assignment target.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct XmlListObjectRestoreBackup<'gc> {
+    object: XmlListObject<'gc>,
+    children: Vec<E4XOrXml<'gc>>,
+    target_object: Option<XmlOrXmlListObject<'gc>>,
+    target_property: Option<Multiname<'gc>>,
+    target_dirty: bool,
+    nodes: Vec<E4XNodeRestoreBackup<'gc>>,
+}
+
+impl<'gc> XmlListObjectRestoreBackup<'gc> {
+    pub(crate) fn capture(object: XmlListObject<'gc>) -> Self {
+        let children = object.children().clone();
+        let nodes = E4XNodeRestoreBackup::capture_components(children.iter().map(E4XOrXml::node));
+        Self {
+            object,
+            children,
+            target_object: object.target_object(),
+            target_property: object.target_property(),
+            target_dirty: object.0.target_dirty.get(),
+            nodes,
+        }
+    }
+
+    pub(crate) fn related_objects(&self) -> Vec<Object<'gc>> {
+        let mut objects = self
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                E4XOrXml::Xml(xml) => Some((*xml).into()),
+                E4XOrXml::E4X(_) => None,
+            })
+            .collect::<Vec<Object<'gc>>>();
+        objects.extend(self.target_object.map(|target| target.as_object()));
+        objects.extend(
+            self.nodes
+                .iter()
+                .flat_map(E4XNodeRestoreBackup::related_objects),
+        );
+        objects
+    }
+
+    pub(crate) fn restore(self, mc: &Mutation<'gc>) {
+        self.object.set_children(mc, self.children);
+        unlock!(
+            Gc::write(mc, self.object.0),
+            XmlListObjectData,
+            target_object
+        )
+        .set(self.target_object);
+        *unlock!(
+            Gc::write(mc, self.object.0),
+            XmlListObjectData,
+            target_property
+        )
+        .borrow_mut() = self.target_property;
+        self.object.0.target_dirty.set(self.target_dirty);
+        for node in self.nodes {
+            node.restore(mc);
+        }
+    }
 }
 
 /// Holds either an `E4XNode` or an `XmlObject`. This can be converted

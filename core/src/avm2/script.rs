@@ -112,6 +112,8 @@ enum ObjectIntrinsicStateRestoreBackup<'gc> {
     Date(Option<(i64, u32)>),
     RegExp(crate::avm2::regexp::RegExp<'gc>),
     ByteArray(#[collect(require_static)] crate::avm2::bytearray::ByteArrayStorage),
+    Xml(crate::avm2::object::XmlObjectRestoreBackup<'gc>),
+    XmlList(crate::avm2::object::XmlListObjectRestoreBackup<'gc>),
 }
 
 impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
@@ -180,6 +182,16 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                 Object::ByteArrayObject(byte_array) => Some(
                     ObjectIntrinsicStateRestoreBackup::ByteArray(byte_array.storage().clone()),
                 ),
+                Object::XmlObject(xml) => {
+                    let backup = crate::avm2::object::XmlObjectRestoreBackup::capture(xml);
+                    pending.extend(backup.related_objects());
+                    Some(ObjectIntrinsicStateRestoreBackup::Xml(backup))
+                }
+                Object::XmlListObject(xml_list) => {
+                    let backup = crate::avm2::object::XmlListObjectRestoreBackup::capture(xml_list);
+                    pending.extend(backup.related_objects());
+                    Some(ObjectIntrinsicStateRestoreBackup::XmlList(backup))
+                }
                 Object::ClassObject(class_object) => {
                     pending.push(class_object.prototype());
                     None
@@ -232,6 +244,13 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
             ) => {
                 *byte_array.storage_mut() = storage;
             }
+            (Object::XmlObject(_), Some(ObjectIntrinsicStateRestoreBackup::Xml(xml))) => {
+                xml.restore(mc)
+            }
+            (
+                Object::XmlListObject(_),
+                Some(ObjectIntrinsicStateRestoreBackup::XmlList(xml_list)),
+            ) => xml_list.restore(mc),
             _ => {}
         }
     }

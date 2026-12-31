@@ -176,7 +176,7 @@ impl<'gc> E4XNamespace<'gc> {
     }
 }
 
-#[derive(Collect, Debug)]
+#[derive(Clone, Collect, Debug)]
 #[collect(no_drop)]
 pub enum E4XNodeKind<'gc> {
     Text(AvmString<'gc>),
@@ -189,6 +189,75 @@ pub enum E4XNodeKind<'gc> {
         children: Vec<E4XNode<'gc>>,
         namespaces: Vec<E4XNamespace<'gc>>,
     },
+}
+
+/// Rollback snapshot for an E4X node and its connected parent/child graph.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct E4XNodeRestoreBackup<'gc> {
+    node: E4XNode<'gc>,
+    parent: Option<E4XNode<'gc>>,
+    namespace: Option<E4XNamespace<'gc>>,
+    local_name: Option<AvmString<'gc>>,
+    kind: E4XNodeKind<'gc>,
+    notification: Option<FunctionObject<'gc>>,
+}
+
+impl<'gc> E4XNodeRestoreBackup<'gc> {
+    pub(crate) fn capture_component(root: E4XNode<'gc>) -> Vec<Self> {
+        Self::capture_components([root])
+    }
+
+    pub(crate) fn capture_components(roots: impl IntoIterator<Item = E4XNode<'gc>>) -> Vec<Self> {
+        let mut pending = roots.into_iter().collect::<Vec<_>>();
+        let mut seen = std::collections::HashSet::new();
+        let mut backups = Vec::new();
+
+        while let Some(node) = pending.pop() {
+            if !seen.insert(Gc::as_ptr(node.0) as usize) {
+                continue;
+            }
+
+            let kind = node.kind().clone();
+            if let E4XNodeKind::Element {
+                attributes,
+                children,
+                ..
+            } = &kind
+            {
+                pending.extend(attributes.iter().copied());
+                pending.extend(children.iter().copied());
+            }
+            let parent = node.parent();
+            pending.extend(parent);
+
+            backups.push(Self {
+                node,
+                parent,
+                namespace: node.namespace(),
+                local_name: node.local_name(),
+                kind,
+                notification: node.notification(),
+            });
+        }
+
+        backups
+    }
+
+    pub(crate) fn related_objects(&self) -> Vec<crate::avm2::object::Object<'gc>> {
+        self.notification
+            .map(crate::avm2::object::Object::FunctionObject)
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn restore(self, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.node.0), E4XNodeData, parent).set(self.parent);
+        unlock!(Gc::write(mc, self.node.0), E4XNodeData, namespace).set(self.namespace);
+        unlock!(Gc::write(mc, self.node.0), E4XNodeData, local_name).set(self.local_name);
+        *self.node.kind_mut(mc) = self.kind;
+        unlock!(Gc::write(mc, self.node.0), E4XNodeData, notification).set(self.notification);
+    }
 }
 
 impl<'gc> E4XNode<'gc> {

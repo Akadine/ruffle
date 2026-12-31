@@ -44,6 +44,8 @@ mod class;
 mod domain;
 pub(crate) mod dynamic_map;
 mod e4x;
+#[cfg(test)]
+pub(crate) use e4x::{E4XNode, E4XNodeKind};
 pub mod error;
 pub mod error_messages;
 mod events;

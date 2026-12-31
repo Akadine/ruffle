@@ -194,9 +194,11 @@ pub use crate::avm2::object::vertex_buffer_3d_object::{
 };
 pub use crate::avm2::object::worker_domain_object::{WorkerDomainObject, WorkerDomainObjectWeak};
 pub use crate::avm2::object::worker_object::{WorkerObject, WorkerObjectWeak};
+pub(crate) use crate::avm2::object::xml_list_object::XmlListObjectRestoreBackup;
 pub use crate::avm2::object::xml_list_object::{
     E4XOrXml, XmlListObject, XmlListObjectWeak, xml_list_allocator,
 };
+pub(crate) use crate::avm2::object::xml_object::XmlObjectRestoreBackup;
 pub use crate::avm2::object::xml_object::{
     NotificationCommand, XmlObject, XmlObjectWeak, xml_allocator,
 };

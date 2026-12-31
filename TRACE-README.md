@@ -172,8 +172,11 @@ checkpointed. XML rollback retains document declaration/doctype/status/loaded
 state, the `idMap` graph, and connected node identities, values, parent/sibling/
 child links, attributes, and cached `childNodes` arrays. Nested AVM2 base
 properties/slots/prototypes are also checkpointed. Rollback restores AVM2
-Array, Vector, Date, RegExp, and ByteArray intrinsic state; other AVM1 wrapper
-payloads and AVM2 intrinsic types remain to be covered.
+Array, Vector, Date, RegExp, ByteArray, XML, and XMLList intrinsic state. XML
+rollback preserves the wrapper's E4X node graph and node metadata; XMLList
+rollback preserves its child wrappers, assignment target/property, dirty flag,
+and referenced node graphs. Other AVM1 wrapper payloads and AVM2 intrinsic types
+remain to be covered.
 
 ## Checkpoint code and debug scalars
 

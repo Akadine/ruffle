@@ -14258,6 +14258,27 @@ mod player_state_tests {
                 crate::avm2::bytearray::ByteArrayStorage::from_vec(context, vec![11, 22, 33]);
             let byte_array =
                 crate::avm2::object::ByteArrayObject::from_storage(context, byte_array_storage);
+            let mut avm2_activation = crate::avm2::activation::Activation::from_nothing(context);
+            let xml_root = crate::avm2::E4XNode::element(
+                mc,
+                None,
+                AvmString::new_utf8(mc, "root"),
+                None,
+            );
+            let xml_child = crate::avm2::E4XNode::text(
+                mc,
+                AvmString::new_utf8(mc, "xml before"),
+                Some(xml_root),
+            );
+            xml_root.insert_at(mc, 0, xml_child);
+            let avm2_xml = crate::avm2::object::XmlObject::new(xml_root, &mut avm2_activation);
+            let avm2_xml_list = crate::avm2::object::XmlListObject::new_with_children(
+                &mut avm2_activation,
+                vec![crate::avm2::object::E4XOrXml::E4X(xml_child)],
+                Some(avm2_xml.into()),
+                None,
+            );
+            drop(avm2_activation);
             child.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointValue"),
                 crate::avm2::Value::Integer(77),
@@ -14288,6 +14309,16 @@ mod player_state_tests {
                 crate::avm2::Value::Object(byte_array.into()),
                 mc,
             );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "xml"),
+                crate::avm2::Value::Object(avm2_xml.into()),
+                mc,
+            );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "xmlList"),
+                crate::avm2::Value::Object(avm2_xml_list.into()),
+                mc,
+            );
             global.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointParent"),
                 crate::avm2::Value::Object(parent),
@@ -14306,6 +14337,31 @@ mod player_state_tests {
             date.set_date_time(None);
             regexp.regexp_mut(mc).set_last_index(9);
             byte_array.storage_mut().set_position(2);
+            let replacement_root = crate::avm2::E4XNode::element(
+                mc,
+                None,
+                AvmString::new_utf8(mc, "replacement"),
+                None,
+            );
+            let replacement_child = crate::avm2::E4XNode::text(
+                mc,
+                AvmString::new_utf8(mc, "xml changed"),
+                Some(replacement_root),
+            );
+            replacement_root.insert_at(mc, 0, replacement_child);
+            xml_root.set_local_name(AvmString::new_utf8(mc, "changedRoot"), mc);
+            *xml_child.kind_mut(mc) = crate::avm2::E4XNodeKind::Text(AvmString::new_utf8(
+                mc,
+                "xml changed",
+            ));
+            xml_root.remove_child(mc, xml_child);
+            xml_root.insert_at(mc, 0, replacement_child);
+            avm2_xml.set_node(mc, replacement_root);
+            avm2_xml_list.set_children(
+                mc,
+                vec![crate::avm2::object::E4XOrXml::E4X(replacement_child)],
+            );
+            avm2_xml_list.set_dirty_flag();
             context.avm2.restore_registry_backup(mc, avm2_backup);
 
             let Some(crate::avm2::Value::Object(restored_parent)) =
@@ -14340,6 +14396,17 @@ mod player_state_tests {
             else {
                 return false;
             };
+            let Some(crate::avm2::Value::Object(crate::avm2::Object::XmlObject(restored_xml))) =
+                restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "xml"))
+            else {
+                return false;
+            };
+            let Some(crate::avm2::Value::Object(crate::avm2::Object::XmlListObject(
+                restored_xml_list,
+            ))) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "xmlList"))
+            else {
+                return false;
+            };
             avm1_restored
                 && matches!(
                     restored_child.get_dynamic_property(AvmString::new_utf8(mc, "checkpointValue")),
@@ -14354,6 +14421,32 @@ mod player_state_tests {
                     .is_some_and(|date_time| date_time.timestamp_millis() == 123_456)
                 && restored_regexp.regexp().last_index() == 5
                 && restored_byte_array.storage().position() == 0
+                && crate::avm2::E4XNode::ptr_eq(restored_xml.node(), xml_root)
+                && restored_xml.node().length() == Some(1)
+                && restored_xml
+                    .node()
+                    .local_name()
+                    .is_some_and(|name| name.to_utf8_lossy() == "root")
+                && matches!(
+                    &*xml_root.kind(),
+                    crate::avm2::E4XNodeKind::Element { children, .. }
+                        if children.len() == 1
+                            && crate::avm2::E4XNode::ptr_eq(children[0], xml_child)
+                            && matches!(&*children[0].kind(), crate::avm2::E4XNodeKind::Text(value) if value.to_utf8_lossy() == "xml before")
+                )
+                && xml_child
+                    .parent()
+                    .is_some_and(|parent| crate::avm2::E4XNode::ptr_eq(parent, xml_root))
+                && restored_xml_list.node_child(0).is_some_and(|node| {
+                    crate::avm2::E4XNode::ptr_eq(node, xml_child)
+                })
+                && matches!(
+                    restored_xml_list.children().first(),
+                    Some(crate::avm2::object::E4XOrXml::E4X(node))
+                        if crate::avm2::E4XNode::ptr_eq(*node, xml_child)
+                )
+                && restored_xml_list.restore_test_is_clean()
+                && restored_xml_list.restore_test_target_is(restored_xml.into())
         });
 
         assert!(nested_state_restored);

@@ -2,8 +2,8 @@
 
 use crate::avm2::activation::Activation;
 use crate::avm2::e4x::{
-    E4XNamespace, E4XNode, E4XNodeKind, handle_input_multiname, namespace_for_multiname,
-    string_to_multiname,
+    E4XNamespace, E4XNode, E4XNodeKind, E4XNodeRestoreBackup, handle_input_multiname,
+    namespace_for_multiname, string_to_multiname,
 };
 use crate::avm2::error::make_error_1087;
 use crate::avm2::function::FunctionArgs;
@@ -62,6 +62,40 @@ pub struct XmlObjectData<'gc> {
     base: ScriptObjectData<'gc>,
 
     node: Lock<E4XNode<'gc>>,
+}
+
+/// Rollback snapshot of an XML wrapper and its connected E4X node graph.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct XmlObjectRestoreBackup<'gc> {
+    object: XmlObject<'gc>,
+    node: E4XNode<'gc>,
+    nodes: Vec<E4XNodeRestoreBackup<'gc>>,
+}
+
+impl<'gc> XmlObjectRestoreBackup<'gc> {
+    pub(crate) fn capture(object: XmlObject<'gc>) -> Self {
+        let node = object.node();
+        Self {
+            object,
+            node,
+            nodes: E4XNodeRestoreBackup::capture_component(node),
+        }
+    }
+
+    pub(crate) fn related_objects(&self) -> Vec<Object<'gc>> {
+        self.nodes
+            .iter()
+            .flat_map(E4XNodeRestoreBackup::related_objects)
+            .collect()
+    }
+
+    pub(crate) fn restore(self, mc: &Mutation<'gc>) {
+        self.object.set_node(mc, self.node);
+        for node in self.nodes {
+            node.restore(mc);
+        }
+    }
 }
 
 pub enum NotificationCommand {
