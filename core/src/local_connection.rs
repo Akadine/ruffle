@@ -65,14 +65,14 @@ impl<'gc> LocalConnectionKind<'gc> {
     }
 }
 
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct QueuedMessage<'gc> {
     source: LocalConnectionKind<'gc>,
     kind: QueuedMessageKind<'gc>,
 }
 
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub enum QueuedMessageKind<'gc> {
     Failure,
@@ -110,11 +110,11 @@ impl<'gc> QueuedMessageKind<'gc> {
 /// An opaque handle to an actively listening LocalConnection.
 /// Owning this handle represents ownership of a LocalConnection;
 /// However, a LocalConnection must be manually closed, you can't just Drop this handle.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LocalConnectionHandle(WString);
 
 /// Manages the collection of local connections.
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct LocalConnections<'gc> {
     connections: FnvHashMap<AvmString<'gc>, LocalConnectionKind<'gc>>,

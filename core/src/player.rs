@@ -411,6 +411,7 @@ pub(crate) struct RuntimeStateRestoreBackup<'gc> {
     action_queue: ActionQueue<'gc>,
     avm1_shared_objects: HashMap<String, Object<'gc>>,
     avm2_shared_objects: HashMap<String, SharedObjectObject<'gc>>,
+    local_connections: crate::local_connection::LocalConnections<'gc>,
     unbound_text_fields: Vec<EditText<'gc>>,
     current_context_menu: Option<ContextMenuState<'gc>>,
     mouse_data: MouseData<'gc>,
@@ -426,6 +427,7 @@ impl<'gc> RuntimeStateRestoreBackup<'gc> {
             action_queue: context.action_queue.clone(),
             avm1_shared_objects: context.avm1_shared_objects.clone(),
             avm2_shared_objects: context.avm2_shared_objects.clone(),
+            local_connections: context.local_connections.clone(),
             unbound_text_fields: context.unbound_text_fields.clone(),
             current_context_menu: context.current_context_menu.clone(),
             mouse_data: context.mouse_data.clone(),
@@ -441,6 +443,7 @@ impl<'gc> RuntimeStateRestoreBackup<'gc> {
         *context.action_queue = self.action_queue;
         *context.avm1_shared_objects = self.avm1_shared_objects;
         *context.avm2_shared_objects = self.avm2_shared_objects;
+        *context.local_connections = self.local_connections;
         *context.unbound_text_fields = self.unbound_text_fields;
         *context.current_context_menu = self.current_context_menu;
         *context.mouse_data = self.mouse_data;
@@ -15388,6 +15391,60 @@ mod player_state_tests {
         });
 
         assert!(nested_state_restored);
+    }
+
+    #[test]
+    fn runtime_restore_backups_reinstate_avm1_local_connection_registration() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/array_holes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+
+        let local_connection_restored = player.mutate_with_update_context(|context| {
+            let root_clip = context
+                .stage
+                .root_clip()
+                .expect("the restore regression player has a root clip");
+            let mut activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("local connection rollback regression"),
+                root_clip,
+            );
+            let object =
+                crate::avm1::Object::new(activation.strings(), None::<crate::avm1::Value<'_>>);
+            let local_connection =
+                crate::avm1::globals::local_connection::LocalConnection::new(activation.gc());
+            assert!(object.set_native(
+                activation.gc(),
+                crate::avm1::NativeObject::LocalConnection(local_connection),
+            ));
+            let name = crate::string::AvmString::new_utf8(activation.gc(), "rollback-check");
+            assert!(local_connection.connect(&mut activation, name, object));
+
+            let mut object_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable(
+                [object],
+                activation.context.renderer,
+            );
+            let runtime_backup = RuntimeStateRestoreBackup::capture(activation.context);
+            local_connection.disconnect(&mut activation);
+            assert!(!local_connection.is_connected());
+            assert!(!activation.context.local_connections.has_runtime_state());
+
+            runtime_backup.restore(activation.context);
+            object_backup.remove(0).restore(activation.gc());
+            local_connection.is_connected()
+                && activation.context.local_connections.has_runtime_state()
+        });
+
+        assert!(local_connection_restored);
     }
 
     #[cfg(feature = "serde")]

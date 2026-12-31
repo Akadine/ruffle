@@ -18,7 +18,7 @@ use gc_arena::{Collect, Gc};
 use ruffle_macros::istr;
 use std::cell::RefCell;
 
-#[derive(Debug, Collect)]
+#[derive(Clone, Debug, Collect)]
 #[collect(require_static)]
 struct LocalConnectionData {
     handle: RefCell<Option<LocalConnectionHandle>>,
@@ -29,6 +29,23 @@ struct LocalConnectionData {
 pub struct LocalConnection<'gc>(Gc<'gc, LocalConnectionData>);
 
 impl<'gc> LocalConnection<'gc> {
+    pub(crate) fn new(gc_context: &gc_arena::Mutation<'gc>) -> Self {
+        Self(Gc::new(
+            gc_context,
+            LocalConnectionData {
+                handle: RefCell::new(None),
+            },
+        ))
+    }
+
+    pub(crate) fn snapshot_state(self) -> LocalConnectionRestoreState {
+        LocalConnectionRestoreState(self.0.handle.borrow().clone())
+    }
+
+    pub(crate) fn restore_state(self, state: LocalConnectionRestoreState) {
+        *self.0.handle.borrow_mut() = state.0;
+    }
+
     pub fn cast(value: Value<'gc>) -> Option<Self> {
         if let Value::Object(object) = value
             && let NativeObject::LocalConnection(local_connection) = object.native()
@@ -149,6 +166,10 @@ impl<'gc> LocalConnection<'gc> {
     }
 }
 
+#[derive(Clone, Collect)]
+#[collect(require_static)]
+pub(crate) struct LocalConnectionRestoreState(Option<LocalConnectionHandle>);
+
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "connect" => method(connect; DONT_DELETE | DONT_ENUM);
     "send" => method(send; DONT_DELETE | DONT_ENUM);
@@ -178,12 +199,7 @@ fn constructor<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     this.set_native(
         activation.gc(),
-        NativeObject::LocalConnection(LocalConnection(Gc::new(
-            activation.gc(),
-            LocalConnectionData {
-                handle: RefCell::new(None),
-            },
-        ))),
+        NativeObject::LocalConnection(LocalConnection::new(activation.gc())),
     );
     Ok(this.into())
 }
