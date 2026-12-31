@@ -9,7 +9,7 @@ use crate::backend::ui::MouseCursor;
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, InteractiveObject, TDisplayObject, TInteractiveObject};
 use crate::input::InputManagerSnapshot;
-use crate::player::{DragObject, MouseData};
+use crate::player::DragObject;
 use crate::string::AvmString;
 use crate::tag_utils::{SwfMovieData, SwfMovieDataSnapshot};
 use gc_arena::{Gc, GcWeak, Mutation};
@@ -406,7 +406,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 55;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 56;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -831,60 +831,191 @@ pub struct DisplayObjectPathSnapshot {
     pub segments: Vec<DisplayObjectPathSegment>,
 }
 
-/// Stable stage-relative mouse interaction and cursor state.
+/// Display-object scalar state omitted by standalone AVM2 StageObject nodes.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct DetachedDisplayRootSnapshot {
+    matrix_bits: [u32; 4],
+    translation_twips: [i32; 2],
+    visible: bool,
+}
+
+fn capture_detached_display_root<'gc>(
+    root: DisplayObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<(NodeId, DetachedDisplayRootSnapshot), PlayerStateGraphError> {
+    let matrix = root.base().matrix();
+    let state = DetachedDisplayRootSnapshot {
+        matrix_bits: [
+            matrix.a.to_bits(),
+            matrix.b.to_bits(),
+            matrix.c.to_bits(),
+            matrix.d.to_bits(),
+        ],
+        translation_twips: [matrix.tx.get(), matrix.ty.get()],
+        visible: root.visible(),
+    };
+    let node_id = if let Some(object) = root.object1() {
+        object.snapshot_node(context.gc_context, graph)?
+    } else if let Some(stage_object) = root.object2() {
+        crate::avm2::player_state::snapshot_object_root(
+            crate::avm2::Object::StageObject(stage_object),
+            context,
+            graph,
+        )?
+    } else {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    };
+    graph.add_root(node_id);
+    Ok((node_id, state))
+}
+
+fn restore_detached_display_root<'gc>(
+    path: &DisplayObjectPathSnapshot,
+    node_id: NodeId,
+    state: Option<&DetachedDisplayRootSnapshot>,
+    context: &mut UpdateContext<'gc>,
+    graph: &RestoredPlayerGraph<'gc>,
+) -> Option<DisplayObject<'gc>> {
+    let root = if matches!(
+        graph.type_tag(node_id),
+        Some("avm1.display_object.v1") | Some("avm1.button.v1") | Some("avm1.edit_text.v1")
+    ) {
+        crate::avm1::Object::from_snapshot_node(graph, node_id)
+            .ok()?
+            .as_display_object()?
+    } else {
+        crate::avm2::player_state::restored_stage_object_display(graph, node_id).ok()??
+    };
+    let root_segment = path.segments.first()?;
+    root.set_depth(root_segment.depth);
+    if let Some(name) = root_segment
+        .name
+        .as_ref()
+        .and_then(|name| name.to_wstring())
+    {
+        root.set_name(context.gc_context, AvmString::new(context.gc_context, name));
+    }
+    if let Some(state) = state {
+        root.set_matrix(ruffle_render::matrix::Matrix {
+            a: f32::from_bits(state.matrix_bits[0]),
+            b: f32::from_bits(state.matrix_bits[1]),
+            c: f32::from_bits(state.matrix_bits[2]),
+            d: f32::from_bits(state.matrix_bits[3]),
+            tx: Twips::new(state.translation_twips[0]),
+            ty: Twips::new(state.translation_twips[1]),
+        });
+        root.set_visible(context, state.visible);
+    }
+    Some(root)
+}
+
+/// Stable stage-relative or detached mouse interaction and cursor state.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MouseDataSnapshot {
     custom_cursors: Vec<SnapshotString>,
     current_custom_cursor: Option<SnapshotString>,
     hovered: Option<DisplayObjectPathSnapshot>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    hovered_node_id: Option<NodeId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    hovered_root_state: Option<DetachedDisplayRootSnapshot>,
     pressed: Option<DisplayObjectPathSnapshot>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pressed_node_id: Option<NodeId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pressed_root_state: Option<DetachedDisplayRootSnapshot>,
     right_pressed: Option<DisplayObjectPathSnapshot>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    right_pressed_node_id: Option<NodeId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    right_pressed_root_state: Option<DetachedDisplayRootSnapshot>,
     middle_pressed: Option<DisplayObjectPathSnapshot>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    middle_pressed_node_id: Option<NodeId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    middle_pressed_root_state: Option<DetachedDisplayRootSnapshot>,
     forced_cursor: Option<u8>,
     updating_drop_target: bool,
 }
 
 impl MouseDataSnapshot {
-    pub(crate) fn capture<'gc>(mouse_data: &MouseData<'gc>) -> Self {
-        let mut custom_cursors = mouse_data
-            .custom_cursors
-            .iter()
-            .map(|cursor| SnapshotString::from_wstr(cursor.as_wstr()))
-            .collect::<Vec<_>>();
+    pub(crate) fn capture<'gc>(
+        mut custom_cursors: Vec<SnapshotString>,
+        current_custom_cursor: Option<SnapshotString>,
+        hovered: Option<InteractiveObject<'gc>>,
+        pressed: Option<InteractiveObject<'gc>>,
+        right_pressed: Option<InteractiveObject<'gc>>,
+        middle_pressed: Option<InteractiveObject<'gc>>,
+        forced_cursor: Option<MouseCursor>,
+        updating_drop_target: bool,
+        context: &mut UpdateContext<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<Self, PlayerStateGraphError> {
         custom_cursors.sort_by(|left, right| {
             left.wide
                 .cmp(&right.wide)
                 .then_with(|| left.units.cmp(&right.units))
         });
-        let display_path = |object: Option<InteractiveObject<'gc>>| {
-            object.map(|object| {
-                crate::loader::snapshot_display_object_path(object.as_displayobject())
-            })
+        let mut display_target = |object: Option<InteractiveObject<'gc>>| -> Result<
+            (
+                Option<DisplayObjectPathSnapshot>,
+                Option<NodeId>,
+                Option<DetachedDisplayRootSnapshot>,
+            ),
+            PlayerStateGraphError,
+        > {
+            let Some(object) = object else {
+                return Ok((None, None, None));
+            };
+            let (path, detached_root) =
+                crate::loader::snapshot_display_object_path_with_detached_root(
+                    object.as_displayobject(),
+                );
+            let (node_id, state) = if let Some(root) = detached_root {
+                let (node_id, state) = capture_detached_display_root(root, context, graph)?;
+                (Some(node_id), Some(state))
+            } else {
+                (None, None)
+            };
+            Ok((Some(path), node_id, state))
         };
-        Self {
+        let (hovered, hovered_node_id, hovered_root_state) = display_target(hovered)?;
+        let (pressed, pressed_node_id, pressed_root_state) = display_target(pressed)?;
+        let (right_pressed, right_pressed_node_id, right_pressed_root_state) =
+            display_target(right_pressed)?;
+        let (middle_pressed, middle_pressed_node_id, middle_pressed_root_state) =
+            display_target(middle_pressed)?;
+        Ok(Self {
             custom_cursors,
-            current_custom_cursor: mouse_data
-                .current_custom_cursor
-                .map(|cursor| SnapshotString::from_wstr(cursor.as_wstr())),
-            hovered: display_path(mouse_data.hovered),
-            pressed: display_path(mouse_data.pressed),
-            right_pressed: display_path(mouse_data.right_pressed),
-            middle_pressed: display_path(mouse_data.middle_pressed),
-            forced_cursor: mouse_data.forced_cursor.map(|cursor| match cursor {
+            current_custom_cursor,
+            hovered,
+            hovered_node_id,
+            hovered_root_state,
+            pressed,
+            pressed_node_id,
+            pressed_root_state,
+            right_pressed,
+            right_pressed_node_id,
+            right_pressed_root_state,
+            middle_pressed,
+            middle_pressed_node_id,
+            middle_pressed_root_state,
+            forced_cursor: forced_cursor.map(|cursor| match cursor {
                 MouseCursor::Arrow => 0,
                 MouseCursor::Hand => 1,
                 MouseCursor::IBeam => 2,
                 MouseCursor::Grab => 3,
             }),
-            updating_drop_target: mouse_data.updating_drop_target,
-        }
+            updating_drop_target,
+        })
     }
 
     pub(crate) fn is_valid(&self) -> bool {
         let valid_path = |path: &DisplayObjectPathSnapshot| {
-            path.anchor == DisplayObjectPathAnchor::Stage
-                && path.segments.len() <= 512
+            path.segments.len() <= 512
                 && path.segments.iter().all(|segment| {
                     segment
                         .name
@@ -892,6 +1023,25 @@ impl MouseDataSnapshot {
                         .is_none_or(|name| name.to_wstring().is_some())
                 })
         };
+        let valid_target =
+            |path: Option<&DisplayObjectPathSnapshot>,
+             node_id: Option<NodeId>,
+             state: Option<&DetachedDisplayRootSnapshot>| match path {
+                None => node_id.is_none() && state.is_none(),
+                Some(path) if path.anchor == DisplayObjectPathAnchor::Stage => {
+                    node_id.is_none() && state.is_none() && valid_path(path)
+                }
+                Some(path) => {
+                    node_id.is_some()
+                        && state.is_some_and(|state| {
+                            state
+                                .matrix_bits
+                                .iter()
+                                .all(|bits| f32::from_bits(*bits).is_finite())
+                        })
+                        && valid_path(path)
+                }
+            };
         let custom_cursors = self
             .custom_cursors
             .iter()
@@ -908,61 +1058,160 @@ impl MouseDataSnapshot {
             && self.forced_cursor.is_none_or(|cursor| cursor <= 3)
             && !(self.current_custom_cursor.is_some() && self.forced_cursor.is_some())
             && !self.updating_drop_target
-            && [
+            && valid_target(
                 self.hovered.as_ref(),
+                self.hovered_node_id,
+                self.hovered_root_state.as_ref(),
+            )
+            && valid_target(
                 self.pressed.as_ref(),
+                self.pressed_node_id,
+                self.pressed_root_state.as_ref(),
+            )
+            && valid_target(
                 self.right_pressed.as_ref(),
+                self.right_pressed_node_id,
+                self.right_pressed_root_state.as_ref(),
+            )
+            && valid_target(
                 self.middle_pressed.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .all(valid_path)
+                self.middle_pressed_node_id,
+                self.middle_pressed_root_state.as_ref(),
+            )
+    }
+
+    fn detached_root_node_ids(&self) -> impl Iterator<Item = NodeId> {
+        [
+            self.hovered_node_id,
+            self.pressed_node_id,
+            self.right_pressed_node_id,
+            self.middle_pressed_node_id,
+        ]
+        .into_iter()
+        .flatten()
     }
 
     fn resolve_target<'gc>(
         path: &DisplayObjectPathSnapshot,
-        context: &UpdateContext<'gc>,
+        node_id: Option<NodeId>,
+        state: Option<&DetachedDisplayRootSnapshot>,
+        context: &mut UpdateContext<'gc>,
+        graph: &RestoredPlayerGraph<'gc>,
     ) -> Option<InteractiveObject<'gc>> {
-        crate::loader::resolve_display_object_path(path, DisplayObject::Stage(context.stage), None)?
-            .as_interactive()
+        let detached_root = match path.anchor {
+            DisplayObjectPathAnchor::Stage => None,
+            DisplayObjectPathAnchor::DetachedRoot => Some(restore_detached_display_root(
+                path, node_id?, state, context, graph,
+            )?),
+        };
+        crate::loader::resolve_display_object_path(
+            path,
+            DisplayObject::Stage(context.stage),
+            detached_root,
+        )?
+        .as_interactive()
     }
 
-    fn resolve_optional_target<'gc>(
+    fn can_restore_optional_target<'gc>(
         path: Option<&DisplayObjectPathSnapshot>,
+        node_id: Option<NodeId>,
         context: &UpdateContext<'gc>,
-    ) -> Option<Option<InteractiveObject<'gc>>> {
+    ) -> bool {
         match path {
-            Some(path) => Self::resolve_target(path, context).map(Some),
-            None => Some(None),
+            Some(path) if path.anchor == DisplayObjectPathAnchor::Stage => {
+                node_id.is_none()
+                    && crate::loader::resolve_display_object_path(
+                        path,
+                        DisplayObject::Stage(context.stage),
+                        None,
+                    )
+                    .and_then(DisplayObject::as_interactive)
+                    .is_some()
+            }
+            Some(path) => path.anchor == DisplayObjectPathAnchor::DetachedRoot && node_id.is_some(),
+            None => node_id.is_none(),
         }
     }
 
     pub(crate) fn can_restore_in<'gc>(&self, context: &UpdateContext<'gc>) -> bool {
         self.is_valid()
-            && Self::resolve_optional_target(self.hovered.as_ref(), context).is_some()
-            && Self::resolve_optional_target(self.pressed.as_ref(), context).is_some()
-            && Self::resolve_optional_target(self.right_pressed.as_ref(), context).is_some()
-            && Self::resolve_optional_target(self.middle_pressed.as_ref(), context).is_some()
+            && Self::can_restore_optional_target(
+                self.hovered.as_ref(),
+                self.hovered_node_id,
+                context,
+            )
+            && Self::can_restore_optional_target(
+                self.pressed.as_ref(),
+                self.pressed_node_id,
+                context,
+            )
+            && Self::can_restore_optional_target(
+                self.right_pressed.as_ref(),
+                self.right_pressed_node_id,
+                context,
+            )
+            && Self::can_restore_optional_target(
+                self.middle_pressed.as_ref(),
+                self.middle_pressed_node_id,
+                context,
+            )
     }
 
-    pub(crate) fn restore_into<'gc>(&self, context: &mut UpdateContext<'gc>) -> bool {
+    fn resolve_optional_target<'gc>(
+        path: Option<&DisplayObjectPathSnapshot>,
+        node_id: Option<NodeId>,
+        state: Option<&DetachedDisplayRootSnapshot>,
+        context: &mut UpdateContext<'gc>,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Option<Option<InteractiveObject<'gc>>> {
+        match path {
+            Some(path) => Self::resolve_target(path, node_id, state, context, graph).map(Some),
+            None => Some(None),
+        }
+    }
+
+    pub(crate) fn restore_into<'gc>(
+        &self,
+        context: &mut UpdateContext<'gc>,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> bool {
         if !self.can_restore_in(context) {
             return false;
         }
-        let Some(hovered) = Self::resolve_optional_target(self.hovered.as_ref(), context) else {
+        let Some(hovered) = Self::resolve_optional_target(
+            self.hovered.as_ref(),
+            self.hovered_node_id,
+            self.hovered_root_state.as_ref(),
+            context,
+            graph,
+        ) else {
             return false;
         };
-        let Some(pressed) = Self::resolve_optional_target(self.pressed.as_ref(), context) else {
+        let Some(pressed) = Self::resolve_optional_target(
+            self.pressed.as_ref(),
+            self.pressed_node_id,
+            self.pressed_root_state.as_ref(),
+            context,
+            graph,
+        ) else {
             return false;
         };
-        let Some(right_pressed) =
-            Self::resolve_optional_target(self.right_pressed.as_ref(), context)
-        else {
+        let Some(right_pressed) = Self::resolve_optional_target(
+            self.right_pressed.as_ref(),
+            self.right_pressed_node_id,
+            self.right_pressed_root_state.as_ref(),
+            context,
+            graph,
+        ) else {
             return false;
         };
-        let Some(middle_pressed) =
-            Self::resolve_optional_target(self.middle_pressed.as_ref(), context)
-        else {
+        let Some(middle_pressed) = Self::resolve_optional_target(
+            self.middle_pressed.as_ref(),
+            self.middle_pressed_node_id,
+            self.middle_pressed_root_state.as_ref(),
+            context,
+            graph,
+        ) else {
             return false;
         };
         self.restore_remaining_into(context, hovered, pressed, right_pressed, middle_pressed)
@@ -1012,15 +1261,6 @@ impl MouseDataSnapshot {
     }
 }
 
-/// Display-object scalar state not contained in an AVM2 StageObject graph node.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-struct DetachedDragTargetSnapshot {
-    matrix_bits: [u32; 4],
-    translation_twips: [i32; 2],
-    visible: bool,
-}
-
 /// Active drag state bound to a stage-relative or detached display target.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1031,7 +1271,7 @@ pub struct DragObjectSnapshot {
     target_node_id: Option<NodeId>,
     /// Root transform/visibility omitted by the standalone AVM2 object codecs.
     #[cfg_attr(feature = "serde", serde(default))]
-    detached_root_state: Option<DetachedDragTargetSnapshot>,
+    detached_root_state: Option<DetachedDisplayRootSnapshot>,
     last_mouse_position_twips: [i32; 2],
     lock_center: bool,
     constraint_twips: [i32; 4],
@@ -1048,35 +1288,11 @@ impl DragObjectSnapshot {
     ) -> Result<Self, PlayerStateGraphError> {
         let (target, detached_root) =
             crate::loader::snapshot_display_object_path_with_detached_root(display_object);
-        let detached_root_state = detached_root.map(|root| {
-            let matrix = root.base().matrix();
-            DetachedDragTargetSnapshot {
-                matrix_bits: [
-                    matrix.a.to_bits(),
-                    matrix.b.to_bits(),
-                    matrix.c.to_bits(),
-                    matrix.d.to_bits(),
-                ],
-                translation_twips: [matrix.tx.get(), matrix.ty.get()],
-                visible: root.visible(),
-            }
-        });
-        let target_node_id = if let Some(detached_root) = detached_root {
-            let node_id = if let Some(object) = detached_root.object1() {
-                object.snapshot_node(context.gc_context, graph)?
-            } else if let Some(stage_object) = detached_root.object2() {
-                crate::avm2::player_state::snapshot_object_root(
-                    crate::avm2::Object::StageObject(stage_object),
-                    context,
-                    graph,
-                )?
-            } else {
-                return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-            };
-            graph.add_root(node_id);
-            Some(node_id)
+        let (target_node_id, detached_root_state) = if let Some(detached_root) = detached_root {
+            let (node_id, state) = capture_detached_display_root(detached_root, context, graph)?;
+            (Some(node_id), Some(state))
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             target,
@@ -1125,41 +1341,16 @@ impl DragObjectSnapshot {
         context: &mut UpdateContext<'gc>,
         graph: &RestoredPlayerGraph<'gc>,
     ) -> Option<DisplayObject<'gc>> {
-        let detached_root = self.target_node_id.and_then(|node_id| {
-            if matches!(
-                graph.type_tag(node_id),
-                Some("avm1.display_object.v1") | Some("avm1.button.v1") | Some("avm1.edit_text.v1")
-            ) {
-                return crate::avm1::Object::from_snapshot_node(graph, node_id)
-                    .ok()?
-                    .as_display_object();
-            }
-            crate::avm2::player_state::restored_stage_object_display(graph, node_id)
-                .ok()
-                .flatten()
-        });
-        if let Some(root) = detached_root {
-            let root_segment = self.target.segments.first()?;
-            root.set_depth(root_segment.depth);
-            if let Some(name) = root_segment
-                .name
-                .as_ref()
-                .and_then(|name| name.to_wstring())
-            {
-                root.set_name(context.gc_context, AvmString::new(context.gc_context, name));
-            }
-            if let Some(state) = &self.detached_root_state {
-                root.set_matrix(ruffle_render::matrix::Matrix {
-                    a: f32::from_bits(state.matrix_bits[0]),
-                    b: f32::from_bits(state.matrix_bits[1]),
-                    c: f32::from_bits(state.matrix_bits[2]),
-                    d: f32::from_bits(state.matrix_bits[3]),
-                    tx: Twips::new(state.translation_twips[0]),
-                    ty: Twips::new(state.translation_twips[1]),
-                });
-                root.set_visible(context, state.visible);
-            }
-        }
+        let detached_root = match self.target.anchor {
+            DisplayObjectPathAnchor::Stage => None,
+            DisplayObjectPathAnchor::DetachedRoot => Some(restore_detached_display_root(
+                &self.target,
+                self.target_node_id?,
+                self.detached_root_state.as_ref(),
+                context,
+                graph,
+            )?),
+        };
         crate::loader::resolve_display_object_path(
             &self.target,
             DisplayObject::Stage(context.stage),
@@ -1359,6 +1550,7 @@ impl PlayerStateArchive {
                     | 52
                     | 53
                     | 54
+                    | 55
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1383,6 +1575,21 @@ impl PlayerStateArchive {
             .as_ref()
             .is_some_and(|mouse_data| !mouse_data.is_valid())
         {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        if self.mouse_data.as_ref().is_some_and(|mouse_data| {
+            mouse_data.detached_root_node_ids().any(|node_id| {
+                !self.root_nodes.contains(&node_id)
+                    || !self.nodes.iter().any(|node| {
+                        node.id == node_id
+                            && (matches!(
+                                node.type_tag.as_str(),
+                                "avm1.display_object.v1" | "avm1.button.v1" | "avm1.edit_text.v1"
+                            ) || (node.type_tag.starts_with("ruffle.avm2.")
+                                && node.type_tag.ends_with("stage_object.v1")))
+                    })
+            })
+        }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
         if self

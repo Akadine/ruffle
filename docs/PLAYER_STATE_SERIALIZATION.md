@@ -1,10 +1,10 @@
 # Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 55. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 56. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 
-Schema 54 and earlier archives remain accepted; older MovieClip records default missing
+Schema 55 and earlier archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
 
@@ -73,6 +73,8 @@ EditText paths, built-in actions, and graph-backed AVM1/AVM2 custom callbacks.
 Schema 54 adds graph-rooted detached drag targets for supported AVM1 wrappers
 and AVM2 display objects. Schema 55 also preserves detached-root transforms and
 visibility, which standalone AVM2 StageObject nodes do not otherwise carry.
+Schema 56 graph-roots detached mouse hover and button-press targets for AVM1 and
+AVM2 objects, preserving shared target identity and detached-root state.
 The host popup is recreated by the Desktop UI; detached callback targets and
 unsupported callback graphs fail closed. AVM1 `loadSound()` external
 sources/streaming, timeline substreams, looped or enveloped sounds remain

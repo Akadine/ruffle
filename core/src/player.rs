@@ -2844,6 +2844,49 @@ impl Player {
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
                 );
             }
+            let mouse_custom_cursors = context
+                .mouse_data
+                .custom_cursors
+                .iter()
+                .map(|cursor| crate::player_state::SnapshotString::from_wstr(cursor.as_wstr()))
+                .collect::<Vec<_>>();
+            let (
+                mouse_current_custom_cursor,
+                mouse_hovered,
+                mouse_pressed,
+                mouse_right_pressed,
+                mouse_middle_pressed,
+                mouse_forced_cursor,
+                mouse_updating_drop_target,
+            ) = (
+                context
+                    .mouse_data
+                    .current_custom_cursor
+                    .map(|cursor| crate::player_state::SnapshotString::from_wstr(cursor.as_wstr())),
+                context.mouse_data.hovered,
+                context.mouse_data.pressed,
+                context.mouse_data.right_pressed,
+                context.mouse_data.middle_pressed,
+                context.mouse_data.forced_cursor,
+                context.mouse_data.updating_drop_target,
+            );
+            let mouse_data = crate::player_state::MouseDataSnapshot::capture(
+                mouse_custom_cursors,
+                mouse_current_custom_cursor,
+                mouse_hovered,
+                mouse_pressed,
+                mouse_right_pressed,
+                mouse_middle_pressed,
+                mouse_forced_cursor,
+                mouse_updating_drop_target,
+                context,
+                &mut graph,
+            )?;
+            if !mouse_data.is_valid() {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             let mut archive = graph.finish()?;
             archive.avm1_shared_objects = avm1_shared_objects;
             archive.avm2_shared_objects = avm2_shared_object_records;
@@ -2851,12 +2894,6 @@ impl Player {
             archive.current_context_menu = current_context_menu;
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
-            let mouse_data = crate::player_state::MouseDataSnapshot::capture(context.mouse_data);
-            if !mouse_data.is_valid() {
-                return Err(
-                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
-                );
-            }
             archive.mouse_data = Some(mouse_data);
             archive.drag_object = drag_object;
             context.load_manager.append_snapshot_records(
@@ -5443,6 +5480,11 @@ impl Player {
                 {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
+                if let Some(mouse_data) = &archive_for_restore.mouse_data
+                    && !mouse_data.restore_into(context, &graph)
+                {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
                 Ok::<_, PlayerStateOperationError>(())
             })();
             restore_shells.clear();
@@ -5451,11 +5493,6 @@ impl Player {
         self.restore_state_header(&archive.header)?;
         if let Some(input) = &archive.input
             && !input.restore_into(&mut self.input)
-        {
-            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
-        }
-        if let Some(mouse_data) = &archive.mouse_data
-            && !self.mutate_with_update_context(|context| mouse_data.restore_into(context))
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
@@ -15574,6 +15611,11 @@ mod player_state_tests {
                 .object1()
                 .expect("AVM1 EditText should have its wrapper object");
             parent.remove_child(context, display);
+            let interactive = display
+                .as_interactive()
+                .expect("detached EditText should remain mouse-interactive");
+            context.mouse_data.hovered = Some(interactive);
+            context.mouse_data.pressed = Some(interactive);
             context.avm1.push(Value::Object(object));
             *context.drag_object = Some(crate::player::DragObject {
                 display_object: display,
@@ -15621,6 +15663,14 @@ mod player_state_tests {
             context.drag_object.as_ref().is_some_and(|drag| {
                 drag.display_object.as_edit_text().is_some()
                     && drag.display_object.parent().is_none()
+                    && crate::display_object::InteractiveObject::option_ptr_eq(
+                        context.mouse_data.hovered,
+                        drag.display_object.as_interactive(),
+                    )
+                    && crate::display_object::InteractiveObject::option_ptr_eq(
+                        context.mouse_data.pressed,
+                        drag.display_object.as_interactive(),
+                    )
                     && drag.last_mouse_position.x.get() == 360
                     && drag.last_mouse_position.y.get() == 540
                     && drag.constraint.x_max.get() == 600
@@ -15730,6 +15780,118 @@ mod player_state_tests {
             })
         });
         assert!(drag_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_detached_avm2_mouse_targets() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/statictext_text/test.swf");
+        let swf_hash = "c".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let movie = context
+                .stage
+                .root_clip()
+                .expect("AVM2 fixture should have a root MovieClip")
+                .movie();
+            let target = crate::display_object::MovieClip::new(movie, context.gc_context);
+            let stage_object = crate::avm2::object::StageObject::for_display_object(
+                context.gc_context,
+                target.into(),
+                context.avm2.classes().movieclip,
+            );
+            target.set_object2(context, stage_object);
+            target.set_name(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "detachedAvm2MouseTarget"),
+            );
+            target.set_depth(4800);
+            target.set_x(swf::Twips::from_pixels(16.0));
+            target.set_y(swf::Twips::from_pixels(26.0));
+            target.set_visible(context, false);
+            let interactive = crate::display_object::DisplayObject::from(target)
+                .as_interactive()
+                .expect("MovieClip should be mouse-interactive");
+            context.mouse_data.hovered = Some(interactive);
+            context.mouse_data.pressed = Some(interactive);
+            context.mouse_data.right_pressed = Some(interactive);
+            context.mouse_data.middle_pressed = Some(interactive);
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let archive_json = serde_json::to_value(&archive).unwrap();
+        assert_eq!(
+            archive_json["mouse_data"]["hovered"]["anchor"],
+            "detached_root"
+        );
+        let target_node_id = archive_json["mouse_data"]["hovered_node_id"]
+            .as_u64()
+            .expect("detached mouse target should have a graph root ID");
+        assert!(archive.nodes.iter().any(|node| {
+            node.id.get() as u64 == target_node_id
+                && node.type_tag == "ruffle.avm2.movie_clip_stage_object.v1"
+        }));
+        for button in ["pressed", "right_pressed", "middle_pressed"] {
+            assert_eq!(
+                archive_json["mouse_data"][format!("{button}_node_id")],
+                serde_json::json!(target_node_id)
+            );
+        }
+        let mut missing_mouse_root = archive_json.clone();
+        missing_mouse_root["mouse_data"]["hovered_node_id"] = serde_json::json!(u32::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&missing_mouse_root).unwrap())
+                .is_err()
+        );
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let mouse_matches = restored.mutate_with_update_context(|context| {
+            let Some(hovered) = context.mouse_data.hovered else {
+                return false;
+            };
+            let display = hovered.as_displayobject();
+            display.as_movie_clip().is_some()
+                && display.parent().is_none()
+                && display.x().to_pixels() == 16.0
+                && display.y().to_pixels() == 26.0
+                && !display.visible()
+                && display
+                    .name()
+                    .is_some_and(|name| name.as_wstr().to_string() == "detachedAvm2MouseTarget")
+                && [
+                    context.mouse_data.pressed,
+                    context.mouse_data.right_pressed,
+                    context.mouse_data.middle_pressed,
+                ]
+                .into_iter()
+                .all(|target| {
+                    crate::display_object::InteractiveObject::option_ptr_eq(target, Some(hovered))
+                })
+        });
+        assert!(mouse_matches);
     }
 
     #[test]
