@@ -14104,6 +14104,22 @@ mod player_state_tests {
                 crate::avm1::NativeObject::BlurFilter(blur_filter),
             ));
 
+            let avm1_color_matrix_filter =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let color_matrix_baseline = swf::ColorMatrixFilter {
+                matrix: std::array::from_fn(|index| {
+                    if index % 6 == 0 { 1.0 } else { 0.0 }
+                }),
+            };
+            let color_matrix_filter = crate::avm1::globals::color_matrix_filter::ColorMatrixFilter::from_filter(
+                mc,
+                color_matrix_baseline.clone(),
+            );
+            assert!(avm1_color_matrix_filter.set_native(
+                mc,
+                crate::avm1::NativeObject::ColorMatrixFilter(color_matrix_filter),
+            ));
+
             let avm1_style_sheet =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let style_sheet = crate::avm1::globals::style_sheet::StyleSheetObject::new(mc);
@@ -14154,6 +14170,7 @@ mod player_state_tests {
                 avm1_shared_object,
                 avm1_sound,
                 avm1_blur_filter,
+                avm1_color_matrix_filter,
                 avm1_style_sheet,
                 avm1_xml,
                 xml_text_object,
@@ -14189,6 +14206,18 @@ mod player_state_tests {
                 )
                 .expect("AVM1 BlurFilter setter should succeed");
             }
+            let replacement_matrix = crate::avm1::ArrayBuilder::new(&mut avm1_activation)
+                .with((0..20).map(|index| {
+                    crate::avm1::Value::Number(if index == 4 { 72.0 } else { 0.0 })
+                }))
+                .into();
+            crate::avm1::globals::color_matrix_filter::method(
+                &mut avm1_activation,
+                avm1_color_matrix_filter,
+                &[replacement_matrix],
+                crate::avm1::globals::color_matrix_filter::method::SET_MATRIX,
+            )
+            .expect("AVM1 ColorMatrixFilter setter should succeed");
             drop(avm1_activation);
             style_sheet.style_sheet().clear();
             style_sheet.set_style(
@@ -14254,6 +14283,7 @@ mod player_state_tests {
                 && sound.position() == 17
                 && sound.duration() == Some(93)
                 && blur_filter.filter() == blur_filter_baseline
+                && color_matrix_filter.filter() == color_matrix_baseline
                 && style_sheet.style_sheet().selectors().len() == 1
                 && style_sheet
                     .style_sheet()

@@ -106,6 +106,14 @@ impl<'gc> ColorMatrixFilter<'gc> {
     pub fn filter(self) -> swf::ColorMatrixFilter {
         self.0.as_ref().into()
     }
+
+    pub(crate) fn snapshot_state(self) -> [u32; 4 * 5] {
+        self.0.matrix.get().map(f32::to_bits)
+    }
+
+    pub(crate) fn restore_state(self, state: [u32; 4 * 5]) {
+        self.0.matrix.set(state.map(f32::from_bits));
+    }
 }
 
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
