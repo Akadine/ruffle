@@ -710,6 +710,16 @@ impl<'gc> Object<'gc> {
                         .map(|name| SnapshotString::from_wstr(name.as_wstr()).to_json_value())
                         .unwrap_or(serde_json::Value::Null),
                 ),
+                NativeObject::NetStream(net_stream) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "net_stream",
+                    true,
+                    None,
+                    net_stream
+                        .cold_archive_state()
+                        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                        .to_json_value(),
+                ),
                 NativeObject::MovieClip(clip) => (
                     DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
                     "movie_clip",
@@ -2147,6 +2157,14 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("net_stream")
+                if crate::streams::NetStreamArchiveState::from_json_value(
+                    &payload["native_value"],
+                )
+                .is_some() =>
+            {
+                NativeObject::None
+            }
             Some("string")
                 if SnapshotString::from_json_value(&payload["native_value"])
                     .and_then(|value| value.to_wstring())
@@ -2268,6 +2286,16 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 let local_connection = LocalConnection::new(mc);
                 local_connection.restore_connection_name(name);
                 Some(NativeObject::LocalConnection(local_connection))
+            }
+            Some("net_stream") => {
+                let state = crate::streams::NetStreamArchiveState::from_json_value(
+                    &record.payload["native_value"],
+                )
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let object = Object::from_snapshot_node(graph, record.id)?;
+                let net_stream = NetStream::new_avm1(mc, object);
+                net_stream.restore_cold_archive_state(mc, state);
+                Some(NativeObject::NetStream(net_stream))
             }
             _ if record.payload["native_value"].is_null() => None,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),

@@ -396,6 +396,9 @@ pub struct PlayerStateArchive {
     /// AVM1 LocalConnection listener roots retained by the local runtime manager.
     #[cfg_attr(feature = "serde", serde(default))]
     pub local_connection_roots: Vec<NodeId>,
+    /// Active AVM1 NetStreams with source buffers not yet consumed by a decoder.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_net_stream_roots: Vec<NodeId>,
     /// Captured LoaderInfo intrinsic state, keyed by the owning Loader handle.
     #[cfg_attr(feature = "serde", serde(default))]
     pub loader_infos: Vec<LoaderInfoArchiveRecord>,
@@ -409,7 +412,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 57;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 58;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1667,6 +1670,7 @@ impl PlayerStateArchive {
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             local_connection_roots: Vec::new(),
+            active_net_stream_roots: Vec::new(),
             loader_infos: Vec::new(),
             loader_callbacks: Vec::new(),
             root_nodes: Vec::new(),
@@ -1730,6 +1734,7 @@ impl PlayerStateArchive {
                     | 54
                     | 55
                     | 56
+                    | 57
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -2100,6 +2105,24 @@ impl PlayerStateArchive {
                             || SnapshotString::from_json_value(&node.payload["native_value"])
                                 .and_then(|name| name.to_wstring())
                                 .is_none()
+                    })
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        let mut active_net_stream_roots = std::collections::HashSet::new();
+        if self.active_net_stream_roots.iter().any(|root| {
+            !active_net_stream_roots.insert(*root)
+                || !self.root_nodes.contains(root)
+                || self
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == *root)
+                    .is_none_or(|node| {
+                        node.payload["native"].as_str() != Some("net_stream")
+                            || crate::streams::NetStreamArchiveState::from_json_value(
+                                &node.payload["native_value"],
+                            )
+                            .is_none()
                     })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);

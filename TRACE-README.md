@@ -80,7 +80,7 @@ implicit archive export for remotely hosted SWFs. Do not wire the core archive
 methods into the Web Player; future web support would require a separate product
 decision and must remain disabled by default.
 
-Core's current full-runtime archive is schema version 53, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
+Core's current full-runtime archive is schema version 58, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
 cursor, and wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with typed node
 records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
 Production codecs cover AVM1 `MovieClipReference`, values, plain script objects/Array markers, `SuperObject` (`this`
@@ -119,7 +119,7 @@ The headless worker now supports `stateSlot`, `saveState`, `restore`, and `--sta
 Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects, preserving
 their dimensions, identity, dynamic properties, and slots. Embedded SWF video
 streams, NetStream-backed videos, and decoded/attached stream state remain
-fail-closed. Active timeline audio streams/StreamManager state, queued or AVM2 LocalConnections, active NetConnections, sockets, and host ExternalInterface callbacks/providers fail closed. AVM1 LocalConnection listener roots and connection-name handles are cold-restored when no messages are queued. Desktop disables Save State while unsupported active runtime roots are present; completed one-off URL requests, URL buttons, and external child SWFs do not leave a permanent save block. Schema 43 preserves weak AVM2 OrphanManager MovieClip/LoaderDisplay roots. Schema 44 preserves AudioManager global transform/buffer configuration and DisplayObject sound transforms, scale9Grid/scrollRect twip bounds, and the script-transformed flag. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
+fail-closed. Active timeline audio streams and decoded/attached StreamManager NetStreams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host ExternalInterface callbacks/providers fail closed. AVM1 NetStream source buffers can be saved before decoder consumption. AVM1 LocalConnection listener roots and connection-name handles are cold-restored when no messages are queued. Desktop disables Save State while unsupported active runtime roots are present; completed one-off URL requests, URL buttons, and external child SWFs do not leave a permanent save block. Schema 43 preserves weak AVM2 OrphanManager MovieClip/LoaderDisplay roots. Schema 44 preserves AudioManager global transform/buffer configuration and DisplayObject sound transforms, scale9Grid/scrollRect twip bounds, and the script-transformed flag. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
 current state, tracking/flags, all four state-child references, and child
 display transforms. Schema 45 adds ABC-backed custom subclasses with class
 identity and a strong class-object graph edge. Schema 46 captures registered non-stream event-sound assets, decoder position,
@@ -156,6 +156,9 @@ roots a live button from an application Script global. Schema 57 records AVM1
 LocalConnection listener roots and connection-name handles; queued messages and
 AVM2 LocalConnection registrations remain fail-closed. Active NetConnections,
 including server-backed games, intentionally remain blocked.
+Schema 58 preserves active AVM1 NetStream source bytes, expected length,
+bufferTime, and manager membership before decoder consumption. Parsed FLV,
+video/audio decoder, and attached-video states remain fail-closed.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear

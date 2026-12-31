@@ -125,6 +125,15 @@ impl<'gc> StreamManager<'gc> {
         !self.active_streams.is_empty()
     }
 
+    /// Return AVM1 wrapper roots only when every active stream has a portable,
+    /// not-yet-decoded source buffer. Decoder state remains fail-closed.
+    pub(crate) fn avm1_archive_roots(&self) -> Option<Vec<Avm1Object<'gc>>> {
+        self.active_streams
+            .iter()
+            .map(|stream| stream.cold_archive_object())
+            .collect()
+    }
+
     /// Process all active media streams.
     ///
     /// This is an unlocked timestep; the `dt` parameter indicates how many
@@ -291,6 +300,44 @@ pub(crate) struct NetStreamRestoreState<'gc> {
     source: NetStreamSource,
 }
 
+/// Portable subset of a NetStream whose source bytes have not entered a media
+/// decoder yet. Parsed FLV/video/audio decoder state is intentionally excluded.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NetStreamArchiveState {
+    buffer: Vec<u8>,
+    expected_length: Option<usize>,
+    buffer_time_bits: u64,
+}
+
+impl NetStreamArchiveState {
+    pub(crate) fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "buffer": self.buffer,
+            "expected_length": self.expected_length,
+            "buffer_time_bits": self.buffer_time_bits,
+        })
+    }
+
+    pub(crate) fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        let buffer = value["buffer"]
+            .as_array()?
+            .iter()
+            .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+            .collect::<Option<Vec<_>>>()?;
+        let expected_length = value["expected_length"]
+            .as_u64()
+            .map(usize::try_from)
+            .transpose()
+            .ok()?;
+        let buffer_time_bits = value["buffer_time_bits"].as_u64()?;
+        Some(Self {
+            buffer,
+            expected_length,
+            buffer_time_bits,
+        })
+    }
+}
+
 impl Default for NetStreamSource {
     fn default() -> Self {
         Self {
@@ -308,6 +355,65 @@ impl Default for NetStreamSource {
 }
 
 impl<'gc> NetStream<'gc> {
+    /// Capture a source buffer only before FLV/media decoding has begun.
+    pub(crate) fn cold_archive_state(self) -> Option<NetStreamArchiveState> {
+        let source = self.source();
+        if source.offset.get() != 0
+            || source.preload_offset.get() != 0
+            || source.stream_type.borrow().is_some()
+            || source.stream_time.get() != 0.0
+            || source.queued_seek_time.get().is_some()
+            || source.audio_stream.borrow().is_some()
+            || source.sound_instance.get().is_some()
+            || self.0.last_decoded_bitmap.borrow().is_some()
+            || self.0.url.borrow().is_some()
+            || self.0.attached_to.get().is_some()
+            || self.0.playing.get()
+            || self.0.avm2_client.get().is_some()
+        {
+            return None;
+        }
+        Some(NetStreamArchiveState {
+            buffer: source.buffer.borrow().as_slice().data().to_vec(),
+            expected_length: source.expected_length.get(),
+            buffer_time_bits: self.0.buffer_time.get().to_bits(),
+        })
+    }
+
+    /// Bind a saved source buffer to a fresh AVM1 NetStream wrapper.
+    pub(crate) fn restore_cold_archive_state(
+        self,
+        gc_context: &Mutation<'gc>,
+        state: NetStreamArchiveState,
+    ) {
+        let source = NetStreamSource {
+            buffer: RefCell::new(Buffer::from(state.buffer)),
+            offset: Cell::new(0),
+            expected_length: Cell::new(state.expected_length),
+            preload_offset: Cell::new(0),
+            stream_type: RefCell::new(None),
+            stream_time: Cell::new(0.0),
+            queued_seek_time: Cell::new(None),
+            audio_stream: RefCell::new(None),
+            sound_instance: Cell::new(None),
+        };
+        unlock!(Gc::write(gc_context, self.0), NetStreamData, source)
+            .set(Gc::new(gc_context, source));
+        self.0
+            .buffer_time
+            .set(f64::from_bits(state.buffer_time_bits));
+    }
+
+    fn cold_archive_object(self) -> Option<Avm1Object<'gc>> {
+        self.cold_archive_state()?;
+        match self.0.avm_object.get()? {
+            NetStreamKind::Avm1(object) if matches!(object.native(), crate::avm1::NativeObject::NetStream(stream) if stream == self) => {
+                Some(object)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn snapshot_restore_state(self) -> NetStreamRestoreState<'gc> {
         let data = self.0.as_ref().clone();
         let mut source = data.source.get().as_ref().clone();
