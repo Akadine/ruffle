@@ -5497,6 +5497,8 @@ impl Player {
                 // cold-Player preflight guarantees no pre-existing instances,
                 // so stopping the backend and resetting AudioManager is a
                 // safe rollback for all audio effects created by this pass.
+                // The Loader manager and post-frame queue are also guaranteed
+                // empty at entry, so clear only this attempt's new entries.
                 context.audio_manager.stop_all_sounds(context.audio);
                 context.audio.stop_all_sounds();
                 context
@@ -5505,6 +5507,8 @@ impl Player {
                 context
                     .audio_manager
                     .set_stream_buffer_time(previous_stream_buffer_time);
+                context.load_manager.clear_after_failed_restore();
+                context.post_frame_callbacks.clear();
             }
             result
         })?;
@@ -7372,6 +7376,46 @@ mod player_state_tests {
             completed_loader_root.payload["content_root_state"]["tag_stream_position"]
                 .as_u64()
                 .unwrap();
+        let mut late_loader_failure_json = serde_json::to_value(&captured).unwrap();
+        late_loader_failure_json["current_context_menu"] = serde_json::json!({
+            "info": [{
+                "enabled": true,
+                "separatorBefore": false,
+                "checked": false,
+                "caption": "late restore failure",
+            }],
+            "callbacks": ["QualityLow"],
+            "object": {
+                "anchor": "stage",
+                "segments": [{
+                    "depth": 1234,
+                    "name": null,
+                    "kind": "movie_clip",
+                }],
+            },
+        });
+        let late_loader_failure_archive =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&late_loader_failure_json).unwrap())
+                .expect("unresolved stage path is a post-graph restore failure");
+        let late_loader_failure_player = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_autoplay(false)
+            .build();
+        let mut late_loader_failure_target = late_loader_failure_player.lock().unwrap();
+        while !late_loader_failure_target.preload(&mut ExecutionLimit::none()) {}
+        assert!(
+            late_loader_failure_target
+                .restore_runtime_archive(&late_loader_failure_archive, &"b".repeat(64))
+                .is_err()
+        );
+        let loader_rollback = late_loader_failure_target.mutate_with_update_context(|context| {
+            (
+                context.load_manager.is_empty(),
+                context.post_frame_callbacks.is_empty(),
+            )
+        });
+        assert_eq!(loader_rollback, (true, true));
+
         let cold_player = PlayerBuilder::new()
             .with_movie(movie.clone())
             .with_autoplay(false)

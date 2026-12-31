@@ -494,6 +494,13 @@ impl<'gc> LoadManager<'gc> {
         self.0.is_empty()
     }
 
+    /// Discard entries created by an aborted full-player restore. Restore
+    /// preflight requires the target manager to be empty, so every entry here
+    /// belongs to the failed attempt.
+    pub(crate) fn clear_after_failed_restore(&mut self) {
+        self.0.clear();
+    }
+
     /// Enumerate current manager keys in deterministic SlotMap iteration order.
     pub fn loader_handles(&self) -> Vec<LoaderHandle> {
         self.0.keys().collect()

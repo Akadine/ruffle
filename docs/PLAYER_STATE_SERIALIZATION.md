@@ -87,9 +87,10 @@ fail-closed.
 
 If a late restore error occurs after checkpointed event audio or timeline streams
 have started, the restore path stops those new instances and restores the target
-AudioManager's prior transform and stream-buffer settings. This is an audio-only
-rollback step; Loader, domain/ABC, display-tree, and timer mutations still need a
-general transaction boundary.
+AudioManager's prior transform and stream-buffer settings. It also clears
+LoadManager entries and pending Loader callbacks created by the failed attempt
+(the target must be cold, so those are attempt-owned). Domain/ABC, display-tree,
+and timer mutations still need a general transaction boundary.
 
 Mouse and drag target paths are structurally validated before bootstrap and
 resolve only after the saved Stage tree is restored. Stage-attached drag
