@@ -14088,6 +14088,22 @@ mod player_state_tests {
             sound.set_duration(Some(93));
             assert!(avm1_sound.set_native(mc, crate::avm1::NativeObject::Sound(sound)));
 
+            let avm1_blur_filter =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let blur_filter = crate::avm1::globals::blur_filter::BlurFilter::from_filter(
+                mc,
+                swf::BlurFilter {
+                    blur_x: swf::Fixed16::from_f64(2.0),
+                    blur_y: swf::Fixed16::from_f64(3.0),
+                    flags: swf::BlurFilterFlags::from_passes(1),
+                },
+            );
+            let blur_filter_baseline = blur_filter.filter();
+            assert!(avm1_blur_filter.set_native(
+                mc,
+                crate::avm1::NativeObject::BlurFilter(blur_filter),
+            ));
+
             let avm1_style_sheet =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let style_sheet = crate::avm1::globals::style_sheet::StyleSheetObject::new(mc);
@@ -14137,6 +14153,7 @@ mod player_state_tests {
                 avm1_text_format,
                 avm1_shared_object,
                 avm1_sound,
+                avm1_blur_filter,
                 avm1_style_sheet,
                 avm1_xml,
                 xml_text_object,
@@ -14150,6 +14167,29 @@ mod player_state_tests {
                 .set_name("mutated".to_owned());
             sound.set_position(55);
             sound.set_duration(None);
+            let root_clip = context
+                .stage
+                .root_clip()
+                .expect("the restore regression player has a root clip");
+            let mut avm1_activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("nested rollback regression"),
+                root_clip,
+            );
+            for (method, value) in [
+                (crate::avm1::globals::blur_filter::method::SET_BLUR_X, 64.0),
+                (crate::avm1::globals::blur_filter::method::SET_BLUR_Y, 65.0),
+                (crate::avm1::globals::blur_filter::method::SET_QUALITY, 6.0),
+            ] {
+                crate::avm1::globals::blur_filter::method(
+                    &mut avm1_activation,
+                    avm1_blur_filter,
+                    &[crate::avm1::Value::Number(value)],
+                    method,
+                )
+                .expect("AVM1 BlurFilter setter should succeed");
+            }
+            drop(avm1_activation);
             style_sheet.style_sheet().clear();
             style_sheet.set_style(
                 crate::string::WString::from_utf8(".mutated"),
@@ -14213,6 +14253,7 @@ mod player_state_tests {
                 && shared_object.as_ref().borrow().name() == "baseline"
                 && sound.position() == 17
                 && sound.duration() == Some(93)
+                && blur_filter.filter() == blur_filter_baseline
                 && style_sheet.style_sheet().selectors().len() == 1
                 && style_sheet
                     .style_sheet()

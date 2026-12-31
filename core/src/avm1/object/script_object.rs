@@ -1,6 +1,7 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
+use crate::avm1::globals::blur_filter::BlurFilter;
 use crate::avm1::globals::color_transform::ColorTransformObject;
 use crate::avm1::globals::date::Date;
 use crate::avm1::globals::shared_object::SharedObject;
@@ -179,6 +180,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     object: Object<'gc>,
     native: NativeObject<'gc>,
     date_payload: Option<(Gc<'gc, Cell<Date>>, u64)>,
+    blur_filter_payload: Option<(BlurFilter<'gc>, (u64, u64, i32))>,
     color_transform_payload: Option<(Gc<'gc, ColorTransformObject>, [u64; 8])>,
     text_format_payload: Option<(Gc<'gc, RefCell<TextFormat>>, TextFormat)>,
     shared_object_payload: Option<(Gc<'gc, RefCell<SharedObject>>, SharedObject)>,
@@ -242,6 +244,10 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     NativeObject::Date(date) => Some((date, date.get().time().to_bits())),
                     _ => None,
                 },
+                blur_filter_payload: match native {
+                    NativeObject::BlurFilter(filter) => Some((filter, filter.snapshot_state())),
+                    _ => None,
+                },
                 color_transform_payload: match native {
                     NativeObject::ColorTransform(transform) => {
                         Some((transform, transform.snapshot_bits()))
@@ -299,6 +305,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         drop(data);
         if let Some((date, time_bits)) = self.date_payload {
             date.set(Date::from_raw_time(f64::from_bits(time_bits)));
+        }
+        if let Some((filter, state)) = self.blur_filter_payload {
+            filter.restore_state(state);
         }
         if let Some((transform, bits)) = self.color_transform_payload {
             transform.restore_snapshot_bits(bits);

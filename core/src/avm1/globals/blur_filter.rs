@@ -117,6 +117,20 @@ impl<'gc> BlurFilter<'gc> {
     pub fn filter(self) -> swf::BlurFilter {
         self.0.as_ref().into()
     }
+
+    pub(crate) fn snapshot_state(self) -> (u64, u64, i32) {
+        (
+            self.0.blur_x.get().to_bits(),
+            self.0.blur_y.get().to_bits(),
+            self.0.quality.get(),
+        )
+    }
+
+    pub(crate) fn restore_state(self, state: (u64, u64, i32)) {
+        self.0.blur_x.set(f64::from_bits(state.0));
+        self.0.blur_y.set(f64::from_bits(state.1));
+        self.0.quality.set(state.2);
+    }
 }
 
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
