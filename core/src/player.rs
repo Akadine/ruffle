@@ -2609,7 +2609,6 @@ impl Player {
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.external_interface.has_runtime_state()
-                || context.current_context_menu.is_some()
             {
                 return Err(
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
@@ -2625,6 +2624,13 @@ impl Player {
                 );
             }
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header.clone());
+            let context_menu_state = std::mem::take(context.current_context_menu);
+            let current_context_menu = context_menu_state
+                .as_ref()
+                .map(|menu| menu.snapshot(context, &mut graph))
+                .transpose();
+            *context.current_context_menu = context_menu_state;
+            let current_context_menu = current_context_menu?;
             let active_channels = context.audio_manager.active_avm2_sound_channels();
             let mut channel_nodes = std::collections::HashMap::new();
             for (instance, channel) in active_channels {
@@ -2815,6 +2821,7 @@ impl Player {
             archive.avm1_shared_objects = avm1_shared_objects;
             archive.avm2_shared_objects = avm2_shared_object_records;
             archive.avm2_orphan_roots = avm2_orphan_roots;
+            archive.current_context_menu = current_context_menu;
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
             let mouse_data = crate::player_state::MouseDataSnapshot::capture(context.mouse_data);
@@ -3893,6 +3900,7 @@ impl Player {
                 || !context.avm2_shared_objects.is_empty()
                 || context.orphan_manager.has_orphans()
                 || context.audio_manager.has_active_sounds()
+                || context.current_context_menu.is_some()
         });
         if has_existing_unsupported_runtime {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
@@ -5381,6 +5389,12 @@ impl Player {
                         }
                     }
                 }
+                let restored_context_menu = archive_for_restore
+                    .current_context_menu
+                    .as_ref()
+                    .map(|menu| menu.restore(context, &graph))
+                    .transpose()?;
+                *context.current_context_menu = restored_context_menu;
                 rebind_restored_text_field_variables(context);
                 if let Some(timers) = &archive_for_restore.timers {
                     crate::timer::restore_timers(context, timers, &graph)?;
@@ -6637,6 +6651,42 @@ mod player_state_tests {
         });
         let restored_position = restored_position.expect("timeline stream should be active");
         assert!((saved_position - restored_position).abs() < 2.0);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_cold_restores_open_context_menu() {
+        let movie = crate::tag_utils::SwfMovieData::empty(10, None);
+        let source_player = PlayerBuilder::new().with_movie(movie.clone()).build();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        let items = source.prepare_context_menu();
+        assert!(!items.is_empty());
+        let archive = source.snapshot_runtime_archive(&"f".repeat(64)).unwrap();
+        assert!(archive.current_context_menu.is_some());
+        let archive =
+            crate::player_state::PlayerStateArchive::from_json(&archive.to_json().unwrap())
+                .unwrap();
+        drop(source);
+
+        let restored_player = PlayerBuilder::new().with_movie(movie).build();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored
+            .restore_runtime_archive(&archive, &"f".repeat(64))
+            .unwrap();
+        let restored_items = restored.mutate_with_update_context(|context| {
+            context
+                .current_context_menu
+                .as_ref()
+                .map(|menu| menu.info().clone())
+        });
+        assert_eq!(restored_items, Some(items));
+        restored.run_context_menu_callback(0);
+        assert_eq!(
+            restored.mutate_with_update_context(|context| context.stage.quality()),
+            ruffle_render::quality::StageQuality::Low
+        );
     }
 
     #[cfg(all(feature = "audio", feature = "serde"))]

@@ -11,6 +11,10 @@ use crate::display_object::{DisplayObject, InteractiveObject};
 use crate::display_object::{EditText, Stage};
 use crate::events::TextControlCode;
 use crate::i18n::core_text;
+use crate::player_state::{
+    DisplayObjectPathAnchor, DisplayObjectPathKind, DisplayObjectPathSnapshot, NodeId,
+    PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateRestoreError, RestoredPlayerGraph,
+};
 use gc_arena::Collect;
 use ruffle_render::quality::StageQuality;
 
@@ -47,6 +51,60 @@ impl<'gc> ContextMenuState<'gc> {
 
     pub fn set_display_object(&mut self, object: Option<DisplayObject<'gc>>) {
         self.object = object;
+    }
+
+    /// Capture menu items and callback identities into the Player graph.
+    pub(crate) fn snapshot(
+        &self,
+        context: &mut UpdateContext<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<ContextMenuStateSnapshot, PlayerStateGraphError> {
+        if self.info.len() != self.callbacks.len() || self.info.len() > 4096 {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        let object = self.object.map(crate::loader::snapshot_display_object_path);
+        let mut callbacks = Vec::with_capacity(self.callbacks.len());
+        for callback in &self.callbacks {
+            callbacks.push(match callback {
+                ContextMenuCallback::Zoom => ContextMenuCallbackSnapshot::Zoom,
+                ContextMenuCallback::QualityLow => ContextMenuCallbackSnapshot::QualityLow,
+                ContextMenuCallback::QualityMedium => ContextMenuCallbackSnapshot::QualityMedium,
+                ContextMenuCallback::QualityHigh => ContextMenuCallbackSnapshot::QualityHigh,
+                ContextMenuCallback::Play => ContextMenuCallbackSnapshot::Play,
+                ContextMenuCallback::Loop => ContextMenuCallbackSnapshot::Loop,
+                ContextMenuCallback::Rewind => ContextMenuCallbackSnapshot::Rewind,
+                ContextMenuCallback::Forward => ContextMenuCallbackSnapshot::Forward,
+                ContextMenuCallback::Back => ContextMenuCallbackSnapshot::Back,
+                ContextMenuCallback::Print => ContextMenuCallbackSnapshot::Print,
+                ContextMenuCallback::Avm1 { item, callback } => {
+                    let item_node = item.snapshot_node(context.gc_context, graph)?;
+                    let callback_node = callback.snapshot_node(context.gc_context, graph)?;
+                    graph.add_root(item_node);
+                    graph.add_root(callback_node);
+                    ContextMenuCallbackSnapshot::Avm1 {
+                        item_node,
+                        callback_node,
+                    }
+                }
+                ContextMenuCallback::Avm2 { item } => {
+                    let item_node =
+                        avm2::player_state::snapshot_object_root(*item, context, graph)?;
+                    graph.add_root(item_node);
+                    ContextMenuCallbackSnapshot::Avm2 { item_node }
+                }
+                ContextMenuCallback::TextControl { code, text } => {
+                    ContextMenuCallbackSnapshot::TextControl {
+                        code: *code,
+                        display_path: crate::loader::snapshot_display_object_path((*text).into()),
+                    }
+                }
+            });
+        }
+        Ok(ContextMenuStateSnapshot {
+            info: self.info.clone(),
+            callbacks,
+            object,
+        })
     }
 
     pub fn build_builtin_items(
@@ -211,14 +269,160 @@ impl<'gc> ContextMenuState<'gc> {
     }
 }
 
-#[derive(Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ContextMenuItem {
     pub enabled: bool,
     #[cfg_attr(feature = "serde", serde(rename = "separatorBefore"))]
     pub separator_before: bool,
     pub checked: bool,
     pub caption: String,
+}
+
+/// Serializable state for an open context menu and its retained callbacks.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ContextMenuStateSnapshot {
+    info: Vec<ContextMenuItem>,
+    callbacks: Vec<ContextMenuCallbackSnapshot>,
+    object: Option<DisplayObjectPathSnapshot>,
+}
+
+/// Callback identity stored without arena pointers.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum ContextMenuCallbackSnapshot {
+    Zoom,
+    QualityLow,
+    QualityMedium,
+    QualityHigh,
+    Play,
+    Loop,
+    Rewind,
+    Forward,
+    Back,
+    Print,
+    Avm1 {
+        item_node: NodeId,
+        callback_node: NodeId,
+    },
+    Avm2 {
+        item_node: NodeId,
+    },
+    TextControl {
+        code: TextControlCode,
+        display_path: DisplayObjectPathSnapshot,
+    },
+}
+
+impl ContextMenuStateSnapshot {
+    pub(crate) fn is_valid(&self) -> bool {
+        fn valid_path(path: &DisplayObjectPathSnapshot) -> bool {
+            path.anchor == DisplayObjectPathAnchor::Stage
+                && path.segments.len() <= 512
+                && path.segments.iter().all(|segment| {
+                    segment.kind != DisplayObjectPathKind::Other
+                        && segment
+                            .name
+                            .as_ref()
+                            .is_none_or(|name| name.to_wstring().is_some())
+                })
+        }
+
+        self.info.len() <= 4096
+            && self.info.len() == self.callbacks.len()
+            && self.info.iter().all(|item| item.caption.len() <= 65_536)
+            && self.object.as_ref().is_none_or(valid_path)
+            && self.callbacks.iter().all(|callback| match callback {
+                ContextMenuCallbackSnapshot::Avm1 { .. } => true,
+                ContextMenuCallbackSnapshot::Avm2 { .. } => true,
+                ContextMenuCallbackSnapshot::TextControl { display_path, .. } => {
+                    valid_path(display_path)
+                        && display_path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.kind == DisplayObjectPathKind::Text)
+                }
+                _ => true,
+            })
+    }
+
+    pub(crate) fn root_node_ids(&self) -> Vec<NodeId> {
+        self.callbacks
+            .iter()
+            .flat_map(|callback| match callback {
+                ContextMenuCallbackSnapshot::Avm1 {
+                    item_node,
+                    callback_node,
+                } => vec![*item_node, *callback_node],
+                ContextMenuCallbackSnapshot::Avm2 { item_node } => vec![*item_node],
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Recreate callbacks after the archived runtime graph and Stage are restored.
+    pub(crate) fn restore<'gc>(
+        &self,
+        context: &mut UpdateContext<'gc>,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<ContextMenuState<'gc>, PlayerStateRestoreError> {
+        if !self.is_valid() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let object = self
+            .object
+            .as_ref()
+            .map(|path| {
+                crate::loader::resolve_display_object_path(
+                    path,
+                    DisplayObject::Stage(context.stage),
+                    None,
+                )
+                .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)
+            })
+            .transpose()?;
+        let mut restored = ContextMenuState::new();
+        restored.set_display_object(object);
+        for (item, callback) in self.info.iter().zip(&self.callbacks) {
+            let callback = match callback {
+                ContextMenuCallbackSnapshot::Zoom => ContextMenuCallback::Zoom,
+                ContextMenuCallbackSnapshot::QualityLow => ContextMenuCallback::QualityLow,
+                ContextMenuCallbackSnapshot::QualityMedium => ContextMenuCallback::QualityMedium,
+                ContextMenuCallbackSnapshot::QualityHigh => ContextMenuCallback::QualityHigh,
+                ContextMenuCallbackSnapshot::Play => ContextMenuCallback::Play,
+                ContextMenuCallbackSnapshot::Loop => ContextMenuCallback::Loop,
+                ContextMenuCallbackSnapshot::Rewind => ContextMenuCallback::Rewind,
+                ContextMenuCallbackSnapshot::Forward => ContextMenuCallback::Forward,
+                ContextMenuCallbackSnapshot::Back => ContextMenuCallback::Back,
+                ContextMenuCallbackSnapshot::Print => ContextMenuCallback::Print,
+                ContextMenuCallbackSnapshot::Avm1 {
+                    item_node,
+                    callback_node,
+                } => ContextMenuCallback::Avm1 {
+                    item: avm1::Object::from_snapshot_node(graph, *item_node)?,
+                    callback: avm1::Object::from_snapshot_node(graph, *callback_node)?,
+                },
+                ContextMenuCallbackSnapshot::Avm2 { item_node } => ContextMenuCallback::Avm2 {
+                    item: avm2::player_state::restore_object_root(graph, *item_node)?,
+                },
+                ContextMenuCallbackSnapshot::TextControl { code, display_path } => {
+                    let Some(DisplayObject::EditText(text)) =
+                        crate::loader::resolve_display_object_path(
+                            display_path,
+                            DisplayObject::Stage(context.stage),
+                            None,
+                        )
+                    else {
+                        return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
+                    };
+                    ContextMenuCallback::TextControl { code: *code, text }
+                }
+            };
+            restored.push(item.clone(), callback);
+        }
+        Ok(restored)
+    }
 }
 
 #[derive(Collect)]

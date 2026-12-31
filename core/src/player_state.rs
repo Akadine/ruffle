@@ -383,6 +383,9 @@ pub struct PlayerStateArchive {
     /// AudioManager transform and buffering configuration.
     #[cfg_attr(feature = "serde", serde(default))]
     pub audio_manager: Option<AudioManagerSnapshot>,
+    /// Context menu items/callback roots held by the host while a menu is open.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub current_context_menu: Option<crate::context_menu::ContextMenuStateSnapshot>,
     /// Parsed dynamic SWFs referenced by runtime roots such as Loader state.
     /// Entries are indexed by [`SwfMovieDataId`] and deduplicated by value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -403,7 +406,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 52;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 53;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1173,6 +1176,7 @@ impl PlayerStateArchive {
             avm2_shared_objects: Vec::new(),
             avm2_orphan_roots: Vec::new(),
             audio_manager: None,
+            current_context_menu: None,
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             loader_infos: Vec::new(),
@@ -1233,6 +1237,7 @@ impl PlayerStateArchive {
                     | 49
                     | 50
                     | 51
+                    | 52
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1319,6 +1324,15 @@ impl PlayerStateArchive {
                                 }))
                     })
             })
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        if self.current_context_menu.as_ref().is_some_and(|menu| {
+            !menu.is_valid()
+                || menu.root_node_ids().iter().any(|node_id| {
+                    !self.nodes.iter().any(|node| node.id == *node_id)
+                        || !self.root_nodes.contains(node_id)
+                })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }

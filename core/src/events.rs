@@ -455,7 +455,7 @@ impl ClipEvent<'_> {
 
 /// Control inputs to a text field
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TextControlCode {
     MoveLeft,
     MoveLeftWord,
