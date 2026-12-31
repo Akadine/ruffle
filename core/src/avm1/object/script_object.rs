@@ -36,6 +36,7 @@ use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateNodeCodec,
     PlayerStateRestoreError, RestoredPlayerGraph, RuntimeNodeRecord, SnapshotString,
 };
+use crate::streams::{NetStream, NetStreamRestoreState};
 use crate::string::{AvmString, StringContext, WStr};
 use core::{fmt, mem};
 use fnv::FnvHashMap;
@@ -227,6 +228,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     file_reference_payload: Option<(FileReferenceObject<'gc>, FileReferenceRestoreState<'gc>)>,
     net_connection_payload: Option<(NetConnection<'gc>, NetConnectionRestoreState)>,
     local_connection_payload: Option<(LocalConnection<'gc>, LocalConnectionRestoreState)>,
+    net_stream_payload: Option<(NetStream<'gc>, NetStreamRestoreState<'gc>)>,
     properties: PropertyMap<'gc, Property<'gc>>,
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
@@ -396,6 +398,12 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     }
                     _ => None,
                 },
+                net_stream_payload: match native {
+                    NativeObject::NetStream(net_stream) => {
+                        Some((net_stream, net_stream.snapshot_restore_state()))
+                    }
+                    _ => None,
+                },
                 properties: data.properties.clone(),
                 interfaces: data.interfaces.clone(),
                 watchers: data.watchers.clone(),
@@ -477,6 +485,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         }
         if let Some((local_connection, state)) = self.local_connection_payload {
             local_connection.restore_state(state);
+        }
+        if let Some((net_stream, state)) = self.net_stream_payload {
+            net_stream.restore_state(mc, state);
         }
         for node in self.xml_node_payload {
             node.restore(mc);

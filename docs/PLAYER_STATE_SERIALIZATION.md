@@ -31,7 +31,7 @@ Schema 25 added typed TabStop nodes, supported TextBlock.tabStops vectors, and b
 Schema 26 adds GraphicElement width/height and its optional DisplayObject reference, along with ContentElement AVM2 slot values.
 Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects with dimensions, display-object identity, dynamic properties, and slots.
 Embedded SWF video streams, NetStream-backed videos, and decoded/attached stream state remain fail-closed.
-`StreamManager` NetStreams, registered/queued LocalConnections, NetConnections, sockets, and host ExternalInterface callbacks/providers fail closed at capture until their state can be recreated; these roots are never silently dropped. Transaction rollback now checkpoints LocalConnection registrations, queued messages, and AVM1 wrapper handles, but cold archives still reject active connection roots. Desktop disables Save State while those active runtime roots are present. A completed one-off URL request, URL button, or external child SWF does not permanently disable saving. AudioManager global transform/buffer configuration and each DisplayObject's sound transform, scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.
+`StreamManager` NetStreams, registered/queued LocalConnections, NetConnections, sockets, and host ExternalInterface callbacks/providers fail closed at capture until their state can be recreated; these roots are never silently dropped. Transaction rollback checkpoints NetStream source and stream-manager state, plus LocalConnection registrations, queued messages, and wrapper handles. Cold archives still reject active stream and connection roots. Desktop disables Save State while those active runtime roots are present. A completed one-off URL request, URL button, or external child SWF does not permanently disable saving. AudioManager global transform/buffer configuration and each DisplayObject's sound transform, scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.
 Schema 28 adds built-in AVM2 `SimpleButton` StageObjects with current state, tracking/enabled/cursor flags, four state-child identities, and child transforms. Schema 45 adds ABC-backed custom subclasses with TranslationUnit/class identity and a strong class-object graph edge. Unsupported subclasses and state-child node kinds remain fail-closed; supported state roots retain nested display graphs, including shape children inside MovieClips.
 Schema 29 records exact class counts per live TranslationUnit. Schema 30 adds canonical ABC SHA-256;
 all live units plus class, method, and script-global references are checked against existing units
@@ -123,8 +123,9 @@ Nested AVM2 base properties/slots/prototypes are also checkpointed. Rollback
 restores AVM1 BevelFilter, BlurFilter, ColorMatrixFilter, ConvolutionFilter,
 DropShadowFilter, GlowFilter, GradientBevelFilter/GradientGlowFilter, and
 DisplacementMapFilter fields, plus AVM1 XmlSocket timeout/read-buffer,
-FileReference payload, NetConnection handle state, and LocalConnection wrapper,
-registration, and queued-message rollback state; AVM2 Array,
+FileReference payload, NetConnection handle state, LocalConnection wrapper,
+registration, and queued-message state, and NetStream source/manager rollback;
+AVM2 Array,
 Vector, Date,
 RegExp, ByteArray, XML, XMLList, TextFormat, Matrix3D, SoundTransform, AVM2
 StyleSheet rules, and nested SharedObject `data` reference state. XML rollback

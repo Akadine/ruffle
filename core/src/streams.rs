@@ -68,7 +68,7 @@ impl From<SubstreamError> for NetstreamError {
 /// This does *not* handle data transport; which is delegated to `LoadManager`.
 /// `StreamManager` *only* handles decoding or encoding of relevant media
 /// streams.
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct StreamManager<'gc> {
     /// List of streams that need tick processing.
@@ -284,6 +284,13 @@ pub struct NetStreamData<'gc> {
     playing: Cell<bool>,
 }
 
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct NetStreamRestoreState<'gc> {
+    data: NetStreamData<'gc>,
+    source: NetStreamSource,
+}
+
 impl Default for NetStreamSource {
     fn default() -> Self {
         Self {
@@ -301,6 +308,47 @@ impl Default for NetStreamSource {
 }
 
 impl<'gc> NetStream<'gc> {
+    pub(crate) fn snapshot_restore_state(self) -> NetStreamRestoreState<'gc> {
+        let data = self.0.as_ref().clone();
+        let mut source = data.source.get().as_ref().clone();
+        let old_buffer = source.buffer.borrow().clone();
+        let source_bytes = old_buffer.as_slice().data().to_vec();
+        let buffer = Buffer::from(source_bytes);
+        let audio_stream = source
+            .audio_stream
+            .borrow()
+            .clone()
+            .map(|(substream, info)| {
+                let mut copied_substream = Substream::new(buffer.clone());
+                for chunk in substream.iter_chunks() {
+                    if let Some(slice) = buffer.get(chunk.start()..chunk.end()) {
+                        let _ = copied_substream.append(slice);
+                    }
+                }
+                (copied_substream, info)
+            });
+        source.buffer = RefCell::new(buffer);
+        source.audio_stream = RefCell::new(audio_stream);
+        NetStreamRestoreState { source, data }
+    }
+
+    pub(crate) fn restore_state(
+        self,
+        gc_context: &Mutation<'gc>,
+        state: NetStreamRestoreState<'gc>,
+    ) {
+        let source = Gc::new(gc_context, state.source);
+        let write = Gc::write(gc_context, self.0);
+        unlock!(write, NetStreamData, source).set(source);
+        self.0.buffer_time.set(state.data.buffer_time.get());
+        *self.0.last_decoded_bitmap.borrow_mut() = state.data.last_decoded_bitmap.into_inner();
+        unlock!(write, NetStreamData, avm_object).set(state.data.avm_object.get());
+        unlock!(write, NetStreamData, avm2_client).set(state.data.avm2_client.get());
+        *self.0.url.borrow_mut() = state.data.url.into_inner();
+        unlock!(write, NetStreamData, attached_to).set(state.data.attached_to.get());
+        self.0.playing.set(state.data.playing.get());
+    }
+
     /// Create a `NetStream` for use in AVM1.
     pub fn new_avm1(gc_context: &Mutation<'gc>, avm_object: Avm1Object<'gc>) -> Self {
         Self::new(gc_context, Some(NetStreamKind::Avm1(avm_object)))

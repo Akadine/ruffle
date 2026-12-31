@@ -412,6 +412,7 @@ pub(crate) struct RuntimeStateRestoreBackup<'gc> {
     avm1_shared_objects: HashMap<String, Object<'gc>>,
     avm2_shared_objects: HashMap<String, SharedObjectObject<'gc>>,
     local_connections: crate::local_connection::LocalConnections<'gc>,
+    stream_manager: StreamManager<'gc>,
     unbound_text_fields: Vec<EditText<'gc>>,
     current_context_menu: Option<ContextMenuState<'gc>>,
     mouse_data: MouseData<'gc>,
@@ -428,6 +429,7 @@ impl<'gc> RuntimeStateRestoreBackup<'gc> {
             avm1_shared_objects: context.avm1_shared_objects.clone(),
             avm2_shared_objects: context.avm2_shared_objects.clone(),
             local_connections: context.local_connections.clone(),
+            stream_manager: context.stream_manager.clone(),
             unbound_text_fields: context.unbound_text_fields.clone(),
             current_context_menu: context.current_context_menu.clone(),
             mouse_data: context.mouse_data.clone(),
@@ -444,6 +446,7 @@ impl<'gc> RuntimeStateRestoreBackup<'gc> {
         *context.avm1_shared_objects = self.avm1_shared_objects;
         *context.avm2_shared_objects = self.avm2_shared_objects;
         *context.local_connections = self.local_connections;
+        *context.stream_manager = self.stream_manager;
         *context.unbound_text_fields = self.unbound_text_fields;
         *context.current_context_menu = self.current_context_menu;
         *context.mouse_data = self.mouse_data;
@@ -15445,6 +15448,64 @@ mod player_state_tests {
         });
 
         assert!(local_connection_restored);
+    }
+
+    #[test]
+    fn runtime_restore_backups_reinstate_avm1_net_stream_source_and_manager() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/array_holes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+
+        let net_stream_restored = player.mutate_with_update_context(|context| {
+            let root_clip = context
+                .stage
+                .root_clip()
+                .expect("the restore regression player has a root clip");
+            let mut activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("NetStream rollback regression"),
+                root_clip,
+            );
+            let object =
+                crate::avm1::Object::new(activation.strings(), None::<crate::avm1::Value<'_>>);
+            let net_stream = crate::streams::NetStream::new_avm1(activation.gc(), object);
+            assert!(object.set_native(
+                activation.gc(),
+                crate::avm1::NativeObject::NetStream(net_stream),
+            ));
+
+            let mut object_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable(
+                [object],
+                activation.context.renderer,
+            );
+            let runtime_backup = RuntimeStateRestoreBackup::capture(activation.context);
+            net_stream.set_buffer_time(2.5);
+            let mut stream_bytes = vec![0x46, 0x4C, 0x56, 1];
+            net_stream.load_buffer(activation.context, &mut stream_bytes);
+            assert_eq!(net_stream.bytes_loaded(), 4);
+            assert!(activation.context.stream_manager.has_active_streams());
+
+            runtime_backup.restore(activation.context);
+            object_backup.remove(0).restore(activation.gc());
+            assert_eq!(net_stream.buffer_time(), 0.1, "buffer time rollback");
+            assert_eq!(net_stream.bytes_loaded(), 0, "buffer source rollback");
+            assert!(
+                !activation.context.stream_manager.has_active_streams(),
+                "stream-manager membership rollback"
+            );
+            true
+        });
+
+        assert!(net_stream_restored);
     }
 
     #[cfg(feature = "serde")]
