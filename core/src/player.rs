@@ -14264,6 +14264,10 @@ mod player_state_tests {
                 crate::avm2::Value::Integer(31),
                 mc,
             );
+            let avm2_matrix3d = crate::avm2::object::Matrix3DObject::new(
+                context,
+                ruffle_render::matrix3d::Matrix3D::translate(1.0, 2.0, 3.0),
+            );
             let mut avm2_activation = crate::avm2::activation::Activation::from_nothing(context);
             let avm2_text_format =
                 crate::avm2::object::TextFormatObject::from_text_format(
@@ -14353,6 +14357,11 @@ mod player_state_tests {
                 crate::avm2::Value::Object(avm2_text_format.into()),
                 mc,
             );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "matrix3d"),
+                crate::avm2::Value::Object(avm2_matrix3d.into()),
+                mc,
+            );
             global.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointParent"),
                 crate::avm2::Value::Object(parent),
@@ -14367,6 +14376,9 @@ mod player_state_tests {
             );
             avm2_shared_object.reset_data(context);
             avm2_text_format.text_format_mut().bold = Some(false);
+            avm2_matrix3d.replace_matrix(ruffle_render::matrix3d::Matrix3D::translate(
+                9.0, 8.0, 7.0,
+            ));
             child.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointValue"),
                 crate::avm2::Value::Integer(99),
@@ -14413,6 +14425,12 @@ mod player_state_tests {
             let Some(crate::avm2::Value::Object(
                 crate::avm2::Object::TextFormatObject(restored_text_format),
             )) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "textFormat"))
+            else {
+                return false;
+            };
+            let Some(crate::avm2::Value::Object(
+                crate::avm2::Object::Matrix3DObject(restored_matrix3d),
+            )) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "matrix3d"))
             else {
                 return false;
             };
@@ -14506,6 +14524,8 @@ mod player_state_tests {
                     Some(crate::avm2::Value::Integer(31))
                 )
                 && restored_text_format.text_format().bold == Some(true)
+                && restored_matrix3d.matrix()
+                    == ruffle_render::matrix3d::Matrix3D::translate(1.0, 2.0, 3.0)
         });
 
         assert!(nested_state_restored);

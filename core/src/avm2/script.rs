@@ -116,6 +116,7 @@ enum ObjectIntrinsicStateRestoreBackup<'gc> {
     XmlList(crate::avm2::object::XmlListObjectRestoreBackup<'gc>),
     SharedObjectData(Object<'gc>),
     TextFormat(#[collect(require_static)] crate::html::TextFormat),
+    Matrix3D([f32; 16]),
 }
 
 impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
@@ -204,6 +205,9 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                         text_format.text_format().clone(),
                     ))
                 }
+                Object::Matrix3DObject(matrix3d) => Some(
+                    ObjectIntrinsicStateRestoreBackup::Matrix3D(matrix3d.matrix().raw_data),
+                ),
                 Object::ClassObject(class_object) => {
                     pending.push(class_object.prototype());
                     None
@@ -271,6 +275,12 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                 Object::TextFormatObject(text_format),
                 Some(ObjectIntrinsicStateRestoreBackup::TextFormat(state)),
             ) => *text_format.text_format_mut() = state,
+            (
+                Object::Matrix3DObject(matrix3d),
+                Some(ObjectIntrinsicStateRestoreBackup::Matrix3D(raw_data)),
+            ) => {
+                matrix3d.replace_matrix(ruffle_render::matrix3d::Matrix3D { raw_data });
+            }
             _ => {}
         }
     }
