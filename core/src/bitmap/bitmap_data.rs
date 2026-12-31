@@ -225,6 +225,15 @@ bitflags! {
 #[collect(no_drop)]
 pub struct BitmapData<'gc>(BitmapRawDataWrapper<'gc>);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BitmapDataRestoreState {
+    pixels: Vec<Color>,
+    width: u32,
+    height: u32,
+    transparency: bool,
+    disposed: bool,
+}
+
 impl<'gc> BitmapData<'gc> {
     pub fn new(
         mc: &Mutation<'gc>,
@@ -268,6 +277,17 @@ impl<'gc> BitmapData<'gc> {
 
     pub fn sync(&self, renderer: &mut dyn RenderBackend) -> GcRefLock<'gc, BitmapRawData<'gc>> {
         self.0.sync(renderer)
+    }
+
+    pub(crate) fn snapshot_restore_state(
+        &self,
+        renderer: &mut dyn RenderBackend,
+    ) -> BitmapDataRestoreState {
+        self.0.snapshot_restore_state(renderer)
+    }
+
+    pub(crate) fn restore_state(&self, mc: &Mutation<'gc>, state: BitmapDataRestoreState) {
+        self.0.restore_state(mc, state);
     }
 
     pub fn bitmap_handle(
@@ -429,7 +449,7 @@ mod wrapper {
     use ruffle_render::commands::CommandHandler;
     use std::cell::Ref;
 
-    use super::{BitmapRawData, DirtyState, copy_pixels_to_bitmapdata};
+    use super::{BitmapDataRestoreState, BitmapRawData, DirtyState, copy_pixels_to_bitmapdata};
 
     /// A wrapper type that ensures that we always wait for a pending
     /// GPU -> CPU sync to complete (using `sync_handle`) before accessing
@@ -541,6 +561,35 @@ mod wrapper {
                 old_state => write.dirty_state = old_state,
             }
             self.0
+        }
+
+        pub(super) fn snapshot_restore_state(
+            &self,
+            renderer: &mut dyn RenderBackend,
+        ) -> BitmapDataRestoreState {
+            let data = self.sync(renderer);
+            let data = data.borrow();
+            BitmapDataRestoreState {
+                pixels: data.pixels.clone(),
+                width: data.width,
+                height: data.height,
+                transparency: data.transparency,
+                disposed: data.disposed,
+            }
+        }
+
+        pub(super) fn restore_state(&self, mc: &Mutation<'gc>, state: BitmapDataRestoreState) {
+            let mut data = self.0.borrow_mut(mc);
+            data.pixels = state.pixels;
+            data.width = state.width;
+            data.height = state.height;
+            data.transparency = state.transparency;
+            data.disposed = state.disposed;
+            // Recreate the GPU resource from the restored CPU pixels on demand.
+            data.bitmap_handle = None;
+            data.dirty_state = DirtyState::Clean;
+            #[cfg(feature = "egui")]
+            data.egui_texture.borrow_mut().take();
         }
 
         /// Provides access to the underlying `BitmapHandle`.

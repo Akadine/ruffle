@@ -170,9 +170,11 @@ watchers, and interface links are restored too. AVM1 Date, ColorTransform,
 SharedObject, Sound, StyleSheet, XML, and XMLNode wrapper payloads are also
 checkpointed. XML rollback retains document declaration/doctype/status/loaded
 state, the `idMap` graph, and connected node identities, values, parent/sibling/
-child links, attributes, and cached `childNodes` arrays. AVM1 BlurFilter and
-ColorMatrixFilter and GlowFilter parameters and nested AVM2 base properties/slots/prototypes
-are also checkpointed. Rollback restores AVM2 Array, Vector, Date, RegExp,
+child links, attributes, and cached `childNodes` arrays. AVM1 BlurFilter,
+ColorMatrixFilter, and GlowFilter parameters plus nested AVM2 base properties/slots/prototypes
+are also checkpointed. AVM1 BitmapData rollback synchronizes GPU writes before
+preserving CPU pixels, dimensions, transparency, and disposal state, then
+recreates its GPU resource on demand. Rollback restores AVM2 Array, Vector, Date, RegExp,
 ByteArray, XML, XMLList, TextFormat, Matrix3D,
 SoundTransform, AVM2 StyleSheet rules, and nested SharedObject data-reference
 state. XML rollback preserves the wrapper's E4X node graph and node metadata; XMLList rollback

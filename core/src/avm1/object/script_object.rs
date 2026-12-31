@@ -15,6 +15,7 @@ use crate::avm1::property_map::{Entry, PropertyMap};
 use crate::avm1::xml::XmlNodeRestoreBackup;
 use crate::avm1::{Avm1ValueSnapshot, ObjectPtr, Value};
 use crate::backend::audio::{SoundHandle, SoundInstanceHandle};
+use crate::bitmap::bitmap_data::{BitmapData, BitmapDataRestoreState};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
@@ -178,6 +179,14 @@ struct SoundWrapperStateRestoreBackup<'gc> {
 
 #[derive(Collect)]
 #[collect(no_drop)]
+struct BitmapDataStateRestoreBackup<'gc> {
+    bitmap_data: BitmapData<'gc>,
+    #[collect(require_static)]
+    state: BitmapDataRestoreState,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
 pub(crate) struct ObjectStateRestoreBackup<'gc> {
     object: Object<'gc>,
     native: NativeObject<'gc>,
@@ -185,6 +194,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     blur_filter_payload: Option<(BlurFilter<'gc>, (u64, u64, i32))>,
     color_matrix_filter_payload: Option<(ColorMatrixFilter<'gc>, [u32; 4 * 5])>,
     glow_filter_payload: Option<(GlowFilter<'gc>, (u32, u8, i32, bool, bool, u64, u64, u16))>,
+    bitmap_data_payload: Option<BitmapDataStateRestoreBackup<'gc>>,
     color_transform_payload: Option<(Gc<'gc, ColorTransformObject>, [u64; 8])>,
     text_format_payload: Option<(Gc<'gc, RefCell<TextFormat>>, TextFormat)>,
     shared_object_payload: Option<(Gc<'gc, RefCell<SharedObject>>, SharedObject)>,
@@ -200,7 +210,10 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
 }
 
 impl<'gc> ObjectStateRestoreBackup<'gc> {
-    pub(crate) fn capture_reachable(roots: impl IntoIterator<Item = Object<'gc>>) -> Vec<Self> {
+    pub(crate) fn capture_reachable(
+        roots: impl IntoIterator<Item = Object<'gc>>,
+        renderer: &mut dyn ruffle_render::backend::RenderBackend,
+    ) -> Vec<Self> {
         let mut pending = roots.into_iter().collect::<Vec<_>>();
         let mut seen = std::collections::HashSet::new();
         let mut backups = Vec::new();
@@ -260,6 +273,13 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                 },
                 glow_filter_payload: match native {
                     NativeObject::GlowFilter(filter) => Some((filter, filter.snapshot_state())),
+                    _ => None,
+                },
+                bitmap_data_payload: match native {
+                    NativeObject::BitmapData(bitmap_data) => Some(BitmapDataStateRestoreBackup {
+                        bitmap_data,
+                        state: bitmap_data.snapshot_restore_state(renderer),
+                    }),
                     _ => None,
                 },
                 color_transform_payload: match native {
@@ -328,6 +348,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         }
         if let Some((filter, state)) = self.glow_filter_payload {
             filter.restore_state(state);
+        }
+        if let Some(bitmap_data) = self.bitmap_data_payload {
+            bitmap_data.bitmap_data.restore_state(mc, bitmap_data.state);
         }
         if let Some((transform, bits)) = self.color_transform_payload {
             transform.restore_snapshot_bits(bits);

@@ -112,8 +112,11 @@ an archived Script-global marker does not leak. AVM1 global environment bindings
 constructor-registration maps, and recursively reachable AVM1 object base state
 (own properties, watchers, and interface links) are checkpointed too; late-failure
 regressions cover AVM1 global and nested native-callable markers. AVM1 Date,
-ColorTransform, SharedObject, Sound, StyleSheet, XML, and XMLNode wrapper
-payloads are checkpointed. XML rollback retains document declaration, doctype,
+ColorTransform, SharedObject, Sound, StyleSheet, XML, XMLNode, and BitmapData
+payloads are checkpointed. BitmapData rollback synchronizes GPU writes before
+capturing CPU pixels, dimensions, transparency, and disposal state; restored
+pixels receive a newly registered GPU resource on demand. XML rollback retains
+document declaration, doctype,
 parse status and loaded state, the `idMap` graph, and connected node identity,
 value, parent/sibling/child links, attributes, and cached `childNodes` arrays.
 Nested AVM2 base properties/slots/prototypes are also checkpointed. Rollback

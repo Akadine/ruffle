@@ -295,7 +295,10 @@ struct GlobalEnvRestoreBackup<'gc> {
 }
 
 impl<'gc> GlobalEnvRestoreBackup<'gc> {
-    fn capture(env: &GlobalEnv<'gc>) -> Self {
+    fn capture(
+        env: &GlobalEnv<'gc>,
+        renderer: &mut dyn ruffle_render::backend::RenderBackend,
+    ) -> Self {
         let mut roots = vec![
             env.global_scope.locals_cell(),
             env.prototypes.object,
@@ -307,7 +310,7 @@ impl<'gc> GlobalEnvRestoreBackup<'gc> {
                 .map(|(_, object)| *object),
         );
         Self {
-            objects: ObjectStateRestoreBackup::capture_reachable(roots),
+            objects: ObjectStateRestoreBackup::capture_reachable(roots, renderer),
             properties: env.global_scope.locals_cell().snapshot_properties(),
             baseline_properties: env.baseline_properties.clone(),
             baseline_initialized: env.baseline_initialized,
@@ -3479,10 +3482,13 @@ impl<'gc> Avm1<'gc> {
         self.clip_exec_list
     }
 
-    pub(crate) fn global_state_restore_backup(&self) -> Avm1GlobalStateRestoreBackup<'gc> {
+    pub(crate) fn global_state_restore_backup(
+        &self,
+        renderer: &mut dyn ruffle_render::backend::RenderBackend,
+    ) -> Avm1GlobalStateRestoreBackup<'gc> {
         Avm1GlobalStateRestoreBackup {
-            case_sensitive: GlobalEnvRestoreBackup::capture(&self.env_case_sensitive),
-            case_insensitive: GlobalEnvRestoreBackup::capture(&self.env_case_insensitive),
+            case_sensitive: GlobalEnvRestoreBackup::capture(&self.env_case_sensitive, renderer),
+            case_insensitive: GlobalEnvRestoreBackup::capture(&self.env_case_insensitive, renderer),
         }
     }
 

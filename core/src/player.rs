@@ -419,9 +419,10 @@ pub(crate) struct RuntimeStateRestoreBackup<'gc> {
 }
 
 impl<'gc> RuntimeStateRestoreBackup<'gc> {
-    fn capture(context: &UpdateContext<'gc>) -> Self {
+    fn capture(context: &mut UpdateContext<'gc>) -> Self {
+        let avm1_global_state = context.avm1.global_state_restore_backup(context.renderer);
         Self {
-            avm1_global_state: context.avm1.global_state_restore_backup(),
+            avm1_global_state,
             action_queue: context.action_queue.clone(),
             avm1_shared_objects: context.avm1_shared_objects.clone(),
             avm2_shared_objects: context.avm2_shared_objects.clone(),
@@ -14139,6 +14140,26 @@ mod player_state_tests {
                 crate::avm1::NativeObject::GlowFilter(glow_filter),
             ));
 
+            let avm1_bitmap_data_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let avm1_bitmap_data = crate::bitmap::bitmap_data::BitmapData::new(
+                mc,
+                2,
+                1,
+                true,
+                0xFF12_3456,
+            );
+            let bitmap_pixel_before = crate::bitmap::operations::get_pixel32(
+                avm1_bitmap_data,
+                context.renderer,
+                0,
+                0,
+            );
+            assert!(avm1_bitmap_data_object.set_native(
+                mc,
+                crate::avm1::NativeObject::BitmapData(avm1_bitmap_data),
+            ));
+
             let avm1_style_sheet =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let style_sheet = crate::avm1::globals::style_sheet::StyleSheetObject::new(mc);
@@ -14191,10 +14212,11 @@ mod player_state_tests {
                 avm1_blur_filter,
                 avm1_color_matrix_filter,
                 avm1_glow_filter,
+                avm1_bitmap_data_object,
                 avm1_style_sheet,
                 avm1_xml,
                 xml_text_object,
-            ]);
+            ], context.renderer);
             date_cell.set(crate::avm1::globals::date::Date::from_raw_time(250.0));
             color_transform.restore_snapshot_bits([2.0f64.to_bits(); 8]);
             text_format.as_ref().borrow_mut().bold = Some(true);
@@ -14252,6 +14274,15 @@ mod player_state_tests {
                 .expect("AVM1 GlowFilter setter should succeed");
             }
             drop(avm1_activation);
+            crate::bitmap::operations::set_pixel32(
+                mc,
+                context.renderer,
+                avm1_bitmap_data,
+                0,
+                0,
+                0xFFAB_CDEF,
+            );
+            avm1_bitmap_data.dispose(mc);
             style_sheet.style_sheet().clear();
             style_sheet.set_style(
                 crate::string::WString::from_utf8(".mutated"),
@@ -14318,6 +14349,15 @@ mod player_state_tests {
                 && blur_filter.filter() == blur_filter_baseline
                 && color_matrix_filter.filter() == color_matrix_baseline
                 && glow_filter.filter() == glow_filter_baseline
+                && !avm1_bitmap_data.disposed()
+                && avm1_bitmap_data.width() == 2
+                && avm1_bitmap_data.height() == 1
+                && crate::bitmap::operations::get_pixel32(
+                    avm1_bitmap_data,
+                    context.renderer,
+                    0,
+                    0,
+                ) == bitmap_pixel_before
                 && style_sheet.style_sheet().selectors().len() == 1
                 && style_sheet
                     .style_sheet()
