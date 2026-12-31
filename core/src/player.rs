@@ -14255,7 +14255,7 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn full_runtime_restore_late_failure_reinstates_nested_avm2_intrinsic_aliases() {
+    fn full_runtime_restore_late_failure_reinstates_nested_avm1_sound_and_avm2_intrinsic_aliases() {
         fn install_class_graph(context: &mut UpdateContext<'_>, marker: i32) -> bool {
             let Some(root) = context
                 .stage
@@ -14331,6 +14331,27 @@ mod player_state_tests {
                 crate::avm2::Value::Object(nested_array.into()),
                 mc,
             );
+            let avm1_sound_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let avm1_sound = crate::avm1::globals::sound::Sound::empty(
+                mc,
+                Some(AvmString::new_utf8(mc, "_root.rollbackSound")),
+            );
+            avm1_sound.set_position(marker as u32);
+            avm1_sound.set_duration(Some(marker as u32 + 1));
+            if !avm1_sound_object.set_native(mc, crate::avm1::NativeObject::Sound(avm1_sound)) {
+                return false;
+            }
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    mc,
+                    AvmString::new_utf8(mc, "lateRollbackSound"),
+                    crate::avm1::Value::Object(avm1_sound_object),
+                    crate::avm1::Attribute::empty(),
+                );
             global.set_dynamic_property(
                 AvmString::new_utf8(mc, "rollbackClassRoot"),
                 crate::avm2::Value::Object(class_object.into()),
@@ -14400,12 +14421,26 @@ mod player_state_tests {
                 .is_err()
         );
         let nested_marker_restored = target.mutate_with_update_context(|context| {
+            let avm1_sound_restored = match context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(context.gc_context, "lateRollbackSound"))
+            {
+                Some(crate::avm1::Value::Object(sound_object)) => match sound_object.native() {
+                    crate::avm1::NativeObject::Sound(sound) => {
+                        sound.position() == 877 && sound.duration() == Some(878)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
             let Some(root) = context
                 .stage
                 .root_clip()
                 .and_then(DisplayObject::as_movie_clip)
             else {
-                return false;
+                return avm1_sound_restored;
             };
             let Some(peer_class_object) = root
                 .iter_render_list()
@@ -14413,7 +14448,7 @@ mod player_state_tests {
                 .and_then(|button| button.object2())
                 .and_then(|object| object.base().instance_class().class_object())
             else {
-                return false;
+                return avm1_sound_restored;
             };
             let marker_restored = matches!(
                 peer_class_object.get_dynamic_property(AvmString::new_utf8(
@@ -14430,11 +14465,11 @@ mod player_state_tests {
                 Some(crate::avm2::Value::Object(crate::avm2::Object::ArrayObject(array)))
                     if matches!(array.storage().get(0), Some(crate::avm2::Value::Integer(877)))
             );
-            marker_restored && array_restored
+            avm1_sound_restored && marker_restored && array_restored
         });
         assert!(
             nested_marker_restored,
-            "late failure must restore nested ClassObject and AVM2 Array state"
+            "late failure must restore nested AVM1 Sound and AVM2 intrinsic state"
         );
     }
 
