@@ -117,6 +117,7 @@ enum ObjectIntrinsicStateRestoreBackup<'gc> {
     SharedObjectData(Object<'gc>),
     TextFormat(#[collect(require_static)] crate::html::TextFormat),
     Matrix3D([f32; 16]),
+    SoundTransform([f64; 5]),
 }
 
 impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
@@ -208,6 +209,15 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                 Object::Matrix3DObject(matrix3d) => Some(
                     ObjectIntrinsicStateRestoreBackup::Matrix3D(matrix3d.matrix().raw_data),
                 ),
+                Object::SoundTransformObject(sound_transform) => {
+                    Some(ObjectIntrinsicStateRestoreBackup::SoundTransform([
+                        sound_transform.left_to_left(),
+                        sound_transform.left_to_right(),
+                        sound_transform.right_to_left(),
+                        sound_transform.right_to_right(),
+                        sound_transform.volume(),
+                    ]))
+                }
                 Object::ClassObject(class_object) => {
                     pending.push(class_object.prototype());
                     None
@@ -280,6 +290,16 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                 Some(ObjectIntrinsicStateRestoreBackup::Matrix3D(raw_data)),
             ) => {
                 matrix3d.replace_matrix(ruffle_render::matrix3d::Matrix3D { raw_data });
+            }
+            (
+                Object::SoundTransformObject(sound_transform),
+                Some(ObjectIntrinsicStateRestoreBackup::SoundTransform(state)),
+            ) => {
+                sound_transform.set_left_to_left(state[0]);
+                sound_transform.set_left_to_right(state[1]);
+                sound_transform.set_right_to_left(state[2]);
+                sound_transform.set_right_to_right(state[3]);
+                sound_transform.set_volume(state[4]);
             }
             _ => {}
         }

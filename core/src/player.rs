@@ -14268,7 +14268,23 @@ mod player_state_tests {
                 context,
                 ruffle_render::matrix3d::Matrix3D::translate(1.0, 2.0, 3.0),
             );
+            let sound_transform_class = context.avm2.classes().soundtransform;
             let mut avm2_activation = crate::avm2::activation::Activation::from_nothing(context);
+            let avm2_sound_transform = crate::avm2::object::sound_transform_allocator(
+                sound_transform_class,
+                &mut avm2_activation,
+            )
+            .expect("SoundTransformObject allocation should succeed");
+            let crate::avm2::Object::SoundTransformObject(avm2_sound_transform) =
+                avm2_sound_transform
+            else {
+                panic!("SoundTransformObject allocator returned another object kind");
+            };
+            avm2_sound_transform.set_left_to_left(0.1);
+            avm2_sound_transform.set_left_to_right(0.2);
+            avm2_sound_transform.set_right_to_left(0.3);
+            avm2_sound_transform.set_right_to_right(0.4);
+            avm2_sound_transform.set_volume(0.5);
             let avm2_text_format =
                 crate::avm2::object::TextFormatObject::from_text_format(
                     &mut avm2_activation,
@@ -14362,6 +14378,11 @@ mod player_state_tests {
                 crate::avm2::Value::Object(avm2_matrix3d.into()),
                 mc,
             );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "soundTransform"),
+                crate::avm2::Value::Object(avm2_sound_transform.into()),
+                mc,
+            );
             global.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointParent"),
                 crate::avm2::Value::Object(parent),
@@ -14379,6 +14400,11 @@ mod player_state_tests {
             avm2_matrix3d.replace_matrix(ruffle_render::matrix3d::Matrix3D::translate(
                 9.0, 8.0, 7.0,
             ));
+            avm2_sound_transform.set_left_to_left(1.1);
+            avm2_sound_transform.set_left_to_right(1.2);
+            avm2_sound_transform.set_right_to_left(1.3);
+            avm2_sound_transform.set_right_to_right(1.4);
+            avm2_sound_transform.set_volume(1.5);
             child.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointValue"),
                 crate::avm2::Value::Integer(99),
@@ -14431,6 +14457,12 @@ mod player_state_tests {
             let Some(crate::avm2::Value::Object(
                 crate::avm2::Object::Matrix3DObject(restored_matrix3d),
             )) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "matrix3d"))
+            else {
+                return false;
+            };
+            let Some(crate::avm2::Value::Object(
+                crate::avm2::Object::SoundTransformObject(restored_sound_transform),
+            )) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "soundTransform"))
             else {
                 return false;
             };
@@ -14526,6 +14558,11 @@ mod player_state_tests {
                 && restored_text_format.text_format().bold == Some(true)
                 && restored_matrix3d.matrix()
                     == ruffle_render::matrix3d::Matrix3D::translate(1.0, 2.0, 3.0)
+                && restored_sound_transform.left_to_left() == 0.1
+                && restored_sound_transform.left_to_right() == 0.2
+                && restored_sound_transform.right_to_left() == 0.3
+                && restored_sound_transform.right_to_right() == 0.4
+                && restored_sound_transform.volume() == 0.5
         });
 
         assert!(nested_state_restored);
