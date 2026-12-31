@@ -21,6 +21,10 @@ struct ConvolutionFilterData {
     color: Cell<Color>,
 }
 
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct ConvolutionFilterRestoreState(ConvolutionFilterData);
+
 impl ConvolutionFilterData {
     fn resize_matrix(&self) {
         let new_len = (self.matrix_x.get() * self.matrix_y.get()) as usize;
@@ -133,6 +137,21 @@ impl<'gc> ConvolutionFilter<'gc> {
 
     pub(crate) fn duplicate(self, gc_context: &Mutation<'gc>) -> Self {
         Self(Gc::new(gc_context, self.0.as_ref().clone()))
+    }
+
+    pub(crate) fn snapshot_state(self) -> ConvolutionFilterRestoreState {
+        ConvolutionFilterRestoreState(self.0.as_ref().clone())
+    }
+
+    pub(crate) fn restore_state(self, state: ConvolutionFilterRestoreState) {
+        self.0.matrix_x.set(state.0.matrix_x.get());
+        self.0.matrix_y.set(state.0.matrix_y.get());
+        *self.0.matrix.borrow_mut() = state.0.matrix.into_inner();
+        self.0.divisor.set(state.0.divisor.get());
+        self.0.bias.set(state.0.bias.get());
+        self.0.preserve_alpha.set(state.0.preserve_alpha.get());
+        self.0.clamp.set(state.0.clamp.get());
+        self.0.color.set(state.0.color.get());
     }
 
     fn matrix_x(self) -> u8 {

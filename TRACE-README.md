@@ -171,7 +171,7 @@ SharedObject, Sound, StyleSheet, XML, and XMLNode wrapper payloads are also
 checkpointed. XML rollback retains document declaration/doctype/status/loaded
 state, the `idMap` graph, and connected node identities, values, parent/sibling/
 child links, attributes, and cached `childNodes` arrays. AVM1 BevelFilter,
-BlurFilter, ColorMatrixFilter, DropShadowFilter, GlowFilter,
+BlurFilter, ColorMatrixFilter, ConvolutionFilter, DropShadowFilter, GlowFilter,
 GradientBevelFilter/GradientGlowFilter,
 and DisplacementMapFilter fields plus nested AVM2
 base properties/slots/prototypes are also checkpointed. DisplacementMapFilter

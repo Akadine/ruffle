@@ -5,6 +5,7 @@ use crate::avm1::globals::bevel_filter::{BevelFilter, BevelFilterRestoreState};
 use crate::avm1::globals::blur_filter::BlurFilter;
 use crate::avm1::globals::color_matrix_filter::ColorMatrixFilter;
 use crate::avm1::globals::color_transform::ColorTransformObject;
+use crate::avm1::globals::convolution_filter::{ConvolutionFilter, ConvolutionFilterRestoreState};
 use crate::avm1::globals::date::Date;
 use crate::avm1::globals::displacement_map_filter::{
     DisplacementMapFilter, DisplacementMapFilterRestoreState,
@@ -208,6 +209,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
         DisplacementMapFilterRestoreState<'gc>,
     )>,
     drop_shadow_filter_payload: Option<(DropShadowFilter<'gc>, DropShadowFilterRestoreState)>,
+    convolution_filter_payload: Option<(ConvolutionFilter<'gc>, ConvolutionFilterRestoreState)>,
     color_transform_payload: Option<(Gc<'gc, ColorTransformObject>, [u64; 8])>,
     text_format_payload: Option<(Gc<'gc, RefCell<TextFormat>>, TextFormat)>,
     shared_object_payload: Option<(Gc<'gc, RefCell<SharedObject>>, SharedObject)>,
@@ -318,6 +320,12 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     }
                     _ => None,
                 },
+                convolution_filter_payload: match native {
+                    NativeObject::ConvolutionFilter(filter) => {
+                        Some((filter, filter.snapshot_state()))
+                    }
+                    _ => None,
+                },
                 color_transform_payload: match native {
                     NativeObject::ColorTransform(transform) => {
                         Some((transform, transform.snapshot_bits()))
@@ -398,6 +406,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
             filter.restore_state(mc, state);
         }
         if let Some((filter, state)) = self.drop_shadow_filter_payload {
+            filter.restore_state(state);
+        }
+        if let Some((filter, state)) = self.convolution_filter_payload {
             filter.restore_state(state);
         }
         if let Some((transform, bits)) = self.color_transform_payload {

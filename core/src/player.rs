@@ -14263,6 +14263,32 @@ mod player_state_tests {
                 crate::avm1::NativeObject::DropShadowFilter(drop_shadow_filter),
             ));
 
+            let convolution_filter_baseline = swf::ConvolutionFilter {
+                num_matrix_rows: 2,
+                num_matrix_cols: 2,
+                matrix: vec![0.25, -1.0, 1.5, 2.75],
+                divisor: 3.25,
+                bias: -0.5,
+                default_color: swf::Color {
+                    r: 0x23,
+                    g: 0x45,
+                    b: 0x67,
+                    a: 0x89,
+                },
+                flags: swf::ConvolutionFilterFlags::PRESERVE_ALPHA,
+            };
+            let avm1_convolution_filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let convolution_filter =
+                crate::avm1::globals::convolution_filter::ConvolutionFilter::from_filter(
+                    mc,
+                    convolution_filter_baseline.clone(),
+                );
+            assert!(avm1_convolution_filter_object.set_native(
+                mc,
+                crate::avm1::NativeObject::ConvolutionFilter(convolution_filter),
+            ));
+
             let avm1_bitmap_data_object =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let avm1_bitmap_data = crate::bitmap::bitmap_data::BitmapData::new(
@@ -14418,6 +14444,7 @@ mod player_state_tests {
                 avm1_gradient_bevel_filter_object,
                 avm1_gradient_glow_filter_object,
                 avm1_drop_shadow_filter_object,
+                avm1_convolution_filter_object,
                 avm1_bitmap_data_object,
                 avm1_displacement_filter_object,
                 avm1_style_sheet,
@@ -14672,6 +14699,68 @@ mod player_state_tests {
                 )
                 .expect("AVM1 DropShadowFilter boolean setter should succeed");
             }
+            for (method, value) in [
+                (
+                    crate::avm1::globals::convolution_filter::method::SET_MATRIX_X,
+                    3.0,
+                ),
+                (
+                    crate::avm1::globals::convolution_filter::method::SET_MATRIX_Y,
+                    1.0,
+                ),
+                (
+                    crate::avm1::globals::convolution_filter::method::SET_DIVISOR,
+                    5.5,
+                ),
+                (
+                    crate::avm1::globals::convolution_filter::method::SET_BIAS,
+                    2.25,
+                ),
+                (
+                    crate::avm1::globals::convolution_filter::method::SET_COLOR,
+                    0xABCDEF as f64,
+                ),
+                (
+                    crate::avm1::globals::convolution_filter::method::SET_ALPHA,
+                    0.35,
+                ),
+            ] {
+                crate::avm1::globals::convolution_filter::method(
+                    &mut avm1_activation,
+                    avm1_convolution_filter_object,
+                    &[crate::avm1::Value::Number(value)],
+                    method,
+                )
+                .expect("AVM1 ConvolutionFilter scalar setter should succeed");
+            }
+            for (method, value) in [
+                (
+                    crate::avm1::globals::convolution_filter::method::SET_PRESERVE_ALPHA,
+                    false,
+                ),
+                (
+                    crate::avm1::globals::convolution_filter::method::SET_CLAMP,
+                    true,
+                ),
+            ] {
+                crate::avm1::globals::convolution_filter::method(
+                    &mut avm1_activation,
+                    avm1_convolution_filter_object,
+                    &[crate::avm1::Value::Bool(value)],
+                    method,
+                )
+                .expect("AVM1 ConvolutionFilter flag setter should succeed");
+            }
+            let changed_convolution_matrix = crate::avm1::ArrayBuilder::new(&mut avm1_activation)
+                .with([8.5, -7.25, 6.0].map(crate::avm1::Value::Number))
+                .into();
+            crate::avm1::globals::convolution_filter::method(
+                &mut avm1_activation,
+                avm1_convolution_filter_object,
+                &[changed_convolution_matrix],
+                crate::avm1::globals::convolution_filter::method::SET_MATRIX,
+            )
+            .expect("AVM1 ConvolutionFilter matrix setter should succeed");
             let changed_map_point = crate::avm1::Object::new(
                 avm1_activation.strings(),
                 None::<crate::avm1::Value<'_>>,
@@ -14834,6 +14923,7 @@ mod player_state_tests {
                 && gradient_bevel_filter.filter() == gradient_filter_baseline
                 && gradient_glow_filter.filter() == gradient_filter_baseline
                 && drop_shadow_filter.filter() == drop_shadow_filter_baseline
+                && convolution_filter.filter() == convolution_filter_baseline
                 && !avm1_bitmap_data.disposed()
                 && avm1_bitmap_data.width() == 2
                 && avm1_bitmap_data.height() == 1
