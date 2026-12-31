@@ -117,7 +117,8 @@ payloads are checkpointed. XML rollback retains document declaration, doctype,
 parse status and loaded state, the `idMap` graph, and connected node identity,
 value, parent/sibling/child links, attributes, and cached `childNodes` arrays.
 Nested AVM2 base properties/slots/prototypes are also checkpointed. Rollback
-restores AVM1 BlurFilter and ColorMatrixFilter plus AVM2 Array, Vector, Date,
+restores AVM1 BlurFilter, ColorMatrixFilter, and GlowFilter plus AVM2 Array,
+Vector, Date,
 RegExp, ByteArray, XML, XMLList, TextFormat, Matrix3D, SoundTransform, AVM2
 StyleSheet rules, and nested SharedObject `data` reference state. XML rollback
 preserves the wrapper's E4X node graph and node metadata; XMLList rollback

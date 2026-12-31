@@ -14120,6 +14120,25 @@ mod player_state_tests {
                 crate::avm1::NativeObject::ColorMatrixFilter(color_matrix_filter),
             ));
 
+            let avm1_glow_filter =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let glow_filter_baseline = swf::GlowFilter {
+                color: swf::Color::RED,
+                blur_x: swf::Fixed16::from_f64(2.5),
+                blur_y: swf::Fixed16::from_f64(3.5),
+                strength: swf::Fixed8::from_f64(1.5),
+                flags: swf::GlowFilterFlags::COMPOSITE_SOURCE
+                    | swf::GlowFilterFlags::from_passes(3),
+            };
+            let glow_filter = crate::avm1::globals::glow_filter::GlowFilter::from_filter(
+                mc,
+                glow_filter_baseline.clone(),
+            );
+            assert!(avm1_glow_filter.set_native(
+                mc,
+                crate::avm1::NativeObject::GlowFilter(glow_filter),
+            ));
+
             let avm1_style_sheet =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let style_sheet = crate::avm1::globals::style_sheet::StyleSheetObject::new(mc);
@@ -14171,6 +14190,7 @@ mod player_state_tests {
                 avm1_sound,
                 avm1_blur_filter,
                 avm1_color_matrix_filter,
+                avm1_glow_filter,
                 avm1_style_sheet,
                 avm1_xml,
                 xml_text_object,
@@ -14218,6 +14238,19 @@ mod player_state_tests {
                 crate::avm1::globals::color_matrix_filter::method::SET_MATRIX,
             )
             .expect("AVM1 ColorMatrixFilter setter should succeed");
+            for (method, value) in [
+                (crate::avm1::globals::glow_filter::method::SET_BLUR_X, 70.0),
+                (crate::avm1::globals::glow_filter::method::SET_STRENGTH, 8.0),
+                (crate::avm1::globals::glow_filter::method::SET_QUALITY, 9.0),
+            ] {
+                crate::avm1::globals::glow_filter::method(
+                    &mut avm1_activation,
+                    avm1_glow_filter,
+                    &[crate::avm1::Value::Number(value)],
+                    method,
+                )
+                .expect("AVM1 GlowFilter setter should succeed");
+            }
             drop(avm1_activation);
             style_sheet.style_sheet().clear();
             style_sheet.set_style(
@@ -14284,6 +14317,7 @@ mod player_state_tests {
                 && sound.duration() == Some(93)
                 && blur_filter.filter() == blur_filter_baseline
                 && color_matrix_filter.filter() == color_matrix_baseline
+                && glow_filter.filter() == glow_filter_baseline
                 && style_sheet.style_sheet().selectors().len() == 1
                 && style_sheet
                     .style_sheet()

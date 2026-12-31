@@ -237,6 +237,30 @@ impl<'gc> GlowFilter<'gc> {
     pub fn filter(self) -> swf::GlowFilter {
         self.0.as_ref().into()
     }
+
+    pub(crate) fn snapshot_state(self) -> (u32, u8, i32, bool, bool, u64, u64, u16) {
+        (
+            self.0.color.get().to_rgb(),
+            self.0.color.get().a,
+            self.0.quality.get(),
+            self.0.inner.get(),
+            self.0.knockout.get(),
+            self.0.blur_x.get().to_bits(),
+            self.0.blur_y.get().to_bits(),
+            self.0.strength.get(),
+        )
+    }
+
+    pub(crate) fn restore_state(self, state: (u32, u8, i32, bool, bool, u64, u64, u16)) {
+        let (color, alpha, quality, inner, knockout, blur_x, blur_y, strength) = state;
+        self.0.color.set(Color::from_rgb(color, alpha));
+        self.0.quality.set(quality);
+        self.0.inner.set(inner);
+        self.0.knockout.set(knockout);
+        self.0.blur_x.set(f64::from_bits(blur_x));
+        self.0.blur_y.set(f64::from_bits(blur_y));
+        self.0.strength.set(strength);
+    }
 }
 
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
