@@ -403,7 +403,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 47;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 48;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -602,6 +602,42 @@ pub struct SoundAssetSnapshot {
     pub data: Vec<u8>,
     pub num_sample_frames: u32,
     pub skip_sample_frames: u16,
+}
+
+impl SoundAssetSnapshot {
+    pub fn is_valid(&self) -> bool {
+        swf::AudioCompression::from_u8(self.compression).is_some()
+            && self.sample_rate > 0
+            && !self.data.is_empty()
+    }
+
+    pub fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            compression: u8::try_from(value["compression"].as_u64()?).ok()?,
+            sample_rate: u16::try_from(value["sample_rate"].as_u64()?).ok()?,
+            is_stereo: value["is_stereo"].as_bool()?,
+            is_16_bit: value["is_16_bit"].as_bool()?,
+            data: value["data"]
+                .as_array()?
+                .iter()
+                .map(|byte| u8::try_from(byte.as_u64()?).ok())
+                .collect::<Option<Vec<_>>>()?,
+            num_sample_frames: u32::try_from(value["num_sample_frames"].as_u64()?).ok()?,
+            skip_sample_frames: u16::try_from(value["skip_sample_frames"].as_u64()?).ok()?,
+        })
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "compression":self.compression,
+            "sample_rate":self.sample_rate,
+            "is_stereo":self.is_stereo,
+            "is_16_bit":self.is_16_bit,
+            "data":self.data,
+            "num_sample_frames":self.num_sample_frames,
+            "skip_sample_frames":self.skip_sample_frames,
+        })
+    }
 }
 
 /// SoundInfo fields that affect restartable event-sound playback.
@@ -1136,6 +1172,7 @@ impl PlayerStateArchive {
                     | 44
                     | 45
                     | 46
+                    | 47
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1289,6 +1326,13 @@ impl PlayerStateArchive {
             }
             if node.type_tag.is_empty() {
                 return Err(PlayerStateArchiveError::InvalidNodeTypeTag);
+            }
+            #[cfg(feature = "serde")]
+            if node.type_tag == "ruffle.avm2.sound_object.v1"
+                && SoundAssetSnapshot::from_json_value(&node.payload["asset"])
+                    .is_none_or(|asset| !asset.is_valid())
+            {
+                return Err(PlayerStateArchiveError::InvalidArchive);
             }
         }
         let node_types = self

@@ -123,6 +123,32 @@ pub enum SoundLoadingState {
 }
 
 impl<'gc> SoundObject<'gc> {
+    pub(crate) fn from_snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        SoundObject(Gc::new(
+            mc,
+            SoundObjectData {
+                base: ScriptObjectData::new(class),
+                loading_state: Cell::new(SoundLoadingState::Loaded),
+                sound_data: RefLock::new(SoundData::NotLoaded {
+                    queued_plays: Vec::new(),
+                }),
+                id3: Lock::new(None),
+            },
+        ))
+    }
+
+    pub(crate) fn set_restored_sound(self, mc: &Mutation<'gc>, sound: SoundHandle) -> bool {
+        let mut sound_data =
+            unlock!(Gc::write(mc, self.0), SoundObjectData, sound_data).borrow_mut();
+        if !matches!(&*sound_data, SoundData::NotLoaded { queued_plays } if queued_plays.is_empty())
+        {
+            return false;
+        }
+        *sound_data = SoundData::Loaded { sound };
+        self.set_loading_state(SoundLoadingState::Loaded);
+        true
+    }
+
     pub fn sound_handle(self) -> Option<SoundHandle> {
         let sound_data = self.0.sound_data.borrow();
         match &*sound_data {
