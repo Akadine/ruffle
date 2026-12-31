@@ -4830,6 +4830,9 @@ impl Player {
 
         self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
+            let previous_global_sound_transform =
+                context.audio_manager.global_sound_transform().clone();
+            let previous_stream_buffer_time = context.audio_manager.stream_buffer_time();
             let result = (|| {
                 let _restored_domains = if archive.avm2_domains.is_empty() {
                     Vec::new()
@@ -5488,6 +5491,21 @@ impl Player {
                 Ok::<_, PlayerStateOperationError>(())
             })();
             restore_shells.clear();
+            if result.is_err() {
+                // A later Loader/timer/display restore can fail after event
+                // sounds or timeline streams have already been started. The
+                // cold-Player preflight guarantees no pre-existing instances,
+                // so stopping the backend and resetting AudioManager is a
+                // safe rollback for all audio effects created by this pass.
+                context.audio_manager.stop_all_sounds(context.audio);
+                context.audio.stop_all_sounds();
+                context
+                    .audio_manager
+                    .set_global_sound_transform(previous_global_sound_transform);
+                context
+                    .audio_manager
+                    .set_stream_buffer_time(previous_stream_buffer_time);
+            }
             result
         })?;
         self.restore_state_header(&archive.header)?;
@@ -6219,6 +6237,68 @@ mod player_state_tests {
             crate::player_state::PlayerStateArchive::from_json(&archive.to_json().unwrap())
                 .unwrap();
         drop(source);
+
+        let mut late_audio_failure_archive = archive.clone();
+        late_audio_failure_archive
+            .audio_manager
+            .as_mut()
+            .unwrap()
+            .timeline_streams
+            .push(crate::player_state::TimelineSoundStreamSnapshot {
+                display_path: crate::player_state::DisplayObjectPathSnapshot {
+                    anchor: crate::player_state::DisplayObjectPathAnchor::Stage,
+                    segments: vec![crate::player_state::DisplayObjectPathSegment {
+                        depth: 1234,
+                        name: None,
+                        kind: crate::player_state::DisplayObjectPathKind::MovieClip,
+                    }],
+                },
+                start_frame: 1,
+                start_tag_position: 0,
+                position_ms: 0.0,
+            });
+        assert!(
+            late_audio_failure_archive
+                .validate_swf(&"a".repeat(64))
+                .is_ok()
+        );
+        let late_failure_player = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut late_failure_target = late_failure_player.lock().unwrap();
+        while !late_failure_target.preload(&mut ExecutionLimit::none()) {}
+        let previous_audio_settings = late_failure_target.mutate_with_update_context(|context| {
+            let transform = crate::display_object::SoundTransform {
+                volume: 33,
+                left_to_left: 70,
+                left_to_right: 5,
+                right_to_left: 6,
+                right_to_right: 65,
+            };
+            context
+                .audio_manager
+                .set_global_sound_transform(transform.clone());
+            context.audio_manager.set_stream_buffer_time(11);
+            (transform, 11)
+        });
+        assert!(
+            late_failure_target
+                .restore_runtime_archive(&late_audio_failure_archive, &"a".repeat(64))
+                .is_err()
+        );
+        let restored_audio_settings = late_failure_target.mutate_with_update_context(|context| {
+            (
+                context.audio_manager.has_active_sounds(),
+                context.audio_manager.global_sound_transform().clone(),
+                context.audio_manager.stream_buffer_time(),
+            )
+        });
+        assert_eq!(
+            restored_audio_settings,
+            (false, previous_audio_settings.0, previous_audio_settings.1)
+        );
+        drop(late_failure_target);
 
         let restored_player = PlayerBuilder::new()
             .with_movie(movie)

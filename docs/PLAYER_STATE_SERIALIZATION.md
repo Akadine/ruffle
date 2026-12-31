@@ -85,6 +85,12 @@ targets and unsupported callback graphs fail closed. AVM1 `loadSound()` external
 sources/streaming, timeline substreams, looped or enveloped sounds remain
 fail-closed.
 
+If a late restore error occurs after checkpointed event audio or timeline streams
+have started, the restore path stops those new instances and restores the target
+AudioManager's prior transform and stream-buffer settings. This is an audio-only
+rollback step; Loader, domain/ABC, display-tree, and timer mutations still need a
+general transaction boundary.
+
 Mouse and drag target paths are structurally validated before bootstrap and
 resolve only after the saved Stage tree is restored. Stage-attached drag
 targets use their structural path; detached targets additionally retain a

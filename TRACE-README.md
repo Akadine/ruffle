@@ -154,6 +154,10 @@ validates mouse/drag paths before bootstrap and resolves them only after
 rebuilding the saved display tree. A full-Player cold-restore regression
 roots a live button from an application Script global.
 
+Late restore errors also stop checkpointed event sounds and timeline streams
+started during that restore, restoring the target AudioManager settings. This
+does not yet roll back Loader, domain/ABC, display-tree, or timer mutations.
+
 ## Checkpoint code and debug scalars
 
 `PlayerStateArchive` is independent of the probe/debug scalar surface. Core's
