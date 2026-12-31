@@ -2703,8 +2703,9 @@ impl Player {
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
                 );
             }
+            let local_connection_objects = context.local_connections.avm1_registration_roots();
             if context.stream_manager.has_active_streams()
-                || context.local_connections.has_runtime_state()
+                || local_connection_objects.is_none()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.external_interface.has_runtime_state()
@@ -2787,6 +2788,12 @@ impl Player {
             )?;
             for id in avm1_runtime.root_node_ids() {
                 graph.add_root(id);
+            }
+            let mut local_connection_roots = Vec::new();
+            for object in local_connection_objects.unwrap_or_default() {
+                let node_id = object.snapshot_node(context.gc_context, &mut graph)?;
+                graph.add_root(node_id);
+                local_connection_roots.push(node_id);
             }
             let mut shared_objects = context.avm1_shared_objects.iter().collect::<Vec<_>>();
             shared_objects.sort_by(|(left, _), (right, _)| left.cmp(right));
@@ -2987,6 +2994,7 @@ impl Player {
                 );
             }
             let mut archive = graph.finish()?;
+            archive.local_connection_roots = local_connection_roots;
             archive.avm1_shared_objects = avm1_shared_objects;
             archive.avm2_shared_objects = avm2_shared_object_records;
             archive.avm2_orphan_roots = avm2_orphan_roots;
@@ -3019,7 +3027,7 @@ impl Player {
     /// Completed one-off URL requests do not leave this runtime-state gate set.
     pub fn save_state_block_reason(&mut self) -> Option<&'static str> {
         self.mutate_with_update_context(|context| {
-            if context.local_connections.has_runtime_state()
+            if context.local_connections.avm1_registration_roots().is_none()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.stream_manager.has_active_streams()
@@ -4946,6 +4954,7 @@ impl Player {
             debug_assert!(context.restore_runtime_state_backup.is_none());
             *context.restore_runtime_state_backup =
                 Some(RuntimeStateRestoreBackup::capture(context));
+            *context.local_connections = crate::local_connection::LocalConnections::empty();
             let result = (|| {
                 let _restored_domains = if archive.avm2_domains.is_empty() {
                     Vec::new()
@@ -5102,6 +5111,26 @@ impl Player {
                     restore_shells,
                     &codec_refs,
                 )?;
+                for node_id in &archive_for_restore.local_connection_roots {
+                    let object = crate::avm1::Object::from_snapshot_node(&graph, *node_id)?;
+                    let local_connection =
+                        crate::avm1::globals::local_connection::LocalConnection::cast(
+                            object.into(),
+                        )
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let name = local_connection
+                        .connection_name()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    if !context.local_connections.restore_avm1_registration(
+                        context.gc_context,
+                        name,
+                        object,
+                    ) {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    }
+                }
                 for node in archive_for_restore.nodes.iter().filter(|node| {
                     node.type_tag == "ruffle.avm2.text_line_stage_object.v1"
                         || node.type_tag == "ruffle.avm2.simple_button_stage_object.v1"
@@ -17315,6 +17344,100 @@ mod player_state_tests {
 
         assert!(player.save_state_block_reason().is_some());
         assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn full_runtime_archive_keeps_server_net_connections_blocked() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let player = PlayerBuilder::new()
+            .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|context| {
+            let root_clip = context.stage.root_clip().expect("root clip");
+            let mut activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("blocked server NetConnection"),
+                root_clip,
+            );
+            let object =
+                crate::avm1::Object::new(activation.strings(), None::<crate::avm1::Value<'_>>);
+            let net_connection =
+                crate::avm1::globals::netconnection::NetConnection::new(activation.gc());
+            assert!(object.set_native(
+                activation.gc(),
+                crate::avm1::NativeObject::NetConnection(net_connection),
+            ));
+            crate::net_connection::NetConnections::connect_to_flash_remoting(
+                activation.context,
+                object,
+                "rtmp://game.example/live".to_owned(),
+            );
+        });
+
+        assert!(player.save_state_block_reason().is_some());
+        assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_cold_restores_avm1_local_connection_listener() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "f".repeat(64);
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let root_clip = context.stage.root_clip().expect("root clip");
+            let mut activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("cold LocalConnection archive test"),
+                root_clip,
+            );
+            let object =
+                crate::avm1::Object::new(activation.strings(), None::<crate::avm1::Value<'_>>);
+            let local_connection =
+                crate::avm1::globals::local_connection::LocalConnection::new(activation.gc());
+            assert!(object.set_native(
+                activation.gc(),
+                crate::avm1::NativeObject::LocalConnection(local_connection),
+            ));
+            let name = crate::string::AvmString::new_utf8(activation.gc(), "_cold-archive");
+            assert!(local_connection.connect(&mut activation, name, object));
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.local_connection_roots.len(), 1);
+        assert_eq!(source.save_state_block_reason(), None);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.set_is_playing(true);
+        target.run_frame();
+        target.set_is_playing(false);
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        let listener_restored = target.mutate_with_update_context(|context| {
+            context
+                .local_connections
+                .has_listener(ruffle_wstr::WStr::from_units(b"_cold-archive"))
+        });
+        assert!(listener_restored);
+        assert_eq!(target.save_state_block_reason(), None);
     }
 
     #[test]

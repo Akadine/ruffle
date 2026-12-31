@@ -119,7 +119,7 @@ The headless worker now supports `stateSlot`, `saveState`, `restore`, and `--sta
 Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects, preserving
 their dimensions, identity, dynamic properties, and slots. Embedded SWF video
 streams, NetStream-backed videos, and decoded/attached stream state remain
-fail-closed. Active timeline audio streams/StreamManager state, LocalConnection/NetConnection registrations, sockets, and host ExternalInterface callbacks/providers fail closed until their state is portable. Desktop disables Save State while those active runtime roots are present; completed one-off URL requests, URL buttons, and external child SWFs do not leave a permanent save block. Schema 43 preserves weak AVM2 OrphanManager MovieClip/LoaderDisplay roots. Schema 44 preserves AudioManager global transform/buffer configuration and DisplayObject sound transforms, scale9Grid/scrollRect twip bounds, and the script-transformed flag. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
+fail-closed. Active timeline audio streams/StreamManager state, queued or AVM2 LocalConnections, active NetConnections, sockets, and host ExternalInterface callbacks/providers fail closed. AVM1 LocalConnection listener roots and connection-name handles are cold-restored when no messages are queued. Desktop disables Save State while unsupported active runtime roots are present; completed one-off URL requests, URL buttons, and external child SWFs do not leave a permanent save block. Schema 43 preserves weak AVM2 OrphanManager MovieClip/LoaderDisplay roots. Schema 44 preserves AudioManager global transform/buffer configuration and DisplayObject sound transforms, scale9Grid/scrollRect twip bounds, and the script-transformed flag. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
 current state, tracking/flags, all four state-child references, and child
 display transforms. Schema 45 adds ABC-backed custom subclasses with class
 identity and a strong class-object graph edge. Schema 46 captures registered non-stream event-sound assets, decoder position,
@@ -152,7 +152,10 @@ Button/EditText paths and wrong AVM1/AVM2 context-menu callback node families
 during archive validation, before Player mutation. Cold restore structurally
 validates mouse/drag paths before bootstrap and resolves them only after
 rebuilding the saved display tree. A full-Player cold-restore regression
-roots a live button from an application Script global.
+roots a live button from an application Script global. Schema 57 records AVM1
+LocalConnection listener roots and connection-name handles; queued messages and
+AVM2 LocalConnection registrations remain fail-closed. Active NetConnections,
+including server-backed games, intentionally remain blocked.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear

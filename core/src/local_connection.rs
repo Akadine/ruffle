@@ -113,6 +113,16 @@ impl<'gc> QueuedMessageKind<'gc> {
 #[derive(Clone, Debug)]
 pub struct LocalConnectionHandle(WString);
 
+impl LocalConnectionHandle {
+    pub(crate) fn new(name: WString) -> Self {
+        Self(name)
+    }
+
+    pub(crate) fn name(&self) -> &WStr {
+        self.0.as_wstr()
+    }
+}
+
 /// Manages the collection of local connections.
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
@@ -132,6 +142,37 @@ impl<'gc> LocalConnections<'gc> {
     /// Whether listener registrations or queued messages need restore support.
     pub fn has_runtime_state(&self) -> bool {
         !self.connections.is_empty() || !self.messages.is_empty()
+    }
+
+    pub fn has_queued_messages(&self) -> bool {
+        !self.messages.is_empty()
+    }
+
+    pub(crate) fn avm1_registration_roots(&self) -> Option<Vec<Avm1Object<'gc>>> {
+        if !self.messages.is_empty() {
+            return None;
+        }
+        self.connections
+            .values()
+            .map(|connection| match connection {
+                LocalConnectionKind::Avm1(object) => Some(*object),
+                LocalConnectionKind::Avm2(..) => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_avm1_registration(
+        &mut self,
+        gc: &Mutation<'gc>,
+        name: WString,
+        object: Avm1Object<'gc>,
+    ) -> bool {
+        if self.connections.contains_key(name.as_wstr()) {
+            return false;
+        }
+        self.connections
+            .insert(AvmString::new(gc, name), LocalConnectionKind::Avm1(object));
+        true
     }
 
     pub fn connect<C: Into<LocalConnectionKind<'gc>>>(
@@ -206,6 +247,10 @@ impl<'gc> LocalConnections<'gc> {
 
     fn find_listener(&self, name: &WStr) -> Option<LocalConnectionKind<'gc>> {
         self.connections.get(name).cloned()
+    }
+
+    pub fn has_listener(&self, name: &WStr) -> bool {
+        self.connections.contains_key(name)
     }
 
     pub fn update_connections(context: &mut UpdateContext<'gc>) {

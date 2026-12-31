@@ -42,6 +42,18 @@ impl<'gc> LocalConnection<'gc> {
         LocalConnectionRestoreState(self.0.handle.borrow().clone())
     }
 
+    pub(crate) fn connection_name(self) -> Option<ruffle_wstr::WString> {
+        self.0
+            .handle
+            .borrow()
+            .as_ref()
+            .map(|handle| handle.name().to_owned())
+    }
+
+    pub(crate) fn restore_connection_name(self, name: Option<ruffle_wstr::WString>) {
+        *self.0.handle.borrow_mut() = name.map(crate::local_connection::LocalConnectionHandle::new);
+    }
+
     pub(crate) fn restore_state(self, state: LocalConnectionRestoreState) {
         *self.0.handle.borrow_mut() = state.0;
     }

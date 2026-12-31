@@ -700,6 +700,16 @@ impl<'gc> Object<'gc> {
                         }),
                     )
                 }
+                NativeObject::LocalConnection(local_connection) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "local_connection",
+                    true,
+                    None,
+                    local_connection
+                        .connection_name()
+                        .map(|name| SnapshotString::from_wstr(name.as_wstr()).to_json_value())
+                        .unwrap_or(serde_json::Value::Null),
+                ),
                 NativeObject::MovieClip(clip) => (
                     DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
                     "movie_clip",
@@ -2129,6 +2139,14 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("local_connection")
+                if payload["native_value"].is_null()
+                    || SnapshotString::from_json_value(&payload["native_value"])
+                        .and_then(|value| value.to_wstring())
+                        .is_some() =>
+            {
+                NativeObject::None
+            }
             Some("string")
                 if SnapshotString::from_json_value(&payload["native_value"])
                     .and_then(|value| value.to_wstring())
@@ -2236,6 +2254,20 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 sound.set_position(position);
                 sound.set_duration(duration);
                 Some(NativeObject::Sound(sound))
+            }
+            Some("local_connection") => {
+                let name = if record.payload["native_value"].is_null() {
+                    None
+                } else {
+                    Some(
+                        snapshot_string_from_json(mc, &record.payload["native_value"])?
+                            .as_wstr()
+                            .to_owned(),
+                    )
+                };
+                let local_connection = LocalConnection::new(mc);
+                local_connection.restore_connection_name(name);
+                Some(NativeObject::LocalConnection(local_connection))
             }
             _ if record.payload["native_value"].is_null() => None,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),

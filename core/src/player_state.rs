@@ -393,6 +393,9 @@ pub struct PlayerStateArchive {
     /// Stable Loader handles and the movie-data records they currently own.
     #[cfg_attr(feature = "serde", serde(default))]
     pub movie_loaders: Vec<MovieLoaderArchiveRecord>,
+    /// AVM1 LocalConnection listener roots retained by the local runtime manager.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub local_connection_roots: Vec<NodeId>,
     /// Captured LoaderInfo intrinsic state, keyed by the owning Loader handle.
     #[cfg_attr(feature = "serde", serde(default))]
     pub loader_infos: Vec<LoaderInfoArchiveRecord>,
@@ -406,7 +409,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 56;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 57;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1663,6 +1666,7 @@ impl PlayerStateArchive {
             current_context_menu: None,
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
+            local_connection_roots: Vec::new(),
             loader_infos: Vec::new(),
             loader_callbacks: Vec::new(),
             root_nodes: Vec::new(),
@@ -1725,6 +1729,7 @@ impl PlayerStateArchive {
                     | 53
                     | 54
                     | 55
+                    | 56
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -2081,6 +2086,23 @@ impl PlayerStateArchive {
         }
         if self.root_nodes.iter().any(|root| !node_ids.contains(root)) {
             return Err(PlayerStateArchiveError::DanglingReference);
+        }
+        let mut local_connection_roots = std::collections::HashSet::new();
+        if self.local_connection_roots.iter().any(|root| {
+            !local_connection_roots.insert(*root)
+                || !self.root_nodes.contains(root)
+                || self
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == *root)
+                    .is_none_or(|node| {
+                        node.payload["native"].as_str() != Some("local_connection")
+                            || SnapshotString::from_json_value(&node.payload["native_value"])
+                                .and_then(|name| name.to_wstring())
+                                .is_none()
+                    })
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
         }
         let mut loader_handles = std::collections::HashSet::new();
         if self.movie_loaders.iter().any(|loader| {
