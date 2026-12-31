@@ -5,6 +5,7 @@ use crate::PlayerRuntime;
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
 use crate::avm2::domain::Domain;
+use crate::avm2::dynamic_map::DynamicKey;
 use crate::avm2::error::{Error, make_error_1032};
 use crate::avm2::globals::global_scope;
 use crate::avm2::method::{Method, MethodAssociation};
@@ -92,8 +93,78 @@ struct TranslationUnitData<'gc> {
 pub(crate) struct ScriptStateBackup<'gc> {
     script: Script<'gc>,
     initialized: bool,
-    global: ScriptObject<'gc>,
-    global_data: ScriptObjectData<'gc>,
+    objects: Vec<ObjectBaseStateRestoreBackup<'gc>>,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+struct ObjectBaseStateRestoreBackup<'gc> {
+    object: Object<'gc>,
+    data: ScriptObjectData<'gc>,
+}
+
+impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
+    fn capture_reachable(roots: impl IntoIterator<Item = Object<'gc>>) -> Vec<Self> {
+        let mut pending = roots.into_iter().collect::<Vec<_>>();
+        let mut seen = std::collections::HashSet::new();
+        let mut backups = Vec::new();
+
+        while let Some(object) = pending.pop() {
+            let base = object.base();
+            if !seen.insert(Gc::as_ptr(base.0) as usize) {
+                continue;
+            }
+
+            let data = (*base.0).clone();
+            for (key, property) in base.values().iter() {
+                if let DynamicKey::Object(key_object) = key {
+                    pending.push(*key_object);
+                }
+                if let crate::avm2::Value::Object(child) = property.value {
+                    pending.push(child);
+                }
+            }
+            for slot_index in 0..base.vtable().slot_count() {
+                if let crate::avm2::Value::Object(child) = base.get_slot(slot_index) {
+                    pending.push(child);
+                }
+            }
+            if let Some(prototype) = base.proto() {
+                pending.push(prototype);
+            }
+
+            match object {
+                Object::ArrayObject(array) => {
+                    pending.extend(array.storage().iter().flatten().filter_map(|value| {
+                        if let crate::avm2::Value::Object(child) = value {
+                            Some(child)
+                        } else {
+                            None
+                        }
+                    }));
+                }
+                Object::VectorObject(vector) => {
+                    pending.extend(vector.storage().iter().filter_map(|value| {
+                        if let crate::avm2::Value::Object(child) = value {
+                            Some(child)
+                        } else {
+                            None
+                        }
+                    }));
+                }
+                Object::ClassObject(class_object) => pending.push(class_object.prototype()),
+                _ => {}
+            }
+
+            backups.push(Self { object, data });
+        }
+
+        backups
+    }
+
+    fn restore(self, mc: &Mutation<'gc>) {
+        self.object.base().restore_snapshot_data(mc, &self.data);
+    }
 }
 
 impl<'gc> ScriptStateBackup<'gc> {
@@ -101,17 +172,19 @@ impl<'gc> ScriptStateBackup<'gc> {
         let Object::ScriptObject(global) = script.global_object_for_snapshot() else {
             unreachable!("AVM2 script globals are always ScriptObjects")
         };
+        let objects =
+            ObjectBaseStateRestoreBackup::capture_reachable([Object::ScriptObject(global)]);
         Self {
             script,
             initialized: script.is_initialized(),
-            global,
-            global_data: (*global.0).clone(),
+            objects,
         }
     }
 
     pub(crate) fn restore(self, mc: &Mutation<'gc>) {
-        crate::avm2::object::ScriptObjectWrapper(self.global.0)
-            .restore_snapshot_data(mc, &self.global_data);
+        for object in self.objects {
+            object.restore(mc);
+        }
         self.script.restore_initialized(self.initialized);
     }
 

@@ -166,8 +166,9 @@ text-field references, context-menu, mouse/drag and orphan state. AVM1/AVM2
 AVM2 transaction checkpoints also restore loaded Script-global initialization
 flags and global-object properties/slots/prototypes; AVM1 global bindings and
 constructor-registration maps plus recursively reachable AVM1 object properties,
-watchers, and interface links are restored too. AVM1 native-wrapper payloads and
-arbitrary nested AVM2 object internals still need rollback.
+watchers, and interface links are restored too. AVM1 Date native payloads and
+nested AVM2 base properties/slots/prototypes are also checkpointed. Other AVM1
+native-wrapper payloads and AVM2 intrinsic storage still need rollback.
 
 ## Checkpoint code and debug scalars
 
@@ -178,7 +179,7 @@ desktop/release builds do not compile these helpers. Enabling them is only for
 the local dual-engine worker command above, not for capture, restore, or
 checkpoint serialization.
 
-Ruffle-only save-state edits do not require rebuilding NativeSwfRunner. The
+No NativeSwfRunner build is needed for Ruffle-only save-state updates. The
 dual-engine fixture suite can use the existing NSR Debug executable; rebuild
 NSR's `build/` Release targets only after NSR source or build-configuration
 changes. Scalars are compiled out there, so it is not a fixture-test binary.

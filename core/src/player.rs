@@ -14016,6 +14016,99 @@ mod player_state_tests {
     }
 
     #[test]
+    fn runtime_restore_backups_reinstate_nested_avm1_avm2_object_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/array_holes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+
+        let nested_state_restored = player.mutate_with_update_context(|context| {
+            let mc = context.gc_context;
+
+            let avm1_date =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let date_cell = gc_arena::Gc::new(
+                mc,
+                std::cell::Cell::new(crate::avm1::globals::date::Date::from_raw_time(125.0)),
+            );
+            assert!(avm1_date.set_native(mc, crate::avm1::NativeObject::Date(date_cell)));
+            let avm1_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable([avm1_date]);
+            date_cell.set(crate::avm1::globals::date::Date::from_raw_time(250.0));
+            for object in avm1_backup {
+                object.restore(mc);
+            }
+            let avm1_restored = date_cell.get().time().to_bits() == 125.0f64.to_bits();
+
+            let script = context
+                .avm2
+                .snapshot_translation_unit_registry(mc)
+                .into_iter()
+                .filter(|unit| unit.live)
+                .filter_map(|unit| context.avm2.translation_unit_by_id(mc, unit.id))
+                .flat_map(|unit| {
+                    (0..unit.abc().scripts.len()).filter_map(move |index| unit.get_script(index))
+                })
+                .find(|script| !script.domain().is_playerglobals_domain(&context.avm2))
+                .expect("the fixture should have an application Script");
+            let crate::avm2::Object::ScriptObject(global) = script.global_object_for_snapshot()
+            else {
+                return false;
+            };
+            let parent = crate::avm2::object::ScriptObject::new_object(context);
+            let child = crate::avm2::object::ScriptObject::new_object(context);
+            child.set_dynamic_property(
+                AvmString::new_utf8(mc, "checkpointValue"),
+                crate::avm2::Value::Integer(77),
+                mc,
+            );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "child"),
+                crate::avm2::Value::Object(child),
+                mc,
+            );
+            global.set_dynamic_property(
+                AvmString::new_utf8(mc, "checkpointParent"),
+                crate::avm2::Value::Object(parent),
+                mc,
+            );
+
+            let avm2_backup = context.avm2.registry_backup(mc);
+            child.set_dynamic_property(
+                AvmString::new_utf8(mc, "checkpointValue"),
+                crate::avm2::Value::Integer(99),
+                mc,
+            );
+            context.avm2.restore_registry_backup(mc, avm2_backup);
+
+            let Some(crate::avm2::Value::Object(restored_parent)) =
+                global.get_dynamic_property(AvmString::new_utf8(mc, "checkpointParent"))
+            else {
+                return false;
+            };
+            let Some(crate::avm2::Value::Object(restored_child)) =
+                restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "child"))
+            else {
+                return false;
+            };
+            avm1_restored
+                && matches!(
+                    restored_child.get_dynamic_property(AvmString::new_utf8(mc, "checkpointValue")),
+                    Some(crate::avm2::Value::Integer(77))
+                )
+        });
+
+        assert!(nested_state_restored);
+    }
+
+    #[test]
     fn full_runtime_archive_cold_restores_avm1_and_avm2_script_globals() {
         fn archived_marker_is_present(context: &mut UpdateContext<'_>) -> bool {
             let marker = AvmString::new_utf8(context.gc_context, "fullRuntimeMarker");

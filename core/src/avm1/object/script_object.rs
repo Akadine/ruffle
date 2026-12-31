@@ -157,6 +157,7 @@ struct ObjectData<'gc> {
 pub(crate) struct ObjectStateRestoreBackup<'gc> {
     object: Object<'gc>,
     native: NativeObject<'gc>,
+    date_payload: Option<(Gc<'gc, Cell<Date>>, u64)>,
     properties: PropertyMap<'gc, Property<'gc>>,
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
@@ -188,9 +189,14 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     pending.push(child);
                 }
             }
+            let native = data.native;
             backups.push(Self {
                 object,
-                native: data.native,
+                native,
+                date_payload: match native {
+                    NativeObject::Date(date) => Some((date, date.get().time().to_bits())),
+                    _ => None,
+                },
                 properties: data.properties.clone(),
                 interfaces: data.interfaces.clone(),
                 watchers: data.watchers.clone(),
@@ -205,6 +211,10 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         data.properties = self.properties;
         data.interfaces = self.interfaces;
         data.watchers = self.watchers;
+        drop(data);
+        if let Some((date, time_bits)) = self.date_payload {
+            date.set(Date::from_raw_time(f64::from_bits(time_bits)));
+        }
     }
 }
 
