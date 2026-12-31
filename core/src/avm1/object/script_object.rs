@@ -9,6 +9,7 @@ use crate::avm1::globals::date::Date;
 use crate::avm1::globals::displacement_map_filter::{
     DisplacementMapFilter, DisplacementMapFilterRestoreState,
 };
+use crate::avm1::globals::drop_shadow_filter::{DropShadowFilter, DropShadowFilterRestoreState};
 use crate::avm1::globals::glow_filter::GlowFilter;
 use crate::avm1::globals::gradient_filter::{GradientFilter, GradientFilterRestoreState};
 use crate::avm1::globals::shared_object::SharedObject;
@@ -206,6 +207,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
         DisplacementMapFilter<'gc>,
         DisplacementMapFilterRestoreState<'gc>,
     )>,
+    drop_shadow_filter_payload: Option<(DropShadowFilter<'gc>, DropShadowFilterRestoreState)>,
     color_transform_payload: Option<(Gc<'gc, ColorTransformObject>, [u64; 8])>,
     text_format_payload: Option<(Gc<'gc, RefCell<TextFormat>>, TextFormat)>,
     shared_object_payload: Option<(Gc<'gc, RefCell<SharedObject>>, SharedObject)>,
@@ -310,6 +312,12 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     }
                     _ => None,
                 },
+                drop_shadow_filter_payload: match native {
+                    NativeObject::DropShadowFilter(filter) => {
+                        Some((filter, filter.snapshot_state()))
+                    }
+                    _ => None,
+                },
                 color_transform_payload: match native {
                     NativeObject::ColorTransform(transform) => {
                         Some((transform, transform.snapshot_bits()))
@@ -388,6 +396,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         }
         if let Some((filter, state)) = self.displacement_map_filter_payload {
             filter.restore_state(mc, state);
+        }
+        if let Some((filter, state)) = self.drop_shadow_filter_payload {
+            filter.restore_state(state);
         }
         if let Some((transform, bits)) = self.color_transform_payload {
             transform.restore_snapshot_bits(bits);

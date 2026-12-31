@@ -14235,6 +14235,34 @@ mod player_state_tests {
                 crate::avm1::NativeObject::GradientGlowFilter(gradient_glow_filter),
             ));
 
+            let drop_shadow_filter_baseline = swf::DropShadowFilter {
+                color: swf::Color {
+                    r: 0x32,
+                    g: 0x54,
+                    b: 0x76,
+                    a: 0x98,
+                },
+                blur_x: swf::Fixed16::from_f64(2.75),
+                blur_y: swf::Fixed16::from_f64(3.25),
+                angle: swf::Fixed16::from_f64(0.875),
+                distance: swf::Fixed16::from_f64(5.25),
+                strength: swf::Fixed8::from_f64(1.75),
+                flags: swf::DropShadowFilterFlags::COMPOSITE_SOURCE
+                    | swf::DropShadowFilterFlags::INNER_SHADOW
+                    | swf::DropShadowFilterFlags::from_passes(3),
+            };
+            let avm1_drop_shadow_filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let drop_shadow_filter =
+                crate::avm1::globals::drop_shadow_filter::DropShadowFilter::from_filter(
+                    mc,
+                    drop_shadow_filter_baseline.clone(),
+                );
+            assert!(avm1_drop_shadow_filter_object.set_native(
+                mc,
+                crate::avm1::NativeObject::DropShadowFilter(drop_shadow_filter),
+            ));
+
             let avm1_bitmap_data_object =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let avm1_bitmap_data = crate::bitmap::bitmap_data::BitmapData::new(
@@ -14389,6 +14417,7 @@ mod player_state_tests {
                 avm1_bevel_filter_object,
                 avm1_gradient_bevel_filter_object,
                 avm1_gradient_glow_filter_object,
+                avm1_drop_shadow_filter_object,
                 avm1_bitmap_data_object,
                 avm1_displacement_filter_object,
                 avm1_style_sheet,
@@ -14588,6 +14617,61 @@ mod player_state_tests {
                 crate::avm1::globals::gradient_filter::method::SET_DISTANCE,
             )
             .expect("AVM1 GradientGlowFilter setter should succeed");
+            for (method, value) in [
+                (
+                    crate::avm1::globals::drop_shadow_filter::method::SET_DISTANCE,
+                    21.25,
+                ),
+                (
+                    crate::avm1::globals::drop_shadow_filter::method::SET_ANGLE,
+                    217.0,
+                ),
+                (
+                    crate::avm1::globals::drop_shadow_filter::method::SET_COLOR,
+                    0xABCDEF as f64,
+                ),
+                (
+                    crate::avm1::globals::drop_shadow_filter::method::SET_ALPHA,
+                    0.3,
+                ),
+                (
+                    crate::avm1::globals::drop_shadow_filter::method::SET_BLUR_X,
+                    22.5,
+                ),
+                (
+                    crate::avm1::globals::drop_shadow_filter::method::SET_BLUR_Y,
+                    23.5,
+                ),
+                (
+                    crate::avm1::globals::drop_shadow_filter::method::SET_STRENGTH,
+                    2.5,
+                ),
+                (
+                    crate::avm1::globals::drop_shadow_filter::method::SET_QUALITY,
+                    6.0,
+                ),
+            ] {
+                crate::avm1::globals::drop_shadow_filter::method(
+                    &mut avm1_activation,
+                    avm1_drop_shadow_filter_object,
+                    &[crate::avm1::Value::Number(value)],
+                    method,
+                )
+                .expect("AVM1 DropShadowFilter scalar setter should succeed");
+            }
+            for method in [
+                crate::avm1::globals::drop_shadow_filter::method::SET_INNER,
+                crate::avm1::globals::drop_shadow_filter::method::SET_KNOCKOUT,
+                crate::avm1::globals::drop_shadow_filter::method::SET_HIDE_OBJECT,
+            ] {
+                crate::avm1::globals::drop_shadow_filter::method(
+                    &mut avm1_activation,
+                    avm1_drop_shadow_filter_object,
+                    &[crate::avm1::Value::Bool(true)],
+                    method,
+                )
+                .expect("AVM1 DropShadowFilter boolean setter should succeed");
+            }
             let changed_map_point = crate::avm1::Object::new(
                 avm1_activation.strings(),
                 None::<crate::avm1::Value<'_>>,
@@ -14749,6 +14833,7 @@ mod player_state_tests {
                 && bevel_filter.filter() == bevel_filter_baseline
                 && gradient_bevel_filter.filter() == gradient_filter_baseline
                 && gradient_glow_filter.filter() == gradient_filter_baseline
+                && drop_shadow_filter.filter() == drop_shadow_filter_baseline
                 && !avm1_bitmap_data.disposed()
                 && avm1_bitmap_data.width() == 2
                 && avm1_bitmap_data.height() == 1
