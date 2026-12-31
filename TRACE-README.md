@@ -143,8 +143,10 @@ items and callback identities, retaining graph-backed AVM1/AVM2 callbacks and
 stage-relative owner/text paths. Detached callback targets and unsupported
 callback graphs remain fail-closed. Unsupported button subclasses and state-child node kinds also
 remain fail-closed; supported state roots retain nested display graphs,
-including shape children inside MovieClips. Cold restore
-structurally validates mouse/drag paths before bootstrap and resolves them only
+including shape children inside MovieClips. Schema 54 checkpoints supported
+detached AVM1/AVM2 drag targets through graph-root IDs, preserving the target
+object alongside pointer and constraint state. Cold restore structurally
+validates mouse/drag paths before bootstrap and resolves them only
 after rebuilding the saved display tree. A full-Player cold-restore regression
 roots a live button from an application Script global.
 

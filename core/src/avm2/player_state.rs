@@ -102,6 +102,27 @@ const ELEMENT_FORMAT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.element_format_object.
 const TAB_STOP_OBJECT_TYPE_TAG: &str = "ruffle.avm2.tab_stop_object.v1";
 const TEXT_JUSTIFIER_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_justifier_object.v1";
 
+pub(crate) fn restored_stage_object_display<'gc>(
+    graph: &RestoredPlayerGraph<'gc>,
+    node_id: NodeId,
+) -> Result<Option<DisplayObject<'gc>>, PlayerStateRestoreError> {
+    let Some(tag) = graph.type_tag(node_id) else {
+        return Err(PlayerStateRestoreError::MissingNode);
+    };
+    if !matches!(
+        tag,
+        LOADER_STAGE_OBJECT_TYPE_TAG
+            | MOVIE_CLIP_STAGE_OBJECT_TYPE_TAG
+            | CHARACTER_STAGE_OBJECT_TYPE_TAG
+            | SIMPLE_BUTTON_STAGE_OBJECT_TYPE_TAG
+            | TEXT_LINE_STAGE_OBJECT_TYPE_TAG
+    ) {
+        return Ok(None);
+    }
+    let stage_object = StageObject::from_snapshot_shell(graph, node_id, tag)?;
+    Ok(Some(stage_object.display_object()))
+}
+
 fn snapshot_display_state(display: DisplayObject<'_>) -> serde_json::Value {
     let grid = display.scaling_grid();
     let scroll_rect = display.has_scroll_rect().then(|| {

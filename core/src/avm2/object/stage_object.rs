@@ -30,6 +30,17 @@ pub struct StageObjectData<'gc> {
 }
 
 impl<'gc> StageObject<'gc> {
+    pub(crate) fn from_snapshot_shell(
+        graph: &crate::player_state::RestoredPlayerGraph<'gc>,
+        node_id: crate::player_state::NodeId,
+        expected_tag: &'static str,
+    ) -> Result<Self, crate::player_state::PlayerStateRestoreError> {
+        // SAFETY: The caller checks that the archive tag is one of the
+        // StageObject codecs, all of which allocate StageObjectData shells.
+        let shell = unsafe { graph.resolve_typed::<StageObjectData<'gc>>(node_id, expected_tag)? };
+        Ok(Self(shell))
+    }
+
     /// Allocate the AVM2 side of a display object intended to be of a given
     /// class's type.
     ///

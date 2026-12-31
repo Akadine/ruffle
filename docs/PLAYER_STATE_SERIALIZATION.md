@@ -1,10 +1,10 @@
 # Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 53. Cold restore bootstraps
+The full-runtime `PlayerStateArchive` is schema 54. Cold restore bootstraps
 movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
 advancing a frame, then reconnects Loader roots, callbacks, and timer state.
 
-Schema 52 and earlier archives remain accepted; older MovieClip records default missing
+Schema 53 and earlier archives remain accepted; older MovieClip records default missing
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
 
@@ -70,18 +70,22 @@ the decoder from the owning MovieClip's SWF data, advances it to the saved
 position, and reconnects the MovieClip's stream handle; unsupported audio
 backends fail closed. Schema 53 preserves an open context-menu model, owner and
 EditText paths, built-in actions, and graph-backed AVM1/AVM2 custom callbacks.
+Schema 54 adds graph-rooted detached drag targets for supported AVM1 wrappers
+and AVM2 display objects.
 The host popup is recreated by the Desktop UI; detached callback targets and
 unsupported callback graphs fail closed. AVM1 `loadSound()` external
 sources/streaming, timeline substreams, looped or enveloped sounds remain
 fail-closed.
 
 Mouse and drag target paths are structurally validated before bootstrap and
-resolve only after the saved Stage tree is restored. A drag target must be
-stage-attached; detached drag targets fail closed rather than silently losing
-their target or pointer offset. Existing-tree target mismatches reject before
-mutation; a target that can only be checked against the reconstructed tree is
-resolved after graph restore, and late unresolved-target failures remain part
-of the documented non-transactional boundary. Regressions cold-restore
+resolve only after the saved Stage tree is restored. Stage-attached drag
+targets use their structural path; detached targets additionally retain a
+graph-root ID for the detached AVM1 wrapper or AVM2 StageObject. Unsupported
+detached root kinds fail closed rather than silently losing their target or
+pointer offset. Existing-tree target mismatches reject before mutation; a
+target that can only be checked against the reconstructed tree is resolved
+after graph restore, and late unresolved-target failures remain part of the
+documented non-transactional boundary. Regressions cold-restore
 hover/press and active drag state plus cursor state, reject structurally
 invalid paths before bootstrap and semantically missing targets when an
 existing display tree is available, continue the drag with

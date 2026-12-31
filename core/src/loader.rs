@@ -305,6 +305,62 @@ pub(crate) fn snapshot_display_object_path(
     DisplayObjectPathSnapshot { anchor, segments }
 }
 
+/// Capture a drag target path using render-list membership rather than stale
+/// parent pointers. Removed children may retain a parent pointer until AVM1
+/// cleanup, but a checkpoint must treat them as detached roots immediately.
+pub(crate) fn snapshot_display_object_path_with_detached_root(
+    display_object: DisplayObject<'_>,
+) -> (DisplayObjectPathSnapshot, Option<DisplayObject<'_>>) {
+    let mut chain = vec![display_object];
+    let mut current = display_object;
+    let attached_to_stage = loop {
+        let Some(parent) = current.parent() else {
+            break false;
+        };
+        let is_attached_child = match parent {
+            DisplayObject::Stage(stage) => stage
+                .root_clip()
+                .is_some_and(|root| DisplayObject::ptr_eq(root, current)),
+            _ => parent
+                .as_container()
+                .and_then(|container| container.child_by_depth(current.depth()))
+                .is_some_and(|child| DisplayObject::ptr_eq(child, current)),
+        };
+        if !is_attached_child {
+            break false;
+        }
+        if matches!(parent, DisplayObject::Stage(_)) {
+            break true;
+        }
+        chain.push(parent);
+        current = parent;
+    };
+
+    if attached_to_stage {
+        return (snapshot_display_object_path(display_object), None);
+    }
+
+    let root = *chain.last().expect("path always starts with the target");
+    let segments = chain
+        .into_iter()
+        .rev()
+        .map(|object| DisplayObjectPathSegment {
+            depth: object.depth(),
+            name: object
+                .name()
+                .map(|name| SnapshotString::from_wstr(name.as_wstr())),
+            kind: display_object_path_kind(object),
+        })
+        .collect();
+    (
+        DisplayObjectPathSnapshot {
+            anchor: DisplayObjectPathAnchor::DetachedRoot,
+            segments,
+        },
+        Some(root),
+    )
+}
+
 fn display_object_path_kind(object: DisplayObject<'_>) -> DisplayObjectPathKind {
     match object {
         DisplayObject::MovieClip(_) => DisplayObjectPathKind::MovieClip,

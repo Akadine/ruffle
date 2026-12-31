@@ -2817,6 +2817,33 @@ impl Player {
                 avm1_sound_sources,
                 timeline_streams,
             });
+            let drag_object_data = context.drag_object.as_ref().map(|drag_object| {
+                (
+                    drag_object.display_object,
+                    drag_object.last_mouse_position,
+                    drag_object.lock_center,
+                    drag_object.constraint,
+                )
+            });
+            let drag_object = drag_object_data
+                .map(
+                    |(display_object, last_mouse_position, lock_center, constraint)| {
+                        crate::player_state::DragObjectSnapshot::capture(
+                            display_object,
+                            last_mouse_position,
+                            lock_center,
+                            constraint,
+                            context,
+                            &mut graph,
+                        )
+                    },
+                )
+                .transpose()?;
+            if drag_object.as_ref().is_some_and(|drag| !drag.is_valid()) {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             let mut archive = graph.finish()?;
             archive.avm1_shared_objects = avm1_shared_objects;
             archive.avm2_shared_objects = avm2_shared_object_records;
@@ -2831,15 +2858,6 @@ impl Player {
                 );
             }
             archive.mouse_data = Some(mouse_data);
-            let drag_object = context
-                .drag_object
-                .as_ref()
-                .map(crate::player_state::DragObjectSnapshot::capture);
-            if drag_object.as_ref().is_some_and(|drag| !drag.is_valid()) {
-                return Err(
-                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
-                );
-            }
             archive.drag_object = drag_object;
             context.load_manager.append_snapshot_records(
                 context.avm2,
@@ -5420,6 +5438,11 @@ impl Player {
                     let clock = context.timers.clock_type();
                     *context.timers = crate::timer::Timers::new(clock);
                 }
+                if let Some(drag_object) = &archive_for_restore.drag_object
+                    && !drag_object.restore_into(context, &graph)
+                {
+                    return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+                }
                 Ok::<_, PlayerStateOperationError>(())
             })();
             restore_shells.clear();
@@ -5433,11 +5456,6 @@ impl Player {
         }
         if let Some(mouse_data) = &archive.mouse_data
             && !self.mutate_with_update_context(|context| mouse_data.restore_into(context))
-        {
-            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
-        }
-        if let Some(drag_object) = &archive.drag_object
-            && !self.mutate_with_update_context(|context| drag_object.restore_into(context))
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
@@ -15356,6 +15374,12 @@ mod player_state_tests {
         malformed_edit_text.payload["detached_display_tree"][0]["edit_text"]["text_format_spans"]
             [0]["end"] = serde_json::json!(u64::MAX);
         assert!(malformed_archive.validate().is_err());
+        let mut missing_drag_root_json = serde_json::to_value(&archive).unwrap();
+        missing_drag_root_json["drag_object"]["target_node_id"] = serde_json::json!(u32::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&missing_drag_root_json).unwrap())
+                .is_err()
+        );
         let mut malformed_mouse_data = serde_json::to_value(&archive).unwrap();
         malformed_mouse_data["mouse_data"]["hovered"]["anchor"] =
             serde_json::json!("detached_root");
@@ -15400,12 +15424,19 @@ mod player_state_tests {
         let missing_drag_target =
             PlayerStateArchive::from_json(&serde_json::to_vec(&missing_drag_target_json).unwrap())
                 .unwrap();
+        let invalid_drag_player = make_player(std::collections::HashMap::new());
+        let mut invalid_drag = invalid_drag_player.lock().unwrap();
+        while !invalid_drag.preload(&mut ExecutionLimit::none()) {}
+        invalid_drag.set_is_playing(true);
+        invalid_drag.run_frame();
+        invalid_drag.set_is_playing(false);
         assert!(
-            restored
+            invalid_drag
                 .restore_runtime_archive(&missing_drag_target, &swf_hash)
                 .is_err()
         );
-        assert!(!restored.input.is_key_down(crate::events::KeyCode::A));
+        assert!(!invalid_drag.input.is_key_down(crate::events::KeyCode::A));
+        drop(invalid_drag);
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .unwrap();
@@ -15498,6 +15529,105 @@ mod player_state_tests {
                 )
         });
         assert!(restored_edit_text_matches);
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_detached_avm1_drag_target() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/textfield_text/test.swf");
+        let swf_hash = "a".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            fn find_edit_text(
+                display: DisplayObject<'_>,
+            ) -> Option<crate::display_object::EditText<'_>> {
+                if let Some(edit_text) = display.as_edit_text() {
+                    return Some(edit_text);
+                }
+                display
+                    .as_container()?
+                    .iter_render_list()
+                    .find_map(find_edit_text)
+            }
+
+            let display = find_edit_text(DisplayObject::Stage(context.stage))
+                .map(DisplayObject::from)
+                .expect("fixture should contain an AVM1 EditText");
+            let mut parent = display
+                .parent()
+                .and_then(DisplayObject::as_container)
+                .expect("fixture EditText should initially be parented");
+            let object = display
+                .object1()
+                .expect("AVM1 EditText should have its wrapper object");
+            parent.remove_child(context, display);
+            context.avm1.push(Value::Object(object));
+            *context.drag_object = Some(crate::player::DragObject {
+                display_object: display,
+                last_mouse_position: swf::Point::from_pixels(18.0, 27.0),
+                lock_center: false,
+                constraint: swf::Rectangle {
+                    x_min: swf::Twips::from_pixels(0.0),
+                    y_min: swf::Twips::from_pixels(0.0),
+                    x_max: swf::Twips::from_pixels(30.0),
+                    y_max: swf::Twips::from_pixels(40.0),
+                },
+            });
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let archive_json = serde_json::to_value(&archive).unwrap();
+        assert_eq!(
+            archive_json["drag_object"]["target"]["anchor"],
+            "detached_root"
+        );
+        assert!(
+            archive_json["drag_object"]["target_node_id"]
+                .as_u64()
+                .is_some()
+        );
+        let mut missing_drag_root_json = archive_json.clone();
+        missing_drag_root_json["drag_object"]["target_node_id"] = serde_json::json!(u32::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&missing_drag_root_json).unwrap())
+                .is_err()
+        );
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let drag_matches = restored.mutate_with_update_context(|context| {
+            context.drag_object.as_ref().is_some_and(|drag| {
+                drag.display_object.as_edit_text().is_some()
+                    && drag.display_object.parent().is_none()
+                    && drag.last_mouse_position.x.get() == 360
+                    && drag.last_mouse_position.y.get() == 540
+                    && drag.constraint.x_max.get() == 600
+                    && drag.constraint.y_max.get() == 800
+            })
+        });
+        assert!(drag_matches);
     }
 
     #[test]
