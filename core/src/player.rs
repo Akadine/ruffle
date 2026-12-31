@@ -14265,6 +14265,18 @@ mod player_state_tests {
                 mc,
             );
             let mut avm2_activation = crate::avm2::activation::Activation::from_nothing(context);
+            let avm2_text_format =
+                crate::avm2::object::TextFormatObject::from_text_format(
+                    &mut avm2_activation,
+                    crate::html::TextFormat {
+                        bold: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .expect("TextFormatObject allocation should succeed");
+            let crate::avm2::Object::TextFormatObject(avm2_text_format) = avm2_text_format else {
+                panic!("TextFormatObject allocator returned another object kind");
+            };
             let avm2_shared_object =
                 crate::avm2::object::SharedObjectObject::from_data_and_name(
                     &mut avm2_activation,
@@ -14336,6 +14348,11 @@ mod player_state_tests {
                 crate::avm2::Value::Object(avm2_shared_object.into()),
                 mc,
             );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "textFormat"),
+                crate::avm2::Value::Object(avm2_text_format.into()),
+                mc,
+            );
             global.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointParent"),
                 crate::avm2::Value::Object(parent),
@@ -14349,6 +14366,7 @@ mod player_state_tests {
                 mc,
             );
             avm2_shared_object.reset_data(context);
+            avm2_text_format.text_format_mut().bold = Some(false);
             child.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointValue"),
                 crate::avm2::Value::Integer(99),
@@ -14389,6 +14407,12 @@ mod player_state_tests {
 
             let Some(crate::avm2::Value::Object(restored_parent)) =
                 global.get_dynamic_property(AvmString::new_utf8(mc, "checkpointParent"))
+            else {
+                return false;
+            };
+            let Some(crate::avm2::Value::Object(
+                crate::avm2::Object::TextFormatObject(restored_text_format),
+            )) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "textFormat"))
             else {
                 return false;
             };
@@ -14481,6 +14505,7 @@ mod player_state_tests {
                     avm2_shared_data.get_dynamic_property(AvmString::new_utf8(mc, "checkpointData")),
                     Some(crate::avm2::Value::Integer(31))
                 )
+                && restored_text_format.text_format().bold == Some(true)
         });
 
         assert!(nested_state_restored);

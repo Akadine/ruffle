@@ -115,6 +115,7 @@ enum ObjectIntrinsicStateRestoreBackup<'gc> {
     Xml(crate::avm2::object::XmlObjectRestoreBackup<'gc>),
     XmlList(crate::avm2::object::XmlListObjectRestoreBackup<'gc>),
     SharedObjectData(Object<'gc>),
+    TextFormat(#[collect(require_static)] crate::html::TextFormat),
 }
 
 impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
@@ -198,6 +199,11 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                     pending.push(data);
                     Some(ObjectIntrinsicStateRestoreBackup::SharedObjectData(data))
                 }
+                Object::TextFormatObject(text_format) => {
+                    Some(ObjectIntrinsicStateRestoreBackup::TextFormat(
+                        text_format.text_format().clone(),
+                    ))
+                }
                 Object::ClassObject(class_object) => {
                     pending.push(class_object.prototype());
                     None
@@ -261,6 +267,10 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                 Object::SharedObjectObject(shared_object),
                 Some(ObjectIntrinsicStateRestoreBackup::SharedObjectData(data)),
             ) => shared_object.restore_snapshot_state(mc, data),
+            (
+                Object::TextFormatObject(text_format),
+                Some(ObjectIntrinsicStateRestoreBackup::TextFormat(state)),
+            ) => *text_format.text_format_mut() = state,
             _ => {}
         }
     }
