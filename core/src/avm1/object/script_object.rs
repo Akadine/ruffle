@@ -10,6 +10,7 @@ use crate::avm1::globals::displacement_map_filter::{
     DisplacementMapFilter, DisplacementMapFilterRestoreState,
 };
 use crate::avm1::globals::glow_filter::GlowFilter;
+use crate::avm1::globals::gradient_filter::{GradientFilter, GradientFilterRestoreState};
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
 use crate::avm1::globals::xml::XmlRestoreBackup;
@@ -199,6 +200,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     blur_filter_payload: Option<(BlurFilter<'gc>, (u64, u64, i32))>,
     color_matrix_filter_payload: Option<(ColorMatrixFilter<'gc>, [u32; 4 * 5])>,
     glow_filter_payload: Option<(GlowFilter<'gc>, (u32, u8, i32, bool, bool, u64, u64, u16))>,
+    gradient_filter_payload: Option<(GradientFilter<'gc>, GradientFilterRestoreState)>,
     bitmap_data_payload: Option<BitmapDataStateRestoreBackup<'gc>>,
     displacement_map_filter_payload: Option<(
         DisplacementMapFilter<'gc>,
@@ -288,6 +290,13 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     NativeObject::GlowFilter(filter) => Some((filter, filter.snapshot_state())),
                     _ => None,
                 },
+                gradient_filter_payload: match native {
+                    NativeObject::GradientBevelFilter(filter)
+                    | NativeObject::GradientGlowFilter(filter) => {
+                        Some((filter, filter.snapshot_state()))
+                    }
+                    _ => None,
+                },
                 bitmap_data_payload: match native {
                     NativeObject::BitmapData(bitmap_data) => Some(BitmapDataStateRestoreBackup {
                         bitmap_data,
@@ -369,6 +378,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
             filter.restore_state(state);
         }
         if let Some((filter, state)) = self.glow_filter_payload {
+            filter.restore_state(state);
+        }
+        if let Some((filter, state)) = self.gradient_filter_payload {
             filter.restore_state(state);
         }
         if let Some(bitmap_data) = self.bitmap_data_payload {

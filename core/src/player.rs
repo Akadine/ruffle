@@ -14173,6 +14173,68 @@ mod player_state_tests {
                 crate::avm1::NativeObject::BevelFilter(bevel_filter),
             ));
 
+            let gradient_filter_baseline = swf::GradientFilter {
+                colors: vec![
+                    swf::GradientRecord {
+                        ratio: 12,
+                        color: swf::Color {
+                            r: 0x12,
+                            g: 0x34,
+                            b: 0x56,
+                            a: 0x78,
+                        },
+                    },
+                    swf::GradientRecord {
+                        ratio: 128,
+                        color: swf::Color {
+                            r: 0x9A,
+                            g: 0xBC,
+                            b: 0xDE,
+                            a: 0xF0,
+                        },
+                    },
+                    swf::GradientRecord {
+                        ratio: 241,
+                        color: swf::Color {
+                            r: 0xFE,
+                            g: 0xDC,
+                            b: 0xBA,
+                            a: 0x98,
+                        },
+                    },
+                ],
+                blur_x: swf::Fixed16::from_f64(2.25),
+                blur_y: swf::Fixed16::from_f64(3.75),
+                angle: swf::Fixed16::from_f64(0.625),
+                distance: swf::Fixed16::from_f64(4.5),
+                strength: swf::Fixed8::from_f64(1.25),
+                flags: swf::GradientFilterFlags::COMPOSITE_SOURCE
+                    | swf::GradientFilterFlags::INNER_SHADOW
+                    | swf::GradientFilterFlags::from_passes(4),
+            };
+            let avm1_gradient_bevel_filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let gradient_bevel_filter =
+                crate::avm1::globals::gradient_filter::GradientFilter::from_filter(
+                    mc,
+                    gradient_filter_baseline.clone(),
+                );
+            assert!(avm1_gradient_bevel_filter_object.set_native(
+                mc,
+                crate::avm1::NativeObject::GradientBevelFilter(gradient_bevel_filter),
+            ));
+            let avm1_gradient_glow_filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let gradient_glow_filter =
+                crate::avm1::globals::gradient_filter::GradientFilter::from_filter(
+                    mc,
+                    gradient_filter_baseline.clone(),
+                );
+            assert!(avm1_gradient_glow_filter_object.set_native(
+                mc,
+                crate::avm1::NativeObject::GradientGlowFilter(gradient_glow_filter),
+            ));
+
             let avm1_bitmap_data_object =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             let avm1_bitmap_data = crate::bitmap::bitmap_data::BitmapData::new(
@@ -14325,6 +14387,8 @@ mod player_state_tests {
                 avm1_color_matrix_filter,
                 avm1_glow_filter,
                 avm1_bevel_filter_object,
+                avm1_gradient_bevel_filter_object,
+                avm1_gradient_glow_filter_object,
                 avm1_bitmap_data_object,
                 avm1_displacement_filter_object,
                 avm1_style_sheet,
@@ -14435,6 +14499,95 @@ mod player_state_tests {
                 crate::avm1::globals::bevel_filter::method::SET_TYPE,
             )
             .expect("AVM1 BevelFilter type setter should succeed");
+            for (method, value) in [
+                (
+                    crate::avm1::globals::gradient_filter::method::SET_DISTANCE,
+                    16.25,
+                ),
+                (
+                    crate::avm1::globals::gradient_filter::method::SET_ANGLE,
+                    151.0,
+                ),
+                (
+                    crate::avm1::globals::gradient_filter::method::SET_BLUR_X,
+                    17.5,
+                ),
+                (
+                    crate::avm1::globals::gradient_filter::method::SET_BLUR_Y,
+                    18.5,
+                ),
+                (
+                    crate::avm1::globals::gradient_filter::method::SET_STRENGTH,
+                    2.25,
+                ),
+                (
+                    crate::avm1::globals::gradient_filter::method::SET_QUALITY,
+                    7.0,
+                ),
+            ] {
+                crate::avm1::globals::gradient_filter::method(
+                    &mut avm1_activation,
+                    avm1_gradient_bevel_filter_object,
+                    &[crate::avm1::Value::Number(value)],
+                    method,
+                )
+                .expect("AVM1 GradientFilter scalar setter should succeed");
+            }
+            let changed_gradient_colors = crate::avm1::ArrayBuilder::new(&mut avm1_activation)
+                .with([0x010203u32, 0xA0B0C0].map(|color| {
+                    crate::avm1::Value::Number(color as f64)
+                }))
+                .into();
+            crate::avm1::globals::gradient_filter::method(
+                &mut avm1_activation,
+                avm1_gradient_bevel_filter_object,
+                &[changed_gradient_colors],
+                crate::avm1::globals::gradient_filter::method::SET_COLORS,
+            )
+            .expect("AVM1 GradientFilter colors setter should succeed");
+            let changed_gradient_alphas = crate::avm1::ArrayBuilder::new(&mut avm1_activation)
+                .with([0.2, 0.4].map(crate::avm1::Value::Number))
+                .into();
+            crate::avm1::globals::gradient_filter::method(
+                &mut avm1_activation,
+                avm1_gradient_bevel_filter_object,
+                &[changed_gradient_alphas],
+                crate::avm1::globals::gradient_filter::method::SET_ALPHAS,
+            )
+            .expect("AVM1 GradientFilter alphas setter should succeed");
+            let changed_gradient_ratios = crate::avm1::ArrayBuilder::new(&mut avm1_activation)
+                .with([33.0].map(crate::avm1::Value::Number))
+                .into();
+            crate::avm1::globals::gradient_filter::method(
+                &mut avm1_activation,
+                avm1_gradient_bevel_filter_object,
+                &[changed_gradient_ratios],
+                crate::avm1::globals::gradient_filter::method::SET_RATIOS,
+            )
+            .expect("AVM1 GradientFilter ratios setter should succeed");
+            crate::avm1::globals::gradient_filter::method(
+                &mut avm1_activation,
+                avm1_gradient_bevel_filter_object,
+                &[crate::avm1::Value::Bool(true)],
+                crate::avm1::globals::gradient_filter::method::SET_KNOCKOUT,
+            )
+            .expect("AVM1 GradientFilter knockout setter should succeed");
+            crate::avm1::globals::gradient_filter::method(
+                &mut avm1_activation,
+                avm1_gradient_bevel_filter_object,
+                &[crate::avm1::Value::String(crate::string::AvmString::new_utf8(
+                    mc, "outer",
+                ))],
+                crate::avm1::globals::gradient_filter::method::SET_TYPE,
+            )
+            .expect("AVM1 GradientFilter type setter should succeed");
+            crate::avm1::globals::gradient_filter::method(
+                &mut avm1_activation,
+                avm1_gradient_glow_filter_object,
+                &[crate::avm1::Value::Number(63.0)],
+                crate::avm1::globals::gradient_filter::method::SET_DISTANCE,
+            )
+            .expect("AVM1 GradientGlowFilter setter should succeed");
             let changed_map_point = crate::avm1::Object::new(
                 avm1_activation.strings(),
                 None::<crate::avm1::Value<'_>>,
@@ -14594,6 +14747,8 @@ mod player_state_tests {
                 && color_matrix_filter.filter() == color_matrix_baseline
                 && glow_filter.filter() == glow_filter_baseline
                 && bevel_filter.filter() == bevel_filter_baseline
+                && gradient_bevel_filter.filter() == gradient_filter_baseline
+                && gradient_glow_filter.filter() == gradient_filter_baseline
                 && !avm1_bitmap_data.disposed()
                 && avm1_bitmap_data.width() == 2
                 && avm1_bitmap_data.height() == 1

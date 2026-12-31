@@ -29,6 +29,10 @@ struct GradientFilterData {
     knockout: Cell<bool>,
 }
 
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct GradientFilterRestoreState(GradientFilterData);
+
 impl From<&GradientFilterData> for swf::GradientFilter {
     fn from(filter: &GradientFilterData) -> swf::GradientFilter {
         let mut flags = GradientFilterFlags::COMPOSITE_SOURCE;
@@ -134,6 +138,23 @@ impl<'gc> GradientFilter<'gc> {
 
     pub(crate) fn duplicate(self, gc_context: &Mutation<'gc>) -> Self {
         Self(Gc::new(gc_context, self.0.as_ref().clone()))
+    }
+
+    pub(crate) fn snapshot_state(self) -> GradientFilterRestoreState {
+        GradientFilterRestoreState(self.0.as_ref().clone())
+    }
+
+    pub(crate) fn restore_state(self, state: GradientFilterRestoreState) {
+        self.0.distance.set(state.0.distance.get());
+        self.0.angle.set(state.0.angle.get());
+        *self.0.colors.borrow_mut() = state.0.colors.into_inner();
+        self.0.num_colors.set(state.0.num_colors.get());
+        self.0.blur_x.set(state.0.blur_x.get());
+        self.0.blur_y.set(state.0.blur_y.get());
+        self.0.strength.set(state.0.strength.get());
+        self.0.quality.set(state.0.quality.get());
+        self.0.type_.set(state.0.type_.get());
+        self.0.knockout.set(state.0.knockout.get());
     }
 
     fn distance(self) -> f64 {
