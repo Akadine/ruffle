@@ -207,6 +207,14 @@ pub struct Avm2<'gc> {
     pub optimizer_settings: OptimizerSettings,
 }
 
+/// GC-rooted checkpoint of the stable AVM2 registries for a restore attempt.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct Avm2RegistryBackup<'gc> {
+    domains: Vec<DomainWeak<'gc>>,
+    translation_units: Vec<TranslationUnitWeak<'gc>>,
+}
+
 impl<'gc> Avm2<'gc> {
     /// Construct a new AVM interpreter.
     pub fn new(
@@ -452,6 +460,20 @@ impl<'gc> Avm2<'gc> {
     /// Register a newly-created ApplicationDomain without owning it strongly.
     pub(crate) fn register_domain(&mut self, domain: Domain<'gc>) {
         self.domains.push(domain.downgrade());
+    }
+
+    /// Preserve stable IDs while a player-state restore mutates the registries.
+    pub(crate) fn registry_backup(&self) -> Avm2RegistryBackup<'gc> {
+        Avm2RegistryBackup {
+            domains: self.domains.clone(),
+            translation_units: self.translation_units.clone(),
+        }
+    }
+
+    /// Reinstate the exact registry slots that existed before a failed restore.
+    pub(crate) fn restore_registry_backup(&mut self, backup: Avm2RegistryBackup<'gc>) {
+        self.domains = backup.domains;
+        self.translation_units = backup.translation_units;
     }
 
     /// Return the current set of system classes.

@@ -89,8 +89,10 @@ If a late restore error occurs after checkpointed event audio or timeline stream
 have started, the restore path stops those new instances and restores the target
 AudioManager's prior transform and stream-buffer settings. It also clears
 LoadManager entries and pending Loader callbacks created by the failed attempt
-(the target must be cold, so those are attempt-owned), and restores the target's
-prior timer scheduler. Domain/ABC and display-tree mutations still need a general
+(the target must be cold, so those are attempt-owned), restores the target's
+prior timer scheduler, and reinstates the exact AVM2 domain and TranslationUnit
+registry slots present before the attempt. This does not undo changes inside an
+existing domain or mutations to the display tree; those still need a general
 transaction boundary.
 
 Mouse and drag target paths are structurally validated before bootstrap and

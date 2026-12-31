@@ -185,7 +185,10 @@ pub struct UpdateContext<'gc> {
     pub timers: &'gc mut Timers<'gc>,
 
     /// Timer state held as a GC root while a full-player restore is staged.
-    pub restore_timers_backup: &'gc mut Option<Timers<'gc>>,
+    pub(crate) restore_timers_backup: &'gc mut Option<Timers<'gc>>,
+
+    /// AVM2 stable registry IDs held across a full-player restore attempt.
+    pub(crate) restore_avm2_registry_backup: &'gc mut Option<crate::avm2::Avm2RegistryBackup<'gc>>,
 
     pub current_context_menu: &'gc mut Option<ContextMenuState<'gc>>,
 

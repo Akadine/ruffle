@@ -360,6 +360,9 @@ struct GcRootData<'gc> {
     /// Rooted copy of timer state during a transactional restore attempt.
     restore_timers_backup: Option<Timers<'gc>>,
 
+    /// Rooted AVM2 registry checkpoint during a transactional restore attempt.
+    restore_avm2_registry_backup: Option<crate::avm2::Avm2RegistryBackup<'gc>>,
+
     current_context_menu: Option<ContextMenuState<'gc>>,
 
     /// External interface for (for example) JavaScript <-> ActionScript interaction
@@ -509,6 +512,7 @@ impl<'gc> GcRootData<'gc> {
         &mut Vec<EditText<'gc>>,
         &mut Timers<'gc>,
         &mut Option<Timers<'gc>>,
+        &mut Option<crate::avm2::Avm2RegistryBackup<'gc>>,
         &mut Option<ContextMenuState<'gc>>,
         &mut ExternalInterface<'gc>,
         &mut AudioManager<'gc>,
@@ -537,6 +541,7 @@ impl<'gc> GcRootData<'gc> {
             &mut self.unbound_text_fields,
             &mut self.timers,
             &mut self.restore_timers_backup,
+            &mut self.restore_avm2_registry_backup,
             &mut self.current_context_menu,
             &mut self.external_interface,
             &mut self.audio_manager,
@@ -4843,6 +4848,8 @@ impl Player {
             let previous_timers =
                 std::mem::replace(context.timers, crate::timer::Timers::new(timer_clock));
             *context.restore_timers_backup = Some(previous_timers);
+            debug_assert!(context.restore_avm2_registry_backup.is_none());
+            *context.restore_avm2_registry_backup = Some(context.avm2.registry_backup());
             let result = (|| {
                 let _restored_domains = if archive.avm2_domains.is_empty() {
                     Vec::new()
@@ -5522,8 +5529,12 @@ impl Player {
                 if let Some(previous_timers) = context.restore_timers_backup.take() {
                     *context.timers = previous_timers;
                 }
+                if let Some(previous_registry) = context.restore_avm2_registry_backup.take() {
+                    context.avm2.restore_registry_backup(previous_registry);
+                }
             } else {
                 *context.restore_timers_backup = None;
+                *context.restore_avm2_registry_backup = None;
             }
             result
         })?;
@@ -5752,6 +5763,7 @@ impl Player {
                 unbound_text_fields,
                 timers,
                 restore_timers_backup,
+                restore_avm2_registry_backup,
                 current_context_menu,
                 external_interface,
                 audio_manager,
@@ -5800,6 +5812,7 @@ impl Player {
                 unbound_text_fields,
                 timers,
                 restore_timers_backup,
+                restore_avm2_registry_backup,
                 current_context_menu,
                 needs_render: &mut this.needs_render,
                 avm1,
@@ -14135,6 +14148,15 @@ mod player_state_tests {
         ));
 
         let mut late_timer_failure_json = serde_json::to_value(&archive).unwrap();
+        let archived_domains = late_timer_failure_json["avm2_domains"]
+            .as_array_mut()
+            .expect("the runtime archive should carry its domain registry");
+        let next_domain_id = u32::try_from(archived_domains.len()).unwrap();
+        archived_domains.push(serde_json::json!({
+            "id": next_domain_id,
+            "parent_id": 1,
+            "live": true,
+        }));
         late_timer_failure_json["drag_object"] = serde_json::json!({
             "target": {
                 "anchor": "stage",
@@ -14169,6 +14191,15 @@ mod player_state_tests {
                 .and_then(DisplayObject::as_movie_clip)
                 .is_some_and(|root| root.iter_render_list().next().is_none())
         }));
+        let (domains_before_failure, translation_units_before_failure) = timer_failure_target
+            .mutate_with_update_context(|context| {
+                (
+                    context.avm2.snapshot_domain_registry(context.gc_context),
+                    context
+                        .avm2
+                        .snapshot_translation_unit_registry(context.gc_context),
+                )
+            });
         assert!(
             timer_failure_target
                 .restore_runtime_archive(&late_timer_failure_archive, &swf_hash)
@@ -14176,6 +14207,20 @@ mod player_state_tests {
         );
         assert!(
             timer_failure_target.mutate_with_update_context(|context| context.timers.is_empty())
+        );
+        assert_eq!(
+            timer_failure_target.mutate_with_update_context(|context| {
+                context.avm2.snapshot_domain_registry(context.gc_context)
+            }),
+            domains_before_failure
+        );
+        assert_eq!(
+            timer_failure_target.mutate_with_update_context(|context| {
+                context
+                    .avm2
+                    .snapshot_translation_unit_registry(context.gc_context)
+            }),
+            translation_units_before_failure
         );
 
         let mut weak_keys_archive = archive.clone();
@@ -16890,6 +16935,7 @@ impl PlayerBuilder {
             root_swf: fake_movie,
             timers: Timers::new(timer_clock),
             restore_timers_backup: None,
+            restore_avm2_registry_backup: None,
             unbound_text_fields: Vec::new(),
             stream_manager: StreamManager::new(),
             sockets: Sockets::empty(),
