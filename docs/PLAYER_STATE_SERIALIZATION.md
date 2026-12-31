@@ -112,7 +112,8 @@ an archived Script-global marker does not leak. AVM1 global environment bindings
 constructor-registration maps, and recursively reachable AVM1 object base state
 (own properties, watchers, and interface links) are checkpointed too; late-failure
 regressions cover AVM1 global and nested native-callable markers. AVM1 Date,
-ColorTransform, SharedObject, and Sound wrapper payloads and nested AVM2 base
+ColorTransform, SharedObject, Sound, and StyleSheet wrapper payloads (including
+the StyleSheet selector-to-TextFormat map) and nested AVM2 base
 properties/slots/prototypes are also checkpointed. Rollback restores AVM2
 Array, Vector, Date, RegExp, and ByteArray intrinsic state. Other AVM1
 native-wrapper payloads and AVM2 intrinsic types remain outside these

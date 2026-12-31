@@ -14088,12 +14088,24 @@ mod player_state_tests {
             sound.set_duration(Some(93));
             assert!(avm1_sound.set_native(mc, crate::avm1::NativeObject::Sound(sound)));
 
+            let avm1_style_sheet =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let style_sheet = crate::avm1::globals::style_sheet::StyleSheetObject::new(mc);
+            let mut baseline_style = crate::html::TextFormat::empty();
+            baseline_style.bold = Some(true);
+            style_sheet.set_style(crate::string::WString::from_utf8("p"), baseline_style);
+            assert!(
+                avm1_style_sheet
+                    .set_native(mc, crate::avm1::NativeObject::StyleSheet(style_sheet),)
+            );
+
             let avm1_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable([
                 avm1_date,
                 avm1_color_transform,
                 avm1_text_format,
                 avm1_shared_object,
                 avm1_sound,
+                avm1_style_sheet,
             ]);
             date_cell.set(crate::avm1::globals::date::Date::from_raw_time(250.0));
             color_transform.restore_snapshot_bits([2.0f64.to_bits(); 8]);
@@ -14104,6 +14116,11 @@ mod player_state_tests {
                 .set_name("mutated".to_owned());
             sound.set_position(55);
             sound.set_duration(None);
+            style_sheet.style_sheet().clear();
+            style_sheet.set_style(
+                crate::string::WString::from_utf8(".mutated"),
+                crate::html::TextFormat::empty(),
+            );
             for object in avm1_backup {
                 object.restore(mc);
             }
@@ -14112,7 +14129,12 @@ mod player_state_tests {
                 && text_format.as_ref().borrow().bold.is_none()
                 && shared_object.as_ref().borrow().name() == "baseline"
                 && sound.position() == 17
-                && sound.duration() == Some(93);
+                && sound.duration() == Some(93)
+                && style_sheet.style_sheet().selectors().len() == 1
+                && style_sheet
+                    .style_sheet()
+                    .get_style(ruffle_wstr::WStr::from_units(b"p"))
+                    .is_some_and(|format| format.bold == Some(true));
 
             let script = context
                 .avm2

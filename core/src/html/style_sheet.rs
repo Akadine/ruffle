@@ -54,6 +54,14 @@ impl<'gc> StyleSheet<'gc> {
     pub fn selectors(self) -> Vec<WString> {
         self.0.styles.borrow().keys().cloned().collect()
     }
+
+    pub(crate) fn snapshot_state(self) -> FnvHashMap<WString, TextFormat> {
+        self.0.styles.borrow().clone()
+    }
+
+    pub(crate) fn restore_state(self, styles: FnvHashMap<WString, TextFormat>) {
+        *self.0.styles.borrow_mut() = styles;
+    }
 }
 
 pub type CssProperties<'a> = FnvHashMap<&'a WStr, &'a WStr>;

@@ -13,6 +13,7 @@ use crate::backend::audio::{SoundHandle, SoundInstanceHandle};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
+use crate::html::StyleSheet;
 use crate::html::TextFormat;
 use crate::player_state::{
     NodeId, PlayerStateGraphBuilder, PlayerStateGraphError, PlayerStateNodeCodec,
@@ -20,9 +21,11 @@ use crate::player_state::{
 };
 use crate::string::{AvmString, StringContext, WStr};
 use core::{fmt, mem};
+use fnv::FnvHashMap;
 use gc_arena::lock::RefLock;
 use gc_arena::{Collect, DynamicRoot, DynamicRootSet, Gc, GcWeak, Mutation, Rootable};
 use ruffle_macros::istr;
+use ruffle_wstr::WString;
 use serde_json::json;
 use std::cell::{Cell, Ref, RefCell};
 
@@ -178,6 +181,9 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     text_format_payload: Option<(Gc<'gc, RefCell<TextFormat>>, TextFormat)>,
     shared_object_payload: Option<(Gc<'gc, RefCell<SharedObject>>, SharedObject)>,
     sound_payload: Option<SoundWrapperStateRestoreBackup<'gc>>,
+    style_sheet_payload: Option<StyleSheet<'gc>>,
+    #[collect(require_static)]
+    style_sheet_styles: Option<FnvHashMap<WString, TextFormat>>,
     properties: PropertyMap<'gc, Property<'gc>>,
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
@@ -245,6 +251,16 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     }),
                     _ => None,
                 },
+                style_sheet_payload: match native {
+                    NativeObject::StyleSheet(style_sheet) => Some(style_sheet.style_sheet()),
+                    _ => None,
+                },
+                style_sheet_styles: match native {
+                    NativeObject::StyleSheet(style_sheet) => {
+                        Some(style_sheet.style_sheet().snapshot_state())
+                    }
+                    _ => None,
+                },
                 properties: data.properties.clone(),
                 interfaces: data.interfaces.clone(),
                 watchers: data.watchers.clone(),
@@ -279,6 +295,11 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                 sound.source,
                 sound.instance,
             );
+        }
+        if let Some(style_sheet) = self.style_sheet_payload
+            && let Some(styles) = self.style_sheet_styles
+        {
+            style_sheet.restore_state(styles);
         }
     }
 }
