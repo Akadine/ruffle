@@ -5,6 +5,10 @@ use crate::{
     avm2::{Avm2, EventObject as Avm2EventObject, SoundChannelObject},
     context::UpdateContext,
     display_object::{self, DisplayObject, MovieClip, TDisplayObject},
+    player_state::{
+        ActiveSoundSnapshot, SoundAssetSnapshot as StateSoundAssetSnapshot, SoundInfoSnapshot,
+        SoundTransformSnapshot as StateSoundTransformSnapshot,
+    },
     string::AvmString,
 };
 use gc_arena::Collect;
@@ -42,6 +46,16 @@ use web_time::Duration;
 new_key_type! {
     pub struct SoundHandle;
     pub struct SoundInstanceHandle;
+}
+
+/// Backend-independent copy of a registered, non-stream sound definition.
+/// Active instances can use this to recreate a decoder in another backend.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SoundAssetSnapshot {
+    pub format: swf::SoundFormat,
+    pub data: Vec<u8>,
+    pub num_sample_frames: u32,
+    pub skip_sample_frames: u16,
 }
 
 pub type DecodeError = decoders::Error;
@@ -103,6 +117,26 @@ pub trait AudioBackend: Any {
 
     /// Registers MP3 audio from an external source.
     fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError>;
+
+    /// Whether this backend supports portable active event-sound checkpoints.
+    fn supports_event_sound_checkpoints(&self) -> bool {
+        false
+    }
+
+    /// Copy a registered event-sound definition for portable runtime checkpoints.
+    /// Streaming sounds do not have a registered definition and return `None`.
+    fn snapshot_sound_asset(&self, _sound: SoundHandle) -> Option<SoundAssetSnapshot> {
+        None
+    }
+
+    /// Re-register an event-sound definition from a portable checkpoint.
+    /// Backends without snapshot support return `None` and remain fail-closed.
+    fn restore_sound_asset(
+        &mut self,
+        _asset: &SoundAssetSnapshot,
+    ) -> Result<Option<SoundHandle>, RegisterError> {
+        Ok(None)
+    }
 
     /// Plays a sound.
     fn start_sound(
@@ -474,6 +508,7 @@ impl<'gc> AudioManager<'gc> {
                 .ok()?;
             let mut instance = SoundInstance {
                 sound: Some(sound),
+                sound_info: Some(settings.clone()),
                 instance: handle,
                 display_object,
                 transform: display_object::SoundTransform::default(),
@@ -607,6 +642,167 @@ impl<'gc> AudioManager<'gc> {
         !self.sounds.is_empty()
     }
 
+    /// Captures active non-stream event sounds that have no live AVM object
+    /// wrapper and use a single-pass, envelope-free SoundInfo. Other sounds
+    /// remain fail-closed until their timeline/AVM callback state is portable.
+    pub fn snapshot_active_event_sounds(
+        &self,
+        audio: &dyn AudioBackend,
+    ) -> Option<Vec<ActiveSoundSnapshot>> {
+        self.sounds
+            .iter()
+            .map(|sound| {
+                let sound_handle = sound.sound?;
+                let settings = sound.sound_info.as_ref()?;
+                if sound.avm1_object.is_some()
+                    || sound.avm2_object.is_some()
+                    || sound.stream_start_frame.is_some()
+                    || settings.num_loops != 1
+                    || settings.envelope.is_some()
+                {
+                    return None;
+                }
+                let position_ms = audio.get_sound_position(sound.instance)?;
+                if !position_ms.is_finite() || position_ms < 0.0 {
+                    return None;
+                }
+                let asset = audio.snapshot_sound_asset(sound_handle)?;
+                let display_path = sound
+                    .display_object
+                    .map(|object| crate::loader::snapshot_display_object_path(object));
+                if display_path.as_ref().is_some_and(|path| {
+                    path.anchor != crate::player_state::DisplayObjectPathAnchor::Stage
+                }) {
+                    return None;
+                }
+                Some(ActiveSoundSnapshot {
+                    asset: StateSoundAssetSnapshot {
+                        compression: asset.format.compression as u8,
+                        sample_rate: asset.format.sample_rate,
+                        is_stereo: asset.format.is_stereo,
+                        is_16_bit: asset.format.is_16_bit,
+                        data: asset.data,
+                        num_sample_frames: asset.num_sample_frames,
+                        skip_sample_frames: asset.skip_sample_frames,
+                    },
+                    settings: SoundInfoSnapshot {
+                        event: settings.event as u8,
+                        in_sample: settings.in_sample,
+                        out_sample: settings.out_sample,
+                        num_loops: settings.num_loops,
+                    },
+                    position_ms,
+                    local_transform: StateSoundTransformSnapshot {
+                        volume: sound.transform.volume as i32,
+                        left_to_left: sound.transform.left_to_left as i32,
+                        left_to_right: sound.transform.left_to_right as i32,
+                        right_to_left: sound.transform.right_to_left as i32,
+                        right_to_right: sound.transform.right_to_right as i32,
+                    },
+                    display_path,
+                })
+            })
+            .collect()
+    }
+
+    /// Rebuilds supported event-sound decoders and attaches their display
+    /// object identities after the Stage graph has been restored.
+    pub fn restore_active_event_sounds(
+        &mut self,
+        audio: &mut dyn AudioBackend,
+        stage: DisplayObject<'gc>,
+        snapshots: &[ActiveSoundSnapshot],
+    ) -> bool {
+        let mut restored: Vec<SoundInstance<'gc>> = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let Some(compression) = swf::AudioCompression::from_u8(snapshot.asset.compression)
+            else {
+                for sound in restored {
+                    audio.stop_sound(sound.instance);
+                }
+                return false;
+            };
+            let asset = SoundAssetSnapshot {
+                format: swf::SoundFormat {
+                    compression,
+                    sample_rate: snapshot.asset.sample_rate,
+                    is_stereo: snapshot.asset.is_stereo,
+                    is_16_bit: snapshot.asset.is_16_bit,
+                },
+                data: snapshot.asset.data.clone(),
+                num_sample_frames: snapshot.asset.num_sample_frames,
+                skip_sample_frames: snapshot.asset.skip_sample_frames,
+            };
+            let Ok(Some(sound_handle)) = audio.restore_sound_asset(&asset) else {
+                for sound in restored {
+                    audio.stop_sound(sound.instance);
+                }
+                return false;
+            };
+            let Some(event) = swf::SoundEvent::from_u8(snapshot.settings.event) else {
+                for sound in restored {
+                    audio.stop_sound(sound.instance);
+                }
+                return false;
+            };
+            let in_sample = (snapshot.position_ms * 44.1).round();
+            if !in_sample.is_finite() || !(0.0..=u32::MAX as f64).contains(&in_sample) {
+                for sound in restored {
+                    audio.stop_sound(sound.instance);
+                }
+                return false;
+            }
+            let settings = swf::SoundInfo {
+                event,
+                in_sample: Some(in_sample as u32),
+                out_sample: snapshot.settings.out_sample,
+                num_loops: 1,
+                envelope: None,
+            };
+            let display_object = match &snapshot.display_path {
+                Some(path) => {
+                    let Some(object) =
+                        crate::loader::resolve_display_object_path(path, stage, None)
+                    else {
+                        for sound in restored {
+                            audio.stop_sound(sound.instance);
+                        }
+                        return false;
+                    };
+                    Some(object)
+                }
+                None => None,
+            };
+            let Ok(instance) = audio.start_sound(sound_handle, &settings) else {
+                for sound in restored {
+                    audio.stop_sound(sound.instance);
+                }
+                return false;
+            };
+            restored.push(SoundInstance {
+                instance,
+                sound: Some(sound_handle),
+                sound_info: Some(settings),
+                display_object,
+                transform: display_object::SoundTransform {
+                    volume: snapshot.local_transform.volume,
+                    left_to_left: snapshot.local_transform.left_to_left,
+                    left_to_right: snapshot.local_transform.left_to_right,
+                    right_to_left: snapshot.local_transform.right_to_left,
+                    right_to_right: snapshot.local_transform.right_to_right,
+                },
+                avm1_object: None,
+                avm2_object: None,
+                stream_start_frame: None,
+            });
+        }
+        for sound in &restored {
+            audio.set_sound_transform(sound.instance, self.transform_for_sound(sound));
+        }
+        self.sounds.extend(restored);
+        true
+    }
+
     pub fn is_sound_playing_with_handle(&self, sound: SoundHandle) -> bool {
         self.sounds.iter().any(|other| other.sound == Some(sound))
     }
@@ -629,6 +825,7 @@ impl<'gc> AudioManager<'gc> {
             }
             let instance = SoundInstance {
                 sound: None,
+                sound_info: None,
                 instance: handle,
                 display_object: Some(movie_clip.into()),
                 transform: display_object::SoundTransform::default(),
@@ -655,6 +852,7 @@ impl<'gc> AudioManager<'gc> {
             let handle = audio.start_substream(stream_data, stream_info)?;
             let instance = SoundInstance {
                 sound: None,
+                sound_info: None,
                 instance: handle,
                 display_object: Some(movie_clip.into()),
                 transform: display_object::SoundTransform::default(),
@@ -897,6 +1095,7 @@ mod tests {
         manager.sounds.push(SoundInstance {
             instance: SoundInstanceHandle::default(),
             sound: None,
+            sound_info: None,
             display_object: None,
             transform: display_object::SoundTransform::default(),
             avm1_object: None,
@@ -918,6 +1117,10 @@ pub struct SoundInstance<'gc> {
     /// This will be `None` for stream sounds.
     #[collect(require_static)]
     sound: Option<SoundHandle>,
+
+    /// Original event-sound settings, absent for timeline/substream sounds.
+    #[collect(require_static)]
+    sound_info: Option<swf::SoundInfo>,
 
     /// The display object that this sound is playing in, if any.
     /// Used for volume mixing and `Sound.stop()`.

@@ -1,7 +1,9 @@
 use super::decoders::{
     self, AdpcmDecoder, Decoder, G711ALawDecoder, G711MuLawDecoder, PcmDecoder, SeekableDecoder,
 };
-use super::{SoundHandle, SoundInstanceHandle, SoundStreamInfo, SoundTransform};
+use super::{
+    SoundAssetSnapshot, SoundHandle, SoundInstanceHandle, SoundStreamInfo, SoundTransform,
+};
 use crate::backend::audio::{DecodeError, RegisterError};
 use crate::tag_utils::SwfSlice;
 use ruffle_common::buffer::Substream;
@@ -529,6 +531,37 @@ impl AudioMixer {
             skip_sample_frames,
         };
         Ok(self.sounds.insert(sound))
+    }
+
+    /// Copies a registered non-stream sound definition for a runtime checkpoint.
+    pub fn snapshot_sound_asset(&self, sound: SoundHandle) -> Option<SoundAssetSnapshot> {
+        let sound = self.sounds.get(sound)?;
+        Some(SoundAssetSnapshot {
+            format: sound.format.clone(),
+            data: sound.data.to_vec(),
+            num_sample_frames: sound.num_sample_frames,
+            skip_sample_frames: sound.skip_sample_frames,
+        })
+    }
+
+    /// Re-registers a previously captured sound definition.
+    pub fn restore_sound_asset(
+        &mut self,
+        asset: &SoundAssetSnapshot,
+    ) -> Result<SoundHandle, RegisterError> {
+        let mut data = asset.data.clone();
+        if asset.format.compression == AudioCompression::Mp3 {
+            let mut wrapped = Vec::with_capacity(data.len() + 2);
+            wrapped.extend_from_slice(&asset.skip_sample_frames.to_le_bytes());
+            wrapped.append(&mut data);
+            data = wrapped;
+        }
+        self.register_sound(&swf::Sound {
+            id: 0,
+            format: asset.format.clone(),
+            num_samples: asset.num_sample_frames,
+            data: &data,
+        })
     }
 
     /// Registers an external MP3 with the audio mixer.
@@ -1077,6 +1110,24 @@ macro_rules! impl_audio_mixer_backend {
         #[inline]
         fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
             self.$mixer.register_mp3(data)
+        }
+
+        #[inline]
+        fn supports_event_sound_checkpoints(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        fn snapshot_sound_asset(&self, sound: SoundHandle) -> Option<SoundAssetSnapshot> {
+            self.$mixer.snapshot_sound_asset(sound)
+        }
+
+        #[inline]
+        fn restore_sound_asset(
+            &mut self,
+            asset: &SoundAssetSnapshot,
+        ) -> Result<Option<SoundHandle>, RegisterError> {
+            self.$mixer.restore_sound_asset(asset).map(Some)
         }
 
         #[inline]

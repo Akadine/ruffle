@@ -2604,8 +2604,11 @@ impl Player {
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
                 );
             }
-            if context.audio_manager.has_active_sounds()
-                || context.stream_manager.has_active_streams()
+            let active_sounds = context
+                .audio_manager
+                .snapshot_active_event_sounds(context.audio)
+                .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            if context.stream_manager.has_active_streams()
                 || context.local_connections.has_runtime_state()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
@@ -2732,6 +2735,7 @@ impl Player {
                     right_to_right: global_transform.right_to_right,
                 },
                 stream_buffer_time: context.audio_manager.stream_buffer_time(),
+                active_sounds,
             });
             archive.timers = Some(timers);
             archive.input = Some(input_snapshot);
@@ -3809,11 +3813,41 @@ impl Player {
                 || !context.avm1_shared_objects.is_empty()
                 || !context.avm2_shared_objects.is_empty()
                 || context.orphan_manager.has_orphans()
+                || context.audio_manager.has_active_sounds()
         });
         if has_existing_unsupported_runtime {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         archive.validate_swf(swf_sha256)?;
+        if archive
+            .audio_manager
+            .as_ref()
+            .is_some_and(|audio| !audio.active_sounds.is_empty())
+            && !self.mutate_with_update_context(|context| {
+                context.audio.supports_event_sound_checkpoints()
+            })
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
+        if archive
+            .audio_manager
+            .as_ref()
+            .is_some_and(|audio| !audio.active_sounds.is_empty())
+            && self.mutate_with_update_context(|context| {
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .is_some_and(|root| root.iter_render_list().next().is_some())
+            })
+            && archive.audio_manager.as_ref().is_some_and(|audio| {
+                audio.active_sounds.iter().any(|sound| {
+                    !self.mutate_with_update_context(|context| sound.can_restore_in(context))
+                })
+            })
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         if archive
             .input
             .as_ref()
@@ -5086,7 +5120,7 @@ impl Player {
                         .orphan_manager
                         .add_orphan_obj(stage_object.display_object());
                 }
-                if let Some(audio_manager) = archive_for_restore.audio_manager {
+                if let Some(audio_manager) = &archive_for_restore.audio_manager {
                     context.audio_manager.set_global_sound_transform(
                         crate::display_object::SoundTransform {
                             volume: audio_manager.global_transform.volume,
@@ -5099,6 +5133,16 @@ impl Player {
                     context
                         .audio_manager
                         .set_stream_buffer_time(audio_manager.stream_buffer_time);
+                    if !context.audio_manager.restore_active_event_sounds(
+                        context.audio,
+                        DisplayObject::Stage(context.stage),
+                        &audio_manager.active_sounds,
+                    ) {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+                                .into(),
+                        );
+                    }
                 }
                 rebind_restored_text_field_variables(context);
                 if let Some(timers) = &archive_for_restore.timers {
@@ -5675,12 +5719,200 @@ impl Drop for Player {
 #[cfg(test)]
 mod player_state_tests {
     use super::*;
+    #[cfg(feature = "audio")]
+    use crate as ruffle_core;
     use crate::avm2::object::{
         ArrayObject, Object as Avm2Object, ScriptObject, ScriptObjectData, ScriptObjectWrapper,
         SharedObjectObject, TObject,
     };
     use crate::avm2::{Scope, ScopeChain};
+    #[cfg(feature = "audio")]
+    use crate::backend::audio::{
+        DecodeError, RegisterError, SoundAssetSnapshot, SoundHandle, SoundInstanceHandle,
+        SoundStreamInfo, SoundTransform,
+    };
     use crate::display_object::{DisplayObjectBase, TDisplayObjectContainer};
+
+    #[cfg(feature = "audio")]
+    struct CheckpointAudioBackend {
+        mixer: crate::backend::audio::AudioMixer,
+    }
+
+    #[cfg(feature = "audio")]
+    impl Default for CheckpointAudioBackend {
+        fn default() -> Self {
+            Self {
+                mixer: crate::backend::audio::AudioMixer::new(2, 44_100),
+            }
+        }
+    }
+
+    #[cfg(feature = "audio")]
+    impl AudioBackend for CheckpointAudioBackend {
+        crate::impl_audio_mixer_backend!(mixer);
+
+        fn play(&mut self) {}
+        fn pause(&mut self) {}
+
+        fn tick(&mut self) {
+            let mut samples = [0_i16; 2048];
+            self.mixer.mix(&mut samples);
+        }
+    }
+
+    #[cfg(all(feature = "audio", feature = "serde"))]
+    #[test]
+    fn full_runtime_archive_cold_restores_active_event_sound_cursor_and_asset() {
+        let movie = crate::tag_utils::SwfMovieData::empty(10, None);
+        let source_player = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.mutate_with_update_context(|context| {
+            let data = vec![0_u8; 44_100 * 4];
+            let sound = context
+                .audio
+                .register_sound(&crate::backend::audio::swf::Sound {
+                    id: 1,
+                    format: crate::backend::audio::swf::SoundFormat {
+                        compression: crate::backend::audio::swf::AudioCompression::Uncompressed,
+                        sample_rate: 44_100,
+                        is_stereo: true,
+                        is_16_bit: true,
+                    },
+                    num_samples: 44_100,
+                    data: &data,
+                })
+                .unwrap();
+            let settings = crate::backend::audio::swf::SoundInfo {
+                event: crate::backend::audio::swf::SoundEvent::Event,
+                in_sample: None,
+                out_sample: None,
+                num_loops: 1,
+                envelope: None,
+            };
+            let local_transform = crate::display_object::SoundTransform {
+                volume: 57,
+                left_to_left: 80,
+                left_to_right: 3,
+                right_to_left: 4,
+                right_to_right: 72,
+            };
+            context
+                .audio_manager
+                .start_sound(
+                    context.audio,
+                    sound,
+                    &settings,
+                    Some(local_transform),
+                    Some(
+                        context
+                            .stage
+                            .root_clip()
+                            .expect("test movie has a root clip"),
+                    ),
+                    None,
+                )
+                .expect("event sound should start");
+            context.audio.tick();
+        });
+        let archive = source.snapshot_runtime_archive(&"a".repeat(64)).unwrap();
+        assert_eq!(
+            archive.version,
+            crate::player_state::PLAYER_STATE_ARCHIVE_VERSION
+        );
+        let saved_sound = archive
+            .audio_manager
+            .as_ref()
+            .and_then(|audio| audio.active_sounds.first())
+            .expect("archive should contain the active event sound");
+        assert!(saved_sound.position_ms > 0.0);
+        assert!(saved_sound.display_path.is_some());
+        let saved_position = saved_sound.position_ms;
+        let archive =
+            crate::player_state::PlayerStateArchive::from_json(&archive.to_json().unwrap())
+                .unwrap();
+        drop(source);
+
+        let restored_player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored
+            .restore_runtime_archive(&archive, &"a".repeat(64))
+            .unwrap();
+        let restored_sounds = restored.mutate_with_update_context(|context| {
+            context
+                .audio_manager
+                .snapshot_active_event_sounds(context.audio)
+                .unwrap()
+        });
+        assert_eq!(restored_sounds.len(), 1);
+        assert!(
+            (restored_sounds[0].position_ms - saved_position).abs() <= 0.05,
+            "saved position {saved_position}ms, restored position {}ms",
+            restored_sounds[0].position_ms
+        );
+        assert_eq!(restored_sounds[0].asset.data.len(), 44_100 * 4);
+        assert_eq!(
+            restored_sounds[0].local_transform,
+            crate::player_state::SoundTransformSnapshot {
+                volume: 57,
+                left_to_left: 80,
+                left_to_right: 3,
+                right_to_left: 4,
+                right_to_right: 72,
+            }
+        );
+    }
+
+    #[cfg(all(feature = "audio", feature = "serde"))]
+    #[test]
+    fn runtime_archive_rejects_unsupported_looped_event_sound() {
+        let player = PlayerBuilder::new()
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|context| {
+            let data = vec![0_u8; 44_100 * 4];
+            let sound = context
+                .audio
+                .register_sound(&crate::backend::audio::swf::Sound {
+                    id: 1,
+                    format: crate::backend::audio::swf::SoundFormat {
+                        compression: crate::backend::audio::swf::AudioCompression::Uncompressed,
+                        sample_rate: 44_100,
+                        is_stereo: true,
+                        is_16_bit: true,
+                    },
+                    num_samples: 44_100,
+                    data: &data,
+                })
+                .unwrap();
+            let settings = crate::backend::audio::swf::SoundInfo {
+                event: crate::backend::audio::swf::SoundEvent::Event,
+                in_sample: None,
+                out_sample: None,
+                num_loops: 2,
+                envelope: None,
+            };
+            context
+                .audio_manager
+                .start_sound(context.audio, sound, &settings, None, None, None)
+                .expect("looped event sound should start");
+        });
+
+        assert!(matches!(
+            player.snapshot_runtime_archive(&"a".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Graph(
+                crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode
+            ))
+        ));
+    }
 
     #[cfg(feature = "serde")]
     #[test]
@@ -13749,6 +13981,18 @@ mod player_state_tests {
         );
         assert!(archive.audio_manager.is_some());
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let mut schema45_without_active_sounds = serde_json::to_value(&archive).unwrap();
+        schema45_without_active_sounds["version"] = serde_json::json!(45);
+        schema45_without_active_sounds["audio_manager"]
+            .as_object_mut()
+            .unwrap()
+            .remove("active_sounds");
+        assert!(
+            PlayerStateArchive::from_json(
+                &serde_json::to_vec(&schema45_without_active_sounds).unwrap()
+            )
+            .is_ok()
+        );
         drop(source);
 
         let restored_player = make_player();

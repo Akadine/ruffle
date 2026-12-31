@@ -403,7 +403,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 45;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 46;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -576,13 +576,100 @@ pub struct Avm2SharedObjectArchiveRecord {
 }
 
 /// AudioManager settings that affect future sound mixing and timeline streams.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AudioManagerSnapshot {
     /// Global AVM1/AVM2 channel transform.
     pub global_transform: SoundTransformSnapshot,
     /// Flash `SoundMixer.bufferTime` / `_soundbuftime` setting.
     pub stream_buffer_time: i32,
+    /// Restartable, non-stream event sounds active at the checkpoint.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_sounds: Vec<ActiveSoundSnapshot>,
+}
+
+/// Portable registered sound data needed to recreate an event-sound decoder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SoundAssetSnapshot {
+    /// SWF `AudioCompression` numeric tag.
+    pub compression: u8,
+    /// Source sample rate in Hz.
+    pub sample_rate: u16,
+    pub is_stereo: bool,
+    pub is_16_bit: bool,
+    /// Compressed or PCM source bytes, without the SWF MP3 latency prefix.
+    pub data: Vec<u8>,
+    pub num_sample_frames: u32,
+    pub skip_sample_frames: u16,
+}
+
+/// SoundInfo fields that affect restartable event-sound playback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SoundInfoSnapshot {
+    pub event: u8,
+    pub in_sample: Option<u32>,
+    pub out_sample: Option<u32>,
+    pub num_loops: u16,
+}
+
+/// One active event sound whose source and playback cursor can be rebuilt.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ActiveSoundSnapshot {
+    pub asset: SoundAssetSnapshot,
+    pub settings: SoundInfoSnapshot,
+    pub position_ms: f64,
+    pub local_transform: SoundTransformSnapshot,
+    pub display_path: Option<DisplayObjectPathSnapshot>,
+}
+
+impl ActiveSoundSnapshot {
+    fn is_valid(&self) -> bool {
+        let Some(compression) = swf::AudioCompression::from_u8(self.asset.compression) else {
+            return false;
+        };
+        swf::SoundEvent::from_u8(self.settings.event).is_some()
+            && self.asset.sample_rate > 0
+            && !self.asset.data.is_empty()
+            && (compression != swf::AudioCompression::Mp3 || self.asset.data.len() >= 2)
+            && self.settings.num_loops == 1
+            && self
+                .settings
+                .in_sample
+                .zip(self.settings.out_sample)
+                .is_none_or(|(start, end)| start <= end)
+            && self.position_ms.is_finite()
+            && self.position_ms >= 0.0
+            && self.position_ms * 44.1 <= u32::MAX as f64
+            && self
+                .settings
+                .out_sample
+                .is_none_or(|out_sample| self.position_ms * 44.1 <= f64::from(out_sample))
+            && self.display_path.as_ref().is_none_or(|path| {
+                path.anchor == DisplayObjectPathAnchor::Stage
+                    && path.segments.iter().all(|segment| {
+                        segment.kind != DisplayObjectPathKind::Other
+                            && segment
+                                .name
+                                .as_ref()
+                                .is_none_or(|name| name.to_wstring().is_some())
+                    })
+            })
+    }
+
+    pub(crate) fn can_restore_in<'gc>(&self, context: &UpdateContext<'gc>) -> bool {
+        self.is_valid()
+            && self.display_path.as_ref().is_none_or(|path| {
+                crate::loader::resolve_display_object_path(
+                    path,
+                    DisplayObject::Stage(context.stage),
+                    None,
+                )
+                .is_some()
+            })
+    }
 }
 
 /// Lossless integer representation of a display-object SoundTransform.
@@ -1044,6 +1131,7 @@ impl PlayerStateArchive {
                     | 42
                     | 43
                     | 44
+                    | 45
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1074,6 +1162,13 @@ impl PlayerStateArchive {
             .drag_object
             .as_ref()
             .is_some_and(|drag_object| !drag_object.is_valid())
+        {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        if self
+            .audio_manager
+            .as_ref()
+            .is_some_and(|audio| audio.active_sounds.iter().any(|sound| !sound.is_valid()))
         {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
@@ -2031,6 +2126,12 @@ mod tests {
             let mut schema44 = archive.clone();
             schema44.version = 44;
             assert!(schema44.validate().is_ok());
+            let mut schema45 = archive.clone();
+            schema45.version = 45;
+            assert!(schema45.validate().is_ok());
+            let mut schema46 = archive.clone();
+            schema46.version = 46;
+            assert!(schema46.validate().is_ok());
         });
     }
 
