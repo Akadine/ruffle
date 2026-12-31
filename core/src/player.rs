@@ -261,7 +261,7 @@ impl StaticCallstack {
     }
 }
 
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct MouseData<'gc> {
     /// A set of custom cursors registered via `flash.ui.Mouse.registerCursor()`.
@@ -366,6 +366,9 @@ struct GcRootData<'gc> {
     /// Existing display tree retained across a transactional restore attempt.
     restore_display_tree_backup: Option<DisplayTreeRestoreBackup<'gc>>,
 
+    /// Other mutable runtime roots retained across a transactional restore attempt.
+    restore_runtime_state_backup: Option<RuntimeStateRestoreBackup<'gc>>,
+
     current_context_menu: Option<ContextMenuState<'gc>>,
 
     /// External interface for (for example) JavaScript <-> ActionScript interaction
@@ -399,6 +402,45 @@ struct GcRootData<'gc> {
 #[collect(no_drop)]
 pub(crate) struct DisplayTreeRestoreBackup<'gc> {
     containers: Vec<crate::display_object::DisplayContainerBackup<'gc>>,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct RuntimeStateRestoreBackup<'gc> {
+    action_queue: ActionQueue<'gc>,
+    avm1_shared_objects: HashMap<String, Object<'gc>>,
+    avm2_shared_objects: HashMap<String, SharedObjectObject<'gc>>,
+    unbound_text_fields: Vec<EditText<'gc>>,
+    current_context_menu: Option<ContextMenuState<'gc>>,
+    mouse_data: MouseData<'gc>,
+    drag_object: Option<DragObject<'gc>>,
+    orphan_manager: OrphanManager<'gc>,
+}
+
+impl<'gc> RuntimeStateRestoreBackup<'gc> {
+    fn capture(context: &UpdateContext<'gc>) -> Self {
+        Self {
+            action_queue: context.action_queue.clone(),
+            avm1_shared_objects: context.avm1_shared_objects.clone(),
+            avm2_shared_objects: context.avm2_shared_objects.clone(),
+            unbound_text_fields: context.unbound_text_fields.clone(),
+            current_context_menu: context.current_context_menu.clone(),
+            mouse_data: context.mouse_data.clone(),
+            drag_object: context.drag_object.clone(),
+            orphan_manager: context.orphan_manager.clone(),
+        }
+    }
+
+    fn restore(self, context: &mut UpdateContext<'gc>) {
+        *context.action_queue = self.action_queue;
+        *context.avm1_shared_objects = self.avm1_shared_objects;
+        *context.avm2_shared_objects = self.avm2_shared_objects;
+        *context.unbound_text_fields = self.unbound_text_fields;
+        *context.current_context_menu = self.current_context_menu;
+        *context.mouse_data = self.mouse_data;
+        *context.drag_object = self.drag_object;
+        *context.orphan_manager = self.orphan_manager;
+    }
 }
 
 impl<'gc> DisplayTreeRestoreBackup<'gc> {
@@ -545,6 +587,7 @@ impl<'gc> GcRootData<'gc> {
         &mut Option<Timers<'gc>>,
         &mut Option<crate::avm2::Avm2RegistryBackup<'gc>>,
         &mut Option<DisplayTreeRestoreBackup<'gc>>,
+        &mut Option<RuntimeStateRestoreBackup<'gc>>,
         &mut Option<ContextMenuState<'gc>>,
         &mut ExternalInterface<'gc>,
         &mut AudioManager<'gc>,
@@ -575,6 +618,7 @@ impl<'gc> GcRootData<'gc> {
             &mut self.restore_timers_backup,
             &mut self.restore_avm2_registry_backup,
             &mut self.restore_display_tree_backup,
+            &mut self.restore_runtime_state_backup,
             &mut self.current_context_menu,
             &mut self.external_interface,
             &mut self.audio_manager,
@@ -4887,6 +4931,9 @@ impl Player {
             debug_assert!(context.restore_display_tree_backup.is_none());
             *context.restore_display_tree_backup =
                 Some(DisplayTreeRestoreBackup::capture(context.stage));
+            debug_assert!(context.restore_runtime_state_backup.is_none());
+            *context.restore_runtime_state_backup =
+                Some(RuntimeStateRestoreBackup::capture(context));
             let result = (|| {
                 let _restored_domains = if archive.avm2_domains.is_empty() {
                     Vec::new()
@@ -5549,6 +5596,9 @@ impl Player {
                 if let Some(display_tree) = context.restore_display_tree_backup.take() {
                     display_tree.restore(context);
                 }
+                if let Some(runtime_state) = context.restore_runtime_state_backup.take() {
+                    runtime_state.restore(context);
+                }
                 // A later Loader/display restore can fail after event
                 // sounds or timeline streams have already been started. The
                 // cold-Player preflight guarantees no pre-existing instances,
@@ -5578,6 +5628,7 @@ impl Player {
                 *context.restore_timers_backup = None;
                 *context.restore_avm2_registry_backup = None;
                 *context.restore_display_tree_backup = None;
+                *context.restore_runtime_state_backup = None;
             }
             result
         })?;
@@ -5808,6 +5859,7 @@ impl Player {
                 restore_timers_backup,
                 restore_avm2_registry_backup,
                 restore_display_tree_backup,
+                restore_runtime_state_backup,
                 current_context_menu,
                 external_interface,
                 audio_manager,
@@ -5858,6 +5910,7 @@ impl Player {
                 restore_timers_backup,
                 restore_avm2_registry_backup,
                 restore_display_tree_backup,
+                restore_runtime_state_backup,
                 current_context_menu,
                 needs_render: &mut this.needs_render,
                 avm1,
@@ -6900,6 +6953,44 @@ mod player_state_tests {
             crate::player_state::PlayerStateArchive::from_json(&archive.to_json().unwrap())
                 .unwrap();
         drop(source);
+
+        let mut late_failure_json = serde_json::to_value(&archive).unwrap();
+        late_failure_json["drag_object"] = serde_json::json!({
+            "target": {
+                "anchor": "stage",
+                "segments": [{
+                    "depth": 1234,
+                    "name": null,
+                    "kind": "movie_clip",
+                }],
+            },
+            "target_node_id": null,
+            "detached_root_state": null,
+            "last_mouse_position_twips": [0, 0],
+            "lock_center": false,
+            "constraint_twips": [0, 0, 0, 0],
+        });
+        let late_failure_archive =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&late_failure_json).unwrap())
+                .expect("missing drag target should fail after restoring the menu");
+        let late_failure_player = PlayerBuilder::new().with_movie(movie.clone()).build();
+        let mut late_failure_target = late_failure_player.lock().unwrap();
+        while !late_failure_target.preload(&mut ExecutionLimit::none()) {}
+        assert!(
+            late_failure_target
+                .mutate_with_update_context(|context| { context.current_context_menu.is_none() })
+        );
+        assert!(
+            late_failure_target
+                .restore_runtime_archive(&late_failure_archive, &"f".repeat(64))
+                .is_err()
+        );
+        assert!(late_failure_target.mutate_with_update_context(|context| {
+            context.current_context_menu.is_none()
+                && context.avm1_shared_objects.is_empty()
+                && context.avm2_shared_objects.is_empty()
+                && context.action_queue.iter_actions().next().is_none()
+        }));
 
         let restored_player = PlayerBuilder::new().with_movie(movie).build();
         let mut restored = restored_player.lock().unwrap();
@@ -17111,6 +17202,7 @@ impl PlayerBuilder {
             restore_timers_backup: None,
             restore_avm2_registry_backup: None,
             restore_display_tree_backup: None,
+            restore_runtime_state_backup: None,
             unbound_text_fields: Vec::new(),
             stream_manager: StreamManager::new(),
             sockets: Sockets::empty(),
@@ -17339,7 +17431,7 @@ impl Default for PlayerBuilder {
     }
 }
 
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct DragObject<'gc> {
     /// The display object being dragged.

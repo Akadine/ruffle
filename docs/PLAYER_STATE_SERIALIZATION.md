@@ -16,6 +16,12 @@ this keeps archives (which can contain SWF/runtime data) from being exported
 implicitly when a remotely hosted movie is loaded. Do not wire the core archive
 methods into the Web Player. Any future web-facing support would require a
 separate explicit product decision and must remain disabled by default.
+
+Ruffle-only save-state changes are validated in this checkout and do not require
+rebuilding NativeSwfRunner. The shared fixture sweep may use its existing NSR
+Debug executable for comparison; rebuild NSR's `build/` Release targets only
+when NativeSwfRunner source or CMake configuration changes. Release binaries
+compile out debug scalars, so do not run fixture tests against that Release build.
 character/class/cursor fields, and schema 12 child records without `display_kind`
 are still read as LoaderDisplay.
 Schema 22 added TextBlock and ContentElement graph nodes.
@@ -96,9 +102,12 @@ maps for domains that existed at entry. Existing display containers are retained
 as GC-rooted child-list snapshots; on failure their children and parent links are
 restored, along with MovieClip frame, tag cursor, and play state. A late unresolved
 drag-target regression verifies the loaded display tree is removed while keeping
-the target root identity. This does not restore arbitrary mutations to existing
-display-object internals or other script/runtime state, which still need a general
-transaction boundary.
+the target root identity. A GC-rooted runtime checkpoint also reinstates the prior
+action queue, SharedObject caches, unbound-text-field list, context-menu model,
+mouse/drag state, and AVM2 orphan list. The late-failure context-menu regression
+checks that state created by the attempted restore does not leak into the target.
+Mutations to AVM1/AVM2 global objects and arbitrary pre-existing object internals
+remain outside these checkpoints and still need a general transaction boundary.
 
 Mouse and drag target paths are structurally validated before bootstrap and
 resolve only after the saved Stage tree is restored. Stage-attached drag

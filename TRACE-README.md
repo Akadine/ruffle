@@ -161,7 +161,10 @@ and restore the target's previous timer scheduler, AVM2 domain/TranslationUnit
 registry slots, and definition/class maps of domains that existed at entry.
 GC-rooted display-container checkpoints now restore the original child lists,
 parent links, and MovieClip frame/tag/play cursors after a late failure. Script
-state and arbitrary mutations to existing display objects still need rollback.
+runtime checkpoints also restore action queues, SharedObject caches, unbound
+text-field references, context-menu, mouse/drag and orphan state. AVM1/AVM2
+global-object mutations and arbitrary existing-object internals still need
+rollback.
 
 ## Checkpoint code and debug scalars
 
@@ -171,6 +174,11 @@ headless probe example declares that feature as required. Normal library and
 desktop/release builds do not compile these helpers. Enabling them is only for
 the local dual-engine worker command above, not for capture, restore, or
 checkpoint serialization.
+
+Ruffle-only save-state edits do not require rebuilding NativeSwfRunner. The
+dual-engine fixture suite can use the existing NSR Debug executable; rebuild
+NSR's `build/` Release targets only after NSR source or build-configuration
+changes. Scalars are compiled out there, so it is not a fixture-test binary.
 
 ## AVM1 stage quality
 

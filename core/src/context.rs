@@ -194,6 +194,10 @@ pub struct UpdateContext<'gc> {
     pub(crate) restore_display_tree_backup:
         &'gc mut Option<crate::player::DisplayTreeRestoreBackup<'gc>>,
 
+    /// Other mutable runtime roots retained while a full-player restore is staged.
+    pub(crate) restore_runtime_state_backup:
+        &'gc mut Option<crate::player::RuntimeStateRestoreBackup<'gc>>,
+
     pub current_context_menu: &'gc mut Option<ContextMenuState<'gc>>,
 
     /// The AVM1 global state.
@@ -515,7 +519,7 @@ impl<'gc> UpdateContext<'gc> {
 }
 
 /// A queued ActionScript call.
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct QueuedAction<'gc> {
     /// The movie clip this ActionScript is running on.
@@ -543,7 +547,7 @@ pub enum ActionPriority {
 }
 
 /// Action and gotos need to be queued up to execute at the end of the frame.
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct ActionQueue<'gc> {
     /// Each priority is kept in a separate bucket.

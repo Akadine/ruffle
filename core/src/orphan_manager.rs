@@ -14,7 +14,7 @@ use std::rc::Rc;
 /// alive if they would otherwise be garbage-collected. The movie will
 /// stop ticking whenever garbage collection runs if there are no more
 /// strong references around (this matches Flash's behavior).
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct OrphanManager<'gc> {
     orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,

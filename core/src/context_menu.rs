@@ -19,7 +19,7 @@ use crate::player_state::{
 use gc_arena::Collect;
 use ruffle_render::quality::StageQuality;
 
-#[derive(Collect, Default)]
+#[derive(Clone, Collect, Default)]
 #[collect(no_drop)]
 pub struct ContextMenuState<'gc> {
     #[collect(require_static)]
@@ -445,7 +445,7 @@ impl ContextMenuStateSnapshot {
     }
 }
 
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub enum ContextMenuCallback<'gc> {
     Zoom,
