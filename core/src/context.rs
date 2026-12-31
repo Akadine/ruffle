@@ -184,6 +184,9 @@ pub struct UpdateContext<'gc> {
     /// Timed callbacks created with `setInterval`/`setTimeout`.
     pub timers: &'gc mut Timers<'gc>,
 
+    /// Timer state held as a GC root while a full-player restore is staged.
+    pub restore_timers_backup: &'gc mut Option<Timers<'gc>>,
+
     pub current_context_menu: &'gc mut Option<ContextMenuState<'gc>>,
 
     /// The AVM1 global state.

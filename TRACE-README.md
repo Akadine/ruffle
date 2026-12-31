@@ -156,8 +156,9 @@ roots a live button from an application Script global.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear
-LoadManager entries and pending Loader callbacks created by the failed attempt.
-Domain/ABC, display-tree, and timer mutations still need rollback.
+LoadManager entries and pending Loader callbacks created by the failed attempt,
+and restore the target's previous timer scheduler. Domain/ABC and display-tree
+mutations still need rollback.
 
 ## Checkpoint code and debug scalars
 

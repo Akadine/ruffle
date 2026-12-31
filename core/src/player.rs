@@ -357,6 +357,9 @@ struct GcRootData<'gc> {
     /// Timed callbacks created with `setInterval`/`setTimeout`.
     timers: Timers<'gc>,
 
+    /// Rooted copy of timer state during a transactional restore attempt.
+    restore_timers_backup: Option<Timers<'gc>>,
+
     current_context_menu: Option<ContextMenuState<'gc>>,
 
     /// External interface for (for example) JavaScript <-> ActionScript interaction
@@ -505,6 +508,7 @@ impl<'gc> GcRootData<'gc> {
         &mut HashMap<String, SharedObjectObject<'gc>>,
         &mut Vec<EditText<'gc>>,
         &mut Timers<'gc>,
+        &mut Option<Timers<'gc>>,
         &mut Option<ContextMenuState<'gc>>,
         &mut ExternalInterface<'gc>,
         &mut AudioManager<'gc>,
@@ -532,6 +536,7 @@ impl<'gc> GcRootData<'gc> {
             &mut self.avm2_shared_objects,
             &mut self.unbound_text_fields,
             &mut self.timers,
+            &mut self.restore_timers_backup,
             &mut self.current_context_menu,
             &mut self.external_interface,
             &mut self.audio_manager,
@@ -4833,6 +4838,11 @@ impl Player {
             let previous_global_sound_transform =
                 context.audio_manager.global_sound_transform().clone();
             let previous_stream_buffer_time = context.audio_manager.stream_buffer_time();
+            let timer_clock = context.timers.clock_type();
+            debug_assert!(context.restore_timers_backup.is_none());
+            let previous_timers =
+                std::mem::replace(context.timers, crate::timer::Timers::new(timer_clock));
+            *context.restore_timers_backup = Some(previous_timers);
             let result = (|| {
                 let _restored_domains = if archive.avm2_domains.is_empty() {
                     Vec::new()
@@ -5492,7 +5502,7 @@ impl Player {
             })();
             restore_shells.clear();
             if result.is_err() {
-                // A later Loader/timer/display restore can fail after event
+                // A later Loader/display restore can fail after event
                 // sounds or timeline streams have already been started. The
                 // cold-Player preflight guarantees no pre-existing instances,
                 // so stopping the backend and resetting AudioManager is a
@@ -5509,6 +5519,11 @@ impl Player {
                     .set_stream_buffer_time(previous_stream_buffer_time);
                 context.load_manager.clear_after_failed_restore();
                 context.post_frame_callbacks.clear();
+                if let Some(previous_timers) = context.restore_timers_backup.take() {
+                    *context.timers = previous_timers;
+                }
+            } else {
+                *context.restore_timers_backup = None;
             }
             result
         })?;
@@ -5736,6 +5751,7 @@ impl Player {
                 avm2_shared_objects,
                 unbound_text_fields,
                 timers,
+                restore_timers_backup,
                 current_context_menu,
                 external_interface,
                 audio_manager,
@@ -5783,6 +5799,7 @@ impl Player {
                 avm2_shared_objects,
                 unbound_text_fields,
                 timers,
+                restore_timers_backup,
                 current_context_menu,
                 needs_render: &mut this.needs_render,
                 avm1,
@@ -14117,6 +14134,50 @@ mod player_state_tests {
             Err(crate::player_state::PlayerStateArchiveError::InvalidSwfMovieData)
         ));
 
+        let mut late_timer_failure_json = serde_json::to_value(&archive).unwrap();
+        late_timer_failure_json["drag_object"] = serde_json::json!({
+            "target": {
+                "anchor": "stage",
+                "segments": [{
+                    "depth": 1234,
+                    "name": null,
+                    "kind": "movie_clip",
+                }],
+            },
+            "target_node_id": null,
+            "detached_root_state": null,
+            "last_mouse_position_twips": [0, 0],
+            "lock_center": false,
+            "constraint_twips": [0, 0, 0, 0],
+        });
+        let late_timer_failure_archive =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&late_timer_failure_json).unwrap())
+                .expect("missing drag target is a post-timer restore failure");
+        assert!(
+            serde_json::to_value(&archive).unwrap()["timers"]["timers"]
+                .as_array()
+                .is_some_and(|timers| !timers.is_empty()),
+            "the restore should install a timer before reaching the failing drag target"
+        );
+        let timer_failure_player = make_player();
+        let mut timer_failure_target = timer_failure_player.lock().unwrap();
+        while !timer_failure_target.preload(&mut ExecutionLimit::none()) {}
+        assert!(timer_failure_target.mutate_with_update_context(|context| {
+            context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .is_some_and(|root| root.iter_render_list().next().is_none())
+        }));
+        assert!(
+            timer_failure_target
+                .restore_runtime_archive(&late_timer_failure_archive, &swf_hash)
+                .is_err()
+        );
+        assert!(
+            timer_failure_target.mutate_with_update_context(|context| context.timers.is_empty())
+        );
+
         let mut weak_keys_archive = archive.clone();
         let dictionary_node = weak_keys_archive
             .nodes
@@ -16828,6 +16889,7 @@ impl PlayerBuilder {
             stage: Stage::empty(gc_context, fullscreen, fake_movie),
             root_swf: fake_movie,
             timers: Timers::new(timer_clock),
+            restore_timers_backup: None,
             unbound_text_fields: Vec::new(),
             stream_manager: StreamManager::new(),
             sockets: Sockets::empty(),
