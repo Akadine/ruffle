@@ -112,9 +112,12 @@ an archived Script-global marker does not leak. AVM1 global environment bindings
 constructor-registration maps, and recursively reachable AVM1 object base state
 (own properties, watchers, and interface links) are checkpointed too; late-failure
 regressions cover AVM1 global and nested native-callable markers. AVM1 Date,
-ColorTransform, SharedObject, Sound, and StyleSheet wrapper payloads (including
-the StyleSheet selector-to-TextFormat map) and nested AVM2 base
-properties/slots/prototypes are also checkpointed. Rollback restores AVM2
+ColorTransform, SharedObject, Sound, StyleSheet, XML, and XMLNode wrapper
+payloads are checkpointed. XML rollback retains document declaration, doctype,
+parse status and loaded state, the `idMap` graph, and connected node identity,
+value, parent/sibling/child links, attributes, and cached `childNodes` arrays.
+Nested AVM2 base properties/slots/prototypes are also checkpointed. Rollback
+restores AVM2
 Array, Vector, Date, RegExp, and ByteArray intrinsic state. Other AVM1
 native-wrapper payloads and AVM2 intrinsic types remain outside these
 checkpoints and still need coverage. A late-failure archive regression now

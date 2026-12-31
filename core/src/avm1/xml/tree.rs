@@ -164,7 +164,83 @@ struct XmlNodeData<'gc> {
     children: RefLock<Vec<XmlNode<'gc>>>,
 }
 
+/// GC-rooted snapshot of one XML node and its connected tree component.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct XmlNodeRestoreBackup<'gc> {
+    node: XmlNode<'gc>,
+    script_object: Option<Object<'gc>>,
+    parent: Option<XmlNode<'gc>>,
+    prev_sibling: Option<XmlNode<'gc>>,
+    next_sibling: Option<XmlNode<'gc>>,
+    node_value: Option<AvmString<'gc>>,
+    cached_child_nodes: Option<Object<'gc>>,
+    children: Vec<XmlNode<'gc>>,
+}
+
+impl<'gc> XmlNodeRestoreBackup<'gc> {
+    /// Snapshot every node reachable through the tree's parent/child/sibling links.
+    pub(crate) fn capture_component(root: XmlNode<'gc>) -> Vec<Self> {
+        let mut pending = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        let mut backups = Vec::new();
+
+        while let Some(node) = pending.pop() {
+            if !seen.insert(Gc::as_ptr(node.0) as usize) {
+                continue;
+            }
+
+            let children = node.0.children.borrow().clone();
+            let parent = node.0.parent.get();
+            let prev_sibling = node.0.prev_sibling.get();
+            let next_sibling = node.0.next_sibling.get();
+            pending.extend(children.iter().copied());
+            pending.extend(parent);
+            pending.extend(prev_sibling);
+            pending.extend(next_sibling);
+
+            backups.push(Self {
+                node,
+                script_object: node.0.script_object.get(),
+                parent,
+                prev_sibling,
+                next_sibling,
+                node_value: node.0.node_value.get(),
+                cached_child_nodes: node.0.cached_child_nodes.get(),
+                children,
+            });
+        }
+
+        backups
+    }
+
+    /// Return AVM1 objects whose own state must be included in the same backup.
+    pub(crate) fn related_objects(&self) -> Vec<Object<'gc>> {
+        let mut objects = vec![self.node.attributes()];
+        objects.extend(self.script_object);
+        objects.extend(self.cached_child_nodes);
+        objects
+    }
+
+    /// Restore the original node links and contents without replacing node identities.
+    pub(crate) fn restore(self, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.node.0), XmlNodeData, script_object).set(self.script_object);
+        unlock!(Gc::write(mc, self.node.0), XmlNodeData, parent).set(self.parent);
+        unlock!(Gc::write(mc, self.node.0), XmlNodeData, prev_sibling).set(self.prev_sibling);
+        unlock!(Gc::write(mc, self.node.0), XmlNodeData, next_sibling).set(self.next_sibling);
+        unlock!(Gc::write(mc, self.node.0), XmlNodeData, node_value).set(self.node_value);
+        unlock!(Gc::write(mc, self.node.0), XmlNodeData, cached_child_nodes)
+            .set(self.cached_child_nodes);
+        *self.node.children_mut(mc) = self.children;
+    }
+}
+
 impl<'gc> XmlNode<'gc> {
+    #[cfg(test)]
+    pub(crate) fn has_same_identity(self, other: Self) -> bool {
+        Gc::ptr_eq(self.0, other.0)
+    }
+
     /// Construct a new XML node.
     pub fn new(mc: &Mutation<'gc>, node_type: u8, node_value: Option<AvmString<'gc>>) -> Self {
         Self(Gc::new(

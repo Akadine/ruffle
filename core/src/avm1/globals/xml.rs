@@ -6,14 +6,14 @@ use crate::avm1::function::ExecutionReason;
 use crate::avm1::property_decl::{
     self, DeclContext, PropertyOrder, StaticDeclarations, SystemClass,
 };
-use crate::avm1::xml::{ELEMENT_NODE, TEXT_NODE, XmlNode};
+use crate::avm1::xml::{ELEMENT_NODE, TEXT_NODE, XmlNode, XmlNodeRestoreBackup};
 use crate::avm1::{Activation, Attribute, Error, NativeObject, Object, Value};
 use crate::backend::navigator::Request;
 use crate::string::{AvmString, StringContext, WStr, WString};
 use crate::{avm_warn, avm1_stub};
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
-use gc_arena::{Collect, Gc};
+use gc_arena::{Collect, Gc, Mutation};
 use quick_xml::encoding::EncodingError;
 use quick_xml::errors::IllFormedError;
 use quick_xml::events::attributes::AttrError;
@@ -88,6 +88,41 @@ pub struct XmlData<'gc> {
     loaded: Cell<Option<bool>>,
 }
 
+/// GC-rooted rollback snapshot of AVM1 XML document state.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct XmlRestoreBackup<'gc> {
+    xml: Xml<'gc>,
+    xml_decl: Option<AvmString<'gc>>,
+    doctype: Option<AvmString<'gc>>,
+    status: XmlStatus,
+    loaded: Option<bool>,
+    id_map: Object<'gc>,
+    nodes: Vec<XmlNodeRestoreBackup<'gc>>,
+}
+
+impl<'gc> XmlRestoreBackup<'gc> {
+    /// Return the document's reachable script objects for recursive backup.
+    pub(crate) fn related_objects(&self) -> Vec<Object<'gc>> {
+        let mut objects = vec![self.id_map];
+        for node in &self.nodes {
+            objects.extend(node.related_objects());
+        }
+        objects
+    }
+
+    /// Restore document scalars and the original node graph in place.
+    pub(crate) fn restore(self, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.xml.0), XmlData, xml_decl).set(self.xml_decl);
+        unlock!(Gc::write(mc, self.xml.0), XmlData, doctype).set(self.doctype);
+        self.xml.0.status.set(self.status);
+        self.xml.0.loaded.set(self.loaded);
+        for node in self.nodes {
+            node.restore(mc);
+        }
+    }
+}
+
 impl<'gc> Xml<'gc> {
     /// Associate an object with a new XML document.
     fn empty(context: &StringContext<'gc>, object: Object<'gc>) -> Self {
@@ -109,6 +144,56 @@ impl<'gc> Xml<'gc> {
         ));
         object.set_native(gc_context, NativeObject::Xml(xml));
         xml
+    }
+
+    /// Snapshot mutable document and node state for a failed archive restore.
+    pub(crate) fn capture_restore_backup(self) -> XmlRestoreBackup<'gc> {
+        XmlRestoreBackup {
+            xml: self,
+            xml_decl: self.0.xml_decl.get(),
+            doctype: self.0.doctype.get(),
+            status: self.0.status.get(),
+            loaded: self.0.loaded.get(),
+            id_map: self.id_map(),
+            nodes: XmlNodeRestoreBackup::capture_component(self.root()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_restore_test(
+        context: &StringContext<'gc>,
+        object: Object<'gc>,
+    ) -> Self {
+        Self::empty(context, object)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_restore_test_state(
+        self,
+        status: XmlStatus,
+        xml_decl: Option<AvmString<'gc>>,
+        doctype: Option<AvmString<'gc>>,
+        loaded: Option<bool>,
+        mc: &Mutation<'gc>,
+    ) {
+        unlock!(Gc::write(mc, self.0), XmlData, xml_decl).set(xml_decl);
+        unlock!(Gc::write(mc, self.0), XmlData, doctype).set(doctype);
+        self.0.status.set(status);
+        self.0.loaded.set(loaded);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_test_state_matches(
+        self,
+        status: XmlStatus,
+        xml_decl: Option<AvmString<'gc>>,
+        doctype: Option<AvmString<'gc>>,
+        loaded: Option<bool>,
+    ) -> bool {
+        self.0.status.get() as i8 == status as i8
+            && self.0.xml_decl.get() == xml_decl
+            && self.0.doctype.get() == doctype
+            && self.0.loaded.get() == loaded
     }
 
     /// Yield the document in node form.

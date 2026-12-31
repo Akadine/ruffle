@@ -167,9 +167,11 @@ AVM2 transaction checkpoints also restore loaded Script-global initialization
 flags and global-object properties/slots/prototypes; AVM1 global bindings and
 constructor-registration maps plus recursively reachable AVM1 object properties,
 watchers, and interface links are restored too. AVM1 Date, ColorTransform,
-SharedObject, Sound, and StyleSheet wrapper payloads (including the StyleSheet
-selector-to-TextFormat map) and nested AVM2 base properties/slots/prototypes
-are also checkpointed. Rollback restores AVM2
+SharedObject, Sound, StyleSheet, XML, and XMLNode wrapper payloads are also
+checkpointed. XML rollback retains document declaration/doctype/status/loaded
+state, the `idMap` graph, and connected node identities, values, parent/sibling/
+child links, attributes, and cached `childNodes` arrays. Nested AVM2 base
+properties/slots/prototypes are also checkpointed. Rollback restores AVM2
 Array, Vector, Date, RegExp, and ByteArray intrinsic state; other AVM1 wrapper
 payloads and AVM2 intrinsic types remain to be covered.
 

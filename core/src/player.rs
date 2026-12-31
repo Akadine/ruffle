@@ -14099,6 +14099,38 @@ mod player_state_tests {
                     .set_native(mc, crate::avm1::NativeObject::StyleSheet(style_sheet),)
             );
 
+            let avm1_xml =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let xml =
+                crate::avm1::globals::xml::Xml::empty_for_restore_test(&context.strings, avm1_xml);
+            let xml_decl_before = crate::string::AvmString::new_utf8(mc, "<?xml version='1.0'?>");
+            let doctype_before = crate::string::AvmString::new_utf8(mc, "<!DOCTYPE before>");
+            xml.set_restore_test_state(
+                crate::avm1::globals::xml::XmlStatus::NoError,
+                Some(xml_decl_before),
+                Some(doctype_before),
+                Some(false),
+                mc,
+            );
+            let xml_root = xml.root();
+            let xml_text = crate::avm1::XmlNode::new(
+                mc,
+                crate::avm1::TEXT_NODE,
+                Some(crate::string::AvmString::new_utf8(mc, "before")),
+            );
+            let xml_text_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            assert!(xml_text_object.set_native(mc, crate::avm1::NativeObject::XmlNode(xml_text),));
+            xml_text.introduce_script_object(mc, xml_text_object);
+            xml_root.append_child(mc, xml_text);
+            let xml_attribute_name = crate::string::AvmString::new_utf8(mc, "id");
+            xml_root.attributes().set_snapshot_property(
+                mc,
+                xml_attribute_name,
+                crate::avm1::Value::String(crate::string::AvmString::new_utf8(mc, "preserved")),
+                crate::avm1::Attribute::empty(),
+            );
+
             let avm1_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable([
                 avm1_date,
                 avm1_color_transform,
@@ -14106,6 +14138,8 @@ mod player_state_tests {
                 avm1_shared_object,
                 avm1_sound,
                 avm1_style_sheet,
+                avm1_xml,
+                xml_text_object,
             ]);
             date_cell.set(crate::avm1::globals::date::Date::from_raw_time(250.0));
             color_transform.restore_snapshot_bits([2.0f64.to_bits(); 8]);
@@ -14121,9 +14155,58 @@ mod player_state_tests {
                 crate::string::WString::from_utf8(".mutated"),
                 crate::html::TextFormat::empty(),
             );
+            xml_text.set_node_value(mc, crate::string::AvmString::new_utf8(mc, "mutated"));
+            xml_text.remove_node(mc);
+            xml_root.append_child(
+                mc,
+                crate::avm1::XmlNode::new(
+                    mc,
+                    crate::avm1::TEXT_NODE,
+                    Some(crate::string::AvmString::new_utf8(mc, "replacement")),
+                ),
+            );
+            xml_root.attributes().set_snapshot_property(
+                mc,
+                xml_attribute_name,
+                crate::avm1::Value::String(crate::string::AvmString::new_utf8(mc, "mutated")),
+                crate::avm1::Attribute::empty(),
+            );
+            xml.set_restore_test_state(
+                crate::avm1::globals::xml::XmlStatus::MismatchedStart,
+                Some(crate::string::AvmString::new_utf8(mc, "<?xml changed?>")),
+                Some(crate::string::AvmString::new_utf8(mc, "<!DOCTYPE changed>")),
+                Some(true),
+                mc,
+            );
             for object in avm1_backup {
                 object.restore(mc);
             }
+            let xml_node_restored = xml.root().children_len() == 1
+                && xml.root().get_child_by_index(0).is_some_and(|node| {
+                    node.has_same_identity(xml_text)
+                        && node
+                            .node_value()
+                            .is_some_and(|value| value.to_utf8_lossy() == "before")
+                })
+                && xml_text.parent().is_some()
+                && matches!(
+                    xml_root
+                        .attributes()
+                        .get_own_stored_property(xml_attribute_name),
+                    Some(crate::avm1::Value::String(value))
+                        if value.to_utf8_lossy() == "preserved"
+                )
+                && matches!(
+                    xml_text_object.native(),
+                    crate::avm1::NativeObject::XmlNode(node)
+                        if node.node_value().is_some_and(|value| value.to_utf8_lossy() == "before")
+                )
+                && xml.restore_test_state_matches(
+                    crate::avm1::globals::xml::XmlStatus::NoError,
+                    Some(xml_decl_before),
+                    Some(doctype_before),
+                    Some(false),
+                );
             let avm1_restored = date_cell.get().time().to_bits() == 125.0f64.to_bits()
                 && color_transform.snapshot_bits() == color_transform_baseline
                 && text_format.as_ref().borrow().bold.is_none()
@@ -14134,7 +14217,8 @@ mod player_state_tests {
                 && style_sheet
                     .style_sheet()
                     .get_style(ruffle_wstr::WStr::from_units(b"p"))
-                    .is_some_and(|format| format.bold == Some(true));
+                    .is_some_and(|format| format.bold == Some(true))
+                && xml_node_restored;
 
             let script = context
                 .avm2

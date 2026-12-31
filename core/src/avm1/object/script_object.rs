@@ -5,9 +5,11 @@ use crate::avm1::globals::color_transform::ColorTransformObject;
 use crate::avm1::globals::date::Date;
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
+use crate::avm1::globals::xml::XmlRestoreBackup;
 use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
+use crate::avm1::xml::XmlNodeRestoreBackup;
 use crate::avm1::{Avm1ValueSnapshot, ObjectPtr, Value};
 use crate::backend::audio::{SoundHandle, SoundInstanceHandle};
 use crate::context::UpdateContext;
@@ -184,6 +186,8 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     style_sheet_payload: Option<StyleSheet<'gc>>,
     #[collect(require_static)]
     style_sheet_styles: Option<FnvHashMap<WString, TextFormat>>,
+    xml_payload: Option<XmlRestoreBackup<'gc>>,
+    xml_node_payload: Vec<XmlNodeRestoreBackup<'gc>>,
     properties: PropertyMap<'gc, Property<'gc>>,
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
@@ -216,6 +220,21 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                 }
             }
             let native = data.native;
+            let (xml_payload, xml_node_payload) = match native {
+                NativeObject::Xml(xml) => {
+                    let payload = xml.capture_restore_backup();
+                    pending.extend(payload.related_objects());
+                    (Some(payload), Vec::new())
+                }
+                NativeObject::XmlNode(node) => {
+                    let payload = XmlNodeRestoreBackup::capture_component(node);
+                    for node_backup in &payload {
+                        pending.extend(node_backup.related_objects());
+                    }
+                    (None, payload)
+                }
+                _ => (None, Vec::new()),
+            };
             backups.push(Self {
                 object,
                 native,
@@ -261,6 +280,8 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                     }
                     _ => None,
                 },
+                xml_payload,
+                xml_node_payload,
                 properties: data.properties.clone(),
                 interfaces: data.interfaces.clone(),
                 watchers: data.watchers.clone(),
@@ -300,6 +321,12 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
             && let Some(styles) = self.style_sheet_styles
         {
             style_sheet.restore_state(styles);
+        }
+        if let Some(xml) = self.xml_payload {
+            xml.restore(mc);
+        }
+        for node in self.xml_node_payload {
+            node.restore(mc);
         }
     }
 }
