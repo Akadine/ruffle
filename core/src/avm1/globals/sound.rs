@@ -182,7 +182,13 @@ impl<'gc> Sound<'gc> {
     /// separately by the player audio checkpoint.
     pub(crate) fn snapshot_wrapper_state(
         self,
-    ) -> Option<(Option<AvmString<'gc>>, u32, Option<u32>, bool, bool)> {
+    ) -> Option<(
+        Option<AvmString<'gc>>,
+        u32,
+        Option<u32>,
+        Option<SoundHandle>,
+        bool,
+    )> {
         if self.external().is_some() {
             return None;
         }
@@ -190,9 +196,13 @@ impl<'gc> Sound<'gc> {
             self.0.target,
             self.position(),
             self.duration(),
-            self.sound().is_some(),
+            self.sound(),
             self.sound_instance().is_some(),
         ))
+    }
+
+    pub(crate) fn restore_source_handle(self, sound: SoundHandle) {
+        self.0.sound.set(Some(sound));
     }
 
     pub(crate) fn restore_active_handles(
@@ -200,7 +210,7 @@ impl<'gc> Sound<'gc> {
         sound: SoundHandle,
         sound_instance: SoundInstanceHandle,
     ) {
-        self.0.sound.set(Some(sound));
+        self.restore_source_handle(sound);
         self.0.sound_instance.set(Some(sound_instance));
     }
 

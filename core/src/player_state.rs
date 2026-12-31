@@ -403,7 +403,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 50;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 51;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -586,6 +586,22 @@ pub struct AudioManagerSnapshot {
     /// Restartable, non-stream event sounds active at the checkpoint.
     #[cfg_attr(feature = "serde", serde(default))]
     pub active_sounds: Vec<ActiveSoundSnapshot>,
+    /// Registered sources held by reachable AVM1 Sound wrappers, including
+    /// wrappers that have not started an active instance yet.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avm1_sound_sources: Vec<Avm1SoundSourceSnapshot>,
+}
+
+/// One portable AVM1 Sound source and the wrappers that share its handle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Avm1SoundSourceSnapshot {
+    /// Stable archive-local identity shared by wrappers attached to one source.
+    pub source_id: u32,
+    /// Registered non-stream source bytes and decoder format.
+    pub asset: SoundAssetSnapshot,
+    /// AVM1 Sound graph nodes that reference this source.
+    pub wrapper_nodes: Vec<NodeId>,
 }
 
 /// Portable registered sound data needed to recreate an event-sound decoder.
@@ -1181,6 +1197,7 @@ impl PlayerStateArchive {
                     | 47
                     | 48
                     | 49
+                    | 50
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -1260,8 +1277,44 @@ impl PlayerStateArchive {
                                         .as_bool()
                                         .unwrap_or(false)
                             })
+                            || (self.version >= 51
+                                && !audio.avm1_sound_sources.iter().any(|source| {
+                                    source.asset == sound.asset
+                                        && source.wrapper_nodes.contains(&node_id)
+                                }))
                     })
             })
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        if self.audio_manager.as_ref().is_some_and(|audio| {
+            let mut source_ids = std::collections::HashSet::new();
+            let mut source_nodes = std::collections::HashSet::new();
+            audio.avm1_sound_sources.iter().any(|source| {
+                source.source_id == 0
+                    || !source_ids.insert(source.source_id)
+                    || !source.asset.is_valid()
+                    || source.wrapper_nodes.is_empty()
+                    || source.wrapper_nodes.iter().any(|node_id| {
+                        !source_nodes.insert(*node_id)
+                            || !self.nodes.iter().any(|node| {
+                                node.id == *node_id
+                                    && node.type_tag == "avm1.object.v1"
+                                    && node.payload["native"] == "sound"
+                                    && node.payload["native_value"]["has_source"]
+                                        .as_bool()
+                                        .unwrap_or(false)
+                            })
+                    })
+            }) || (self.version >= 51
+                && self.nodes.iter().any(|node| {
+                    node.type_tag == "avm1.object.v1"
+                        && node.payload["native"] == "sound"
+                        && node.payload["native_value"]["has_source"]
+                            .as_bool()
+                            .unwrap_or(false)
+                        && !source_nodes.contains(&node.id)
+                }))
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
@@ -1285,7 +1338,7 @@ impl PlayerStateArchive {
                     .iter()
                     .filter(|sound| sound.avm1_sound_node == Some(node.id))
                     .collect::<Vec<_>>();
-                if linked_sounds.is_empty()
+                if (self.version < 51 && linked_sounds.is_empty())
                     || linked_sounds
                         .iter()
                         .any(|sound| sound.asset != linked_sounds[0].asset)
@@ -1664,6 +1717,7 @@ pub struct PlayerStateGraphBuilder {
     node_positions: HashMap<NodeId, usize>,
     pending_nodes: std::collections::HashSet<NodeId>,
     native_callable_nodes: HashMap<Vec<usize>, NodeId>,
+    avm1_sound_sources: Vec<(NodeId, crate::backend::audio::SoundHandle)>,
 }
 
 impl PlayerStateGraphBuilder {
@@ -1675,6 +1729,7 @@ impl PlayerStateGraphBuilder {
             node_positions: HashMap::new(),
             pending_nodes: std::collections::HashSet::new(),
             native_callable_nodes: HashMap::new(),
+            avm1_sound_sources: Vec::new(),
         }
     }
 
@@ -1737,6 +1792,32 @@ impl PlayerStateGraphBuilder {
     /// Attach audio manager state before final graph validation.
     pub fn set_audio_manager(&mut self, snapshot: AudioManagerSnapshot) {
         self.archive.audio_manager = Some(snapshot);
+    }
+
+    /// Associate one AVM1 Sound graph node with its live registered source.
+    pub fn register_avm1_sound_source(
+        &mut self,
+        node_id: NodeId,
+        sound: crate::backend::audio::SoundHandle,
+    ) -> Result<(), PlayerStateGraphError> {
+        if let Some((_, existing)) = self
+            .avm1_sound_sources
+            .iter()
+            .find(|(existing_node, _)| *existing_node == node_id)
+        {
+            return if *existing == sound {
+                Ok(())
+            } else {
+                Err(PlayerStateGraphError::UnsupportedRuntimeNode)
+            };
+        }
+        self.avm1_sound_sources.push((node_id, sound));
+        Ok(())
+    }
+
+    /// Return AVM1 Sound sources discovered while walking the object graph.
+    pub fn avm1_sound_sources(&self) -> &[(NodeId, crate::backend::audio::SoundHandle)] {
+        &self.avm1_sound_sources
     }
 
     /// Add parsed dynamic SWF data to this archive and return its stable ID.

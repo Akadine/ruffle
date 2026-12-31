@@ -280,6 +280,7 @@ impl<'gc> Object<'gc> {
             )?;
             return Ok(id);
         }
+        let mut avm1_sound_source = None;
         let (type_tag, native_kind, case_sensitive, native_function_code, native_value) =
             match data.native {
                 NativeObject::None => (
@@ -335,9 +336,10 @@ impl<'gc> Object<'gc> {
                     json!({"name":shared_object.borrow().name()}),
                 ),
                 NativeObject::Sound(sound) => {
-                    let (target, position, duration, has_source, has_instance) = sound
+                    let (target, position, duration, source, has_instance) = sound
                         .snapshot_wrapper_state()
                         .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                    avm1_sound_source = source;
                     (
                         OBJECT_SNAPSHOT_TYPE_TAG,
                         "sound",
@@ -349,7 +351,7 @@ impl<'gc> Object<'gc> {
                             }),
                             "position": position,
                             "duration": duration,
-                            "has_source": has_source,
+                            "has_source": source.is_some(),
                             "has_instance": has_instance,
                         }),
                     )
@@ -403,6 +405,9 @@ impl<'gc> Object<'gc> {
                 _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
             };
         let (id, is_new) = graph.begin_node(self.0, type_tag)?;
+        if let Some(sound) = avm1_sound_source {
+            graph.register_avm1_sound_source(id, sound)?;
+        }
         if !is_new {
             return Ok(id);
         }
@@ -2494,13 +2499,13 @@ mod snapshot_tests {
             let NativeObject::Sound(restored_sound) = restored_sound.0.borrow().native else {
                 panic!("AVM1 Sound should retain its native wrapper");
             };
-            let (target, position, duration, has_source, has_instance) = restored_sound
+            let (target, position, duration, sound_handle, has_instance) = restored_sound
                 .snapshot_wrapper_state()
                 .expect("empty AVM1 Sound should remain restorable");
             assert_eq!(target.unwrap().to_utf8_lossy(), "_root.owner");
             assert_eq!(position, 1234);
             assert_eq!(duration, Some(4321));
-            assert!(!has_source);
+            assert!(sound_handle.is_none());
             assert!(!has_instance);
         });
     }

@@ -814,9 +814,10 @@ impl<'gc> AudioManager<'gc> {
         stage: DisplayObject<'gc>,
         snapshots: &[ActiveSoundSnapshot],
         sound_object_handles: &std::collections::HashMap<NodeId, SoundHandle>,
+        avm1_source_handles: &std::collections::HashMap<NodeId, SoundHandle>,
     ) -> Option<Vec<(SoundInstanceHandle, SoundHandle)>> {
         let mut restored: Vec<SoundInstance<'gc>> = Vec::with_capacity(snapshots.len());
-        let mut avm1_source_handles = std::collections::HashMap::new();
+        let mut legacy_avm1_source_handles = std::collections::HashMap::new();
         for snapshot in snapshots {
             let Some(compression) = swf::AudioCompression::from_u8(snapshot.asset.compression)
             else {
@@ -865,6 +866,28 @@ impl<'gc> AudioManager<'gc> {
                 sound_handle
             } else if let Some(node_id) = snapshot.avm1_sound_node {
                 if let Some(sound_handle) = avm1_source_handles.get(&node_id).copied() {
+                    let Some(source_asset) = audio.snapshot_sound_asset(sound_handle) else {
+                        for sound in restored {
+                            audio.stop_sound(sound.instance);
+                        }
+                        return None;
+                    };
+                    if source_asset.format.compression as u8 != snapshot.asset.compression
+                        || source_asset.format.sample_rate != snapshot.asset.sample_rate
+                        || source_asset.format.is_stereo != snapshot.asset.is_stereo
+                        || source_asset.format.is_16_bit != snapshot.asset.is_16_bit
+                        || source_asset.data != snapshot.asset.data
+                        || source_asset.num_sample_frames != snapshot.asset.num_sample_frames
+                        || source_asset.skip_sample_frames != snapshot.asset.skip_sample_frames
+                    {
+                        for sound in restored {
+                            audio.stop_sound(sound.instance);
+                        }
+                        return None;
+                    }
+                    sound_handle
+                } else if let Some(sound_handle) = legacy_avm1_source_handles.get(&node_id).copied()
+                {
                     sound_handle
                 } else {
                     let Ok(Some(sound_handle)) = audio.restore_sound_asset(&asset) else {
@@ -873,7 +896,7 @@ impl<'gc> AudioManager<'gc> {
                         }
                         return None;
                     };
-                    avm1_source_handles.insert(node_id, sound_handle);
+                    legacy_avm1_source_handles.insert(node_id, sound_handle);
                     sound_handle
                 }
             } else {
