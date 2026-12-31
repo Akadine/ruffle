@@ -81,9 +81,12 @@ impl MenuBar {
             egui_ctx.input_mut(|input| input.consume_shortcut(&Self::SHORTCUT_LOAD_STATE));
         if let Some(player) = player.as_deref_mut() {
             if save_state_pressed {
-                let result = root_swf_sha256(player).and_then(|swf_sha256| {
-                    self.save_state(player, self.selected_state_slot, swf_sha256)
-                });
+                let result = match player.save_state_block_reason() {
+                    Some(reason) => Err(reason.to_owned()),
+                    None => root_swf_sha256(player).and_then(|swf_sha256| {
+                        self.save_state(player, self.selected_state_slot, swf_sha256)
+                    }),
+                };
                 if let Err(error) = result {
                     show_state_message(dialogs, "state-save-failure-title", error);
                 }
@@ -301,25 +304,36 @@ impl MenuBar {
                         })
                         .ok()
                 });
+                let save_state_block_reason = player
+                    .as_deref_mut()
+                    .and_then(Player::save_state_block_reason);
+                let save_state_enabled = swf_sha256.is_some() && save_state_block_reason.is_none();
 
-                ui.menu_button(text(locale, "file-menu-save-state"), |ui| {
-                    for slot in 1..=PLAYER_STATE_SLOT_COUNT {
-                        let label = state_slot_label(locale, self.selected_state_slot, slot);
-                        if ui.button(label).clicked() {
-                            ui.close();
-                            self.selected_state_slot = slot;
-                            let result = match (swf_sha256.as_ref(), player.as_deref_mut()) {
-                                (Some(swf_sha256), Some(player)) => {
-                                    self.save_state(player, slot, swf_sha256.clone())
+                let save_state_response = ui.add_enabled_ui(save_state_enabled, |ui| {
+                    ui.menu_button(text(locale, "file-menu-save-state"), |ui| {
+                        for slot in 1..=PLAYER_STATE_SLOT_COUNT {
+                            let label = state_slot_label(locale, self.selected_state_slot, slot);
+                            if ui.button(label).clicked() {
+                                ui.close();
+                                self.selected_state_slot = slot;
+                                let result = match (swf_sha256.as_ref(), player.as_deref_mut()) {
+                                    (Some(swf_sha256), Some(player)) => {
+                                        self.save_state(player, slot, swf_sha256.clone())
+                                    }
+                                    _ => {
+                                        Err("The root movie is not ready for a save state.".into())
+                                    }
+                                };
+                                if let Err(error) = result {
+                                    show_state_message(dialogs, "state-save-failure-title", error);
                                 }
-                                _ => Err("The root movie is not ready for a save state.".into()),
-                            };
-                            if let Err(error) = result {
-                                show_state_message(dialogs, "state-save-failure-title", error);
                             }
                         }
-                    }
+                    })
                 });
+                if let Some(reason) = save_state_block_reason {
+                    save_state_response.response.on_hover_text(reason);
+                }
 
                 ui.menu_button(text(locale, "file-menu-load-state"), |ui| {
                     for slot in 1..=PLAYER_STATE_SLOT_COUNT {
@@ -635,6 +649,9 @@ impl MenuBar {
     }
 
     fn save_state(&self, player: &mut Player, slot: u8, swf_sha256: String) -> Result<(), String> {
+        if let Some(reason) = player.save_state_block_reason() {
+            return Err(reason.to_owned());
+        }
         let was_playing = player.is_playing();
         player.set_is_playing(false);
         let archive = player.snapshot_runtime_archive(&swf_sha256);

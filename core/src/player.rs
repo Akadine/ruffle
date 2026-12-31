@@ -2861,6 +2861,23 @@ impl Player {
         })
     }
 
+    /// Explain why Desktop must disable state saving for the current runtime.
+    /// Completed one-off URL requests do not leave this runtime-state gate set.
+    pub fn save_state_block_reason(&mut self) -> Option<&'static str> {
+        self.mutate_with_update_context(|context| {
+            if context.local_connections.has_runtime_state()
+                || context.net_connections.has_runtime_state()
+                || context.sockets.has_runtime_state()
+                || context.stream_manager.has_active_streams()
+                || context.external_interface.has_runtime_state()
+            {
+                Some("Save states are unavailable while this SWF has active connection, stream, or host state.")
+            } else {
+                None
+            }
+        })
+    }
+
     /// Capture a rooted AVM2 object graph plus every loaded Script global object.
     /// Script initializers are inspected but never run by snapshotting.
     #[allow(dead_code)] // Kept as an internal seam until per-domain roots call it.
@@ -6662,6 +6679,7 @@ mod player_state_tests {
         while !source.preload(&mut ExecutionLimit::none()) {}
         let items = source.prepare_context_menu();
         assert!(!items.is_empty());
+        assert_eq!(source.save_state_block_reason(), None);
         let archive = source.snapshot_runtime_archive(&"f".repeat(64)).unwrap();
         assert!(archive.current_context_menu.is_some());
         let archive =
@@ -7145,6 +7163,7 @@ mod player_state_tests {
             child.replace_at_depth(context, nested.into(), 200);
             root.replace_at_depth(context, child.into(), 100);
         });
+        assert_eq!(player.save_state_block_reason(), None);
         let captured = player
             .snapshot_runtime_archive(&"b".repeat(64))
             .expect("supported AVM2 LoadBytes roots and MovieClip children should snapshot");
@@ -14883,7 +14902,26 @@ mod player_state_tests {
             crate::streams::StreamManager::activate(context, stream);
         });
 
+        assert!(player.save_state_block_reason().is_some());
         assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn failed_one_off_url_request_does_not_disable_state_saves() {
+        let player = PlayerBuilder::new()
+            .with_movie(crate::tag_utils::SwfMovieData::empty(10, None))
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+
+        let response = futures::executor::block_on(player.fetch(
+            Request::get("https://save-state-probe.invalid/highscores".to_owned()),
+            FetchReason::Other,
+        ));
+
+        assert!(response.is_err());
+        assert_eq!(player.save_state_block_reason(), None);
+        assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_ok());
     }
 
     #[test]
