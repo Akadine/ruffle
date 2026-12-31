@@ -16,6 +16,7 @@ use crate::avm1::globals::gradient_filter::{GradientFilter, GradientFilterRestor
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
 use crate::avm1::globals::xml::XmlRestoreBackup;
+use crate::avm1::globals::xml_socket::{XmlSocket, XmlSocketRestoreState};
 use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
@@ -219,6 +220,7 @@ pub(crate) struct ObjectStateRestoreBackup<'gc> {
     style_sheet_styles: Option<FnvHashMap<WString, TextFormat>>,
     xml_payload: Option<XmlRestoreBackup<'gc>>,
     xml_node_payload: Vec<XmlNodeRestoreBackup<'gc>>,
+    xml_socket_payload: Option<(XmlSocket<'gc>, XmlSocketRestoreState)>,
     properties: PropertyMap<'gc, Property<'gc>>,
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
@@ -366,6 +368,10 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
                 },
                 xml_payload,
                 xml_node_payload,
+                xml_socket_payload: match native {
+                    NativeObject::XmlSocket(socket) => Some((socket, socket.snapshot_state())),
+                    _ => None,
+                },
                 properties: data.properties.clone(),
                 interfaces: data.interfaces.clone(),
                 watchers: data.watchers.clone(),
@@ -435,6 +441,9 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         }
         if let Some(xml) = self.xml_payload {
             xml.restore(mc);
+        }
+        if let Some((socket, state)) = self.xml_socket_payload {
+            socket.restore_state(state);
         }
         for node in self.xml_node_payload {
             node.restore(mc);

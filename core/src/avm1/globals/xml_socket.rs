@@ -19,11 +19,36 @@ struct XmlSocketData {
     read_buffer: RefCell<VecDeque<u8>>,
 }
 
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct XmlSocketRestoreState(XmlSocketData);
+
 #[derive(Copy, Clone, Debug, Collect)]
 #[collect(no_drop)]
 pub struct XmlSocket<'gc>(Gc<'gc, XmlSocketData>);
 
 impl<'gc> XmlSocket<'gc> {
+    pub(crate) fn new(gc_context: &gc_arena::Mutation<'gc>) -> Self {
+        Self(Gc::new(
+            gc_context,
+            XmlSocketData {
+                handle: Cell::new(None),
+                timeout: Cell::new(20000),
+                read_buffer: RefCell::new(VecDeque::new()),
+            },
+        ))
+    }
+
+    pub(crate) fn snapshot_state(self) -> XmlSocketRestoreState {
+        XmlSocketRestoreState(self.0.as_ref().clone())
+    }
+
+    pub(crate) fn restore_state(self, state: XmlSocketRestoreState) {
+        self.0.handle.set(state.0.handle.get());
+        self.0.timeout.set(state.0.timeout.get());
+        *self.0.read_buffer.borrow_mut() = state.0.read_buffer.into_inner();
+    }
+
     pub fn handle(self) -> Option<SocketHandle> {
         self.0.handle.get()
     }
@@ -239,16 +264,7 @@ fn constructor<'gc>(
     this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let xml_socket = XmlSocket(Gc::new(
-        activation.gc(),
-        XmlSocketData {
-            handle: Cell::new(None),
-            // Default timeout is 20_000 milliseconds (20 seconds)
-            timeout: Cell::new(20000),
-            read_buffer: RefCell::new(VecDeque::new()),
-        },
-    ));
-
+    let xml_socket = XmlSocket::new(activation.gc());
     this.set_native(activation.gc(), NativeObject::XmlSocket(xml_socket));
 
     Ok(Value::Undefined)

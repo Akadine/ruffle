@@ -122,7 +122,8 @@ value, parent/sibling/child links, attributes, and cached `childNodes` arrays.
 Nested AVM2 base properties/slots/prototypes are also checkpointed. Rollback
 restores AVM1 BevelFilter, BlurFilter, ColorMatrixFilter, ConvolutionFilter,
 DropShadowFilter, GlowFilter, GradientBevelFilter/GradientGlowFilter, and
-DisplacementMapFilter fields plus AVM2 Array,
+DisplacementMapFilter fields, plus AVM1 XmlSocket timeout/read-buffer state and
+AVM2 Array,
 Vector, Date,
 RegExp, ByteArray, XML, XMLList, TextFormat, Matrix3D, SoundTransform, AVM2
 StyleSheet rules, and nested SharedObject `data` reference state. XML rollback
