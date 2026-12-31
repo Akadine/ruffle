@@ -106,8 +106,14 @@ the target root identity. A GC-rooted runtime checkpoint also reinstates the pri
 action queue, SharedObject caches, unbound-text-field list, context-menu model,
 mouse/drag state, and AVM2 orphan list. The late-failure context-menu regression
 checks that state created by the attempted restore does not leak into the target.
-Mutations to AVM1/AVM2 global objects and arbitrary pre-existing object internals
-remain outside these checkpoints and still need a general transaction boundary.
+Existing AVM2 Script-global initialization flags and global-object properties,
+slots, and prototype are checkpointed too; a late-failure regression checks that
+an archived Script-global marker does not leak. AVM1 global environment bindings
+constructor-registration maps, and recursively reachable AVM1 object base state
+(own properties, watchers, and interface links) are checkpointed too; late-failure
+regressions cover AVM1 global and nested native-callable markers. Intrinsic state
+inside AVM1 native wrappers and arbitrary nested AVM2 object state remain outside
+these checkpoints and still need a general transaction boundary.
 
 Mouse and drag target paths are structurally validated before bootstrap and
 resolve only after the saved Stage tree is restored. Stage-attached drag

@@ -185,6 +185,21 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         unlock!(Gc::write(mc, self.0), ScriptObjectData, values).borrow_mut()
     }
 
+    /// Restore the mutable storage of an existing script-global object.
+    pub(crate) fn restore_snapshot_data(self, mc: &Mutation<'gc>, backup: &ScriptObjectData<'gc>) {
+        *self.values_mut(mc) = backup.values.borrow().clone();
+        let backup_slots = backup
+            .slots
+            .iter()
+            .map(|slot| slot.get())
+            .collect::<Vec<_>>();
+        assert_eq!(self.0.slots.len(), backup_slots.len());
+        for (index, value) in backup_slots.into_iter().enumerate() {
+            self.set_slot(index, value, mc);
+        }
+        self.set_proto_option(mc, backup.proto.get());
+    }
+
     pub fn get_property_local(
         self,
         multiname: &Multiname<'gc>,

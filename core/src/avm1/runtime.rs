@@ -2,7 +2,7 @@ use crate::avm1;
 use crate::avm1::function::ExecutionReason;
 use crate::avm1::globals::create_globals;
 use crate::avm1::globals::object::broadcast_internal;
-use crate::avm1::object::{NativeObject, ObjectWeak, stage_object};
+use crate::avm1::object::{NativeObject, ObjectStateRestoreBackup, ObjectWeak, stage_object};
 use crate::avm1::property::Property;
 use crate::avm1::property_map::PropertyMap;
 use crate::avm1::scope::Scope;
@@ -281,6 +281,65 @@ impl<'gc> GlobalEnv<'gc> {
         );
         Ok(())
     }
+}
+
+/// GC-rooted checkpoint of one AVM1 global environment and its registration map.
+#[derive(Collect)]
+#[collect(no_drop)]
+struct GlobalEnvRestoreBackup<'gc> {
+    objects: Vec<ObjectStateRestoreBackup<'gc>>,
+    properties: Vec<(AvmString<'gc>, Property<'gc>)>,
+    baseline_properties: Vec<(AvmString<'gc>, Property<'gc>)>,
+    baseline_initialized: bool,
+    constructor_registry: PropertyMap<'gc, Object<'gc>>,
+}
+
+impl<'gc> GlobalEnvRestoreBackup<'gc> {
+    fn capture(env: &GlobalEnv<'gc>) -> Self {
+        let mut roots = vec![
+            env.global_scope.locals_cell(),
+            env.prototypes.object,
+            env.prototypes.object_constructor,
+        ];
+        roots.extend(
+            env.constructor_registry
+                .iter_in_insertion_order()
+                .map(|(_, object)| *object),
+        );
+        Self {
+            objects: ObjectStateRestoreBackup::capture_reachable(roots),
+            properties: env.global_scope.locals_cell().snapshot_properties(),
+            baseline_properties: env.baseline_properties.clone(),
+            baseline_initialized: env.baseline_initialized,
+            constructor_registry: env.constructor_registry.clone(),
+        }
+    }
+
+    fn restore(self, env: &mut GlobalEnv<'gc>, mc: &Mutation<'gc>, is_case_sensitive: bool) {
+        for object in self.objects {
+            object.restore(mc);
+        }
+        env.global_scope.locals_cell().restore_snapshot_bindings(
+            mc,
+            &[],
+            self.properties
+                .into_iter()
+                .map(|(name, property)| (name, Some(property)))
+                .collect(),
+            is_case_sensitive,
+        );
+        env.baseline_properties = self.baseline_properties;
+        env.baseline_initialized = self.baseline_initialized;
+        env.constructor_registry = self.constructor_registry;
+    }
+}
+
+/// Checkpoint of both AVM1 global environments, which have different lookup rules.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct Avm1GlobalStateRestoreBackup<'gc> {
+    case_sensitive: GlobalEnvRestoreBackup<'gc>,
+    case_insensitive: GlobalEnvRestoreBackup<'gc>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3418,6 +3477,26 @@ fn instantiate_detached_display_root<'gc>(
 impl<'gc> Avm1<'gc> {
     pub(crate) fn clip_exec_list_head(&self) -> Option<MovieClip<'gc>> {
         self.clip_exec_list
+    }
+
+    pub(crate) fn global_state_restore_backup(&self) -> Avm1GlobalStateRestoreBackup<'gc> {
+        Avm1GlobalStateRestoreBackup {
+            case_sensitive: GlobalEnvRestoreBackup::capture(&self.env_case_sensitive),
+            case_insensitive: GlobalEnvRestoreBackup::capture(&self.env_case_insensitive),
+        }
+    }
+
+    pub(crate) fn restore_global_state_backup(
+        &mut self,
+        mc: &Mutation<'gc>,
+        backup: Avm1GlobalStateRestoreBackup<'gc>,
+    ) {
+        backup
+            .case_sensitive
+            .restore(&mut self.env_case_sensitive, mc, true);
+        backup
+            .case_insensitive
+            .restore(&mut self.env_case_insensitive, mc, false);
     }
 
     pub fn new(context: &mut StringContext<'gc>, player_version: u8) -> Self {

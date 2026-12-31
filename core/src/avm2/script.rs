@@ -8,7 +8,7 @@ use crate::avm2::domain::Domain;
 use crate::avm2::error::{Error, make_error_1032};
 use crate::avm2::globals::global_scope;
 use crate::avm2::method::{Method, MethodAssociation};
-use crate::avm2::object::{Object, ScriptObject, TObject};
+use crate::avm2::object::{Object, ScriptObject, ScriptObjectData, TObject};
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::traits::{Trait, TraitKind};
 use crate::avm2::vtable::VTable;
@@ -84,6 +84,40 @@ struct TranslationUnitData<'gc> {
 
     /// The movie that this TranslationUnit was loaded from.
     movie: SwfMovie<'gc>,
+}
+
+/// Snapshot of an existing Script and its mutable global-object storage.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct ScriptStateBackup<'gc> {
+    script: Script<'gc>,
+    initialized: bool,
+    global: ScriptObject<'gc>,
+    global_data: ScriptObjectData<'gc>,
+}
+
+impl<'gc> ScriptStateBackup<'gc> {
+    pub(crate) fn capture(script: Script<'gc>) -> Self {
+        let Object::ScriptObject(global) = script.global_object_for_snapshot() else {
+            unreachable!("AVM2 script globals are always ScriptObjects")
+        };
+        Self {
+            script,
+            initialized: script.is_initialized(),
+            global,
+            global_data: (*global.0).clone(),
+        }
+    }
+
+    pub(crate) fn restore(self, mc: &Mutation<'gc>) {
+        crate::avm2::object::ScriptObjectWrapper(self.global.0)
+            .restore_snapshot_data(mc, &self.global_data);
+        self.script.restore_initialized(self.initialized);
+    }
+
+    pub(crate) fn is_for(&self, script: Script<'gc>) -> bool {
+        Gc::ptr_eq(self.script.0, script.0)
+    }
 }
 
 impl<'gc> TranslationUnit<'gc> {

@@ -40,6 +40,7 @@ pub use property::Attribute;
 pub use property_map::PropertyMap;
 use ruffle_common::avm_string::AvmString;
 use ruffle_wstr::WStr;
+pub(crate) use runtime::Avm1GlobalStateRestoreBackup;
 pub(crate) use runtime::DetachedCharacterMovie;
 #[cfg(feature = "serde")]
 pub(crate) use runtime::display_tree_snapshot_object_ids;

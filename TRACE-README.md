@@ -163,8 +163,11 @@ GC-rooted display-container checkpoints now restore the original child lists,
 parent links, and MovieClip frame/tag/play cursors after a late failure. Script
 runtime checkpoints also restore action queues, SharedObject caches, unbound
 text-field references, context-menu, mouse/drag and orphan state. AVM1/AVM2
-global-object mutations and arbitrary existing-object internals still need
-rollback.
+AVM2 transaction checkpoints also restore loaded Script-global initialization
+flags and global-object properties/slots/prototypes; AVM1 global bindings and
+constructor-registration maps plus recursively reachable AVM1 object properties,
+watchers, and interface links are restored too. AVM1 native-wrapper payloads and
+arbitrary nested AVM2 object internals still need rollback.
 
 ## Checkpoint code and debug scalars
 

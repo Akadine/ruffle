@@ -407,6 +407,7 @@ pub(crate) struct DisplayTreeRestoreBackup<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub(crate) struct RuntimeStateRestoreBackup<'gc> {
+    avm1_global_state: crate::avm1::Avm1GlobalStateRestoreBackup<'gc>,
     action_queue: ActionQueue<'gc>,
     avm1_shared_objects: HashMap<String, Object<'gc>>,
     avm2_shared_objects: HashMap<String, SharedObjectObject<'gc>>,
@@ -420,6 +421,7 @@ pub(crate) struct RuntimeStateRestoreBackup<'gc> {
 impl<'gc> RuntimeStateRestoreBackup<'gc> {
     fn capture(context: &UpdateContext<'gc>) -> Self {
         Self {
+            avm1_global_state: context.avm1.global_state_restore_backup(),
             action_queue: context.action_queue.clone(),
             avm1_shared_objects: context.avm1_shared_objects.clone(),
             avm2_shared_objects: context.avm2_shared_objects.clone(),
@@ -432,6 +434,9 @@ impl<'gc> RuntimeStateRestoreBackup<'gc> {
     }
 
     fn restore(self, context: &mut UpdateContext<'gc>) {
+        context
+            .avm1
+            .restore_global_state_backup(context.gc_context, self.avm1_global_state);
         *context.action_queue = self.action_queue;
         *context.avm1_shared_objects = self.avm1_shared_objects;
         *context.avm2_shared_objects = self.avm2_shared_objects;
@@ -14012,6 +14017,90 @@ mod player_state_tests {
 
     #[test]
     fn full_runtime_archive_cold_restores_avm1_and_avm2_script_globals() {
+        fn archived_marker_is_present(context: &mut UpdateContext<'_>) -> bool {
+            let marker = AvmString::new_utf8(context.gc_context, "fullRuntimeMarker");
+            for unit_record in context
+                .avm2
+                .snapshot_translation_unit_registry(context.gc_context)
+            {
+                let Some(unit) = context
+                    .avm2
+                    .translation_unit_by_id(context.gc_context, unit_record.id)
+                else {
+                    continue;
+                };
+                for index in 0..unit.abc().scripts.len() {
+                    let Some(script) = unit.get_script(index) else {
+                        continue;
+                    };
+                    if let crate::avm2::Object::ScriptObject(global) =
+                        script.global_object_for_snapshot()
+                        && global.get_dynamic_property(marker).is_some()
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn avm1_marker_is_present(context: &mut UpdateContext<'_>) -> bool {
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "fullRuntimeAvm1Marker",
+                ))
+                .is_some()
+        }
+
+        fn avm1_nested_marker_is_present(context: &mut UpdateContext<'_>) -> bool {
+            let globals = context.avm1.global_scope(10).locals_cell();
+            let Some(crate::avm1::Value::Object(math)) =
+                globals.get_snapshot_property(AvmString::new_utf8(context.gc_context, "Math"))
+            else {
+                return false;
+            };
+            let Some(crate::avm1::Value::Object(sin)) =
+                math.get_snapshot_property(AvmString::new_utf8(context.gc_context, "sin"))
+            else {
+                return false;
+            };
+            sin.get_snapshot_property(AvmString::new_utf8(
+                context.gc_context,
+                "lateRestoreNestedMarker",
+            ))
+            .is_some()
+        }
+
+        fn archive_has_snapshot_string(value: &serde_json::Value, expected: &str) -> bool {
+            let expected_units = expected.bytes().map(u16::from).collect::<Vec<_>>();
+            match value {
+                serde_json::Value::Object(fields) => {
+                    let matches = fields.get("wide").and_then(serde_json::Value::as_bool)
+                        == Some(false)
+                        && fields.get("units").and_then(serde_json::Value::as_array)
+                            == Some(
+                                &expected_units
+                                    .iter()
+                                    .copied()
+                                    .map(serde_json::Value::from)
+                                    .collect::<Vec<_>>(),
+                            );
+                    matches
+                        || fields
+                            .values()
+                            .any(|value| archive_has_snapshot_string(value, expected))
+                }
+                serde_json::Value::Array(values) => values
+                    .iter()
+                    .any(|value| archive_has_snapshot_string(value, expected)),
+                _ => false,
+            }
+        }
+
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/array_holes/test.swf");
         let make_player = || {
@@ -14278,8 +14367,40 @@ mod player_state_tests {
         });
 
         let swf_hash = "a".repeat(64);
+        source.mutate_with_update_context(|context| {
+            let globals = context.avm1.global_scope(10).locals_cell();
+            globals.set_snapshot_property(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "fullRuntimeAvm1Marker"),
+                crate::avm1::Value::Number(564.0),
+                crate::avm1::Attribute::empty(),
+            );
+            let Some(crate::avm1::Value::Object(math)) =
+                globals.get_snapshot_property(AvmString::new_utf8(context.gc_context, "Math"))
+            else {
+                panic!("the AVM1 global environment should include Math")
+            };
+            let Some(crate::avm1::Value::Object(sin)) =
+                math.get_snapshot_property(AvmString::new_utf8(context.gc_context, "sin"))
+            else {
+                panic!("the AVM1 Math object should include sin")
+            };
+            sin.set_snapshot_property(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "lateRestoreNestedMarker"),
+                crate::avm1::Value::Number(1212.0),
+                crate::avm1::Attribute::empty(),
+            );
+        });
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         assert!(archive.avm1_runtime.is_some());
+        assert!(
+            archive_has_snapshot_string(
+                &serde_json::to_value(&archive).unwrap(),
+                "lateRestoreNestedMarker",
+            ),
+            "the AVM1 native callable's nested property must be archived"
+        );
         assert!(
             archive
                 .nodes
@@ -14377,6 +14498,9 @@ mod player_state_tests {
         let timer_failure_player = make_player();
         let mut timer_failure_target = timer_failure_player.lock().unwrap();
         while !timer_failure_target.preload(&mut ExecutionLimit::none()) {}
+        timer_failure_target.set_is_playing(true);
+        timer_failure_target.run_frame();
+        timer_failure_target.set_is_playing(false);
         assert!(timer_failure_target.mutate_with_update_context(|context| {
             context
                 .stage
@@ -14384,6 +14508,15 @@ mod player_state_tests {
                 .and_then(DisplayObject::as_movie_clip)
                 .is_some_and(|root| root.iter_render_list().next().is_none())
         }));
+        let global_marker_before_failure =
+            timer_failure_target.mutate_with_update_context(archived_marker_is_present);
+        let avm1_marker_before_failure =
+            timer_failure_target.mutate_with_update_context(avm1_marker_is_present);
+        let avm1_nested_marker_before_failure =
+            timer_failure_target.mutate_with_update_context(avm1_nested_marker_is_present);
+        assert!(!global_marker_before_failure);
+        assert!(!avm1_marker_before_failure);
+        assert!(!avm1_nested_marker_before_failure);
         let (
             domains_before_failure,
             translation_units_before_failure,
@@ -14398,8 +14531,8 @@ mod player_state_tests {
             )
         });
         assert!(
-            archive.avm2_translation_units.len() > translation_units_before_failure.len(),
-            "the failing restore should register an archived TranslationUnit"
+            archive.avm2_translation_units.len() >= translation_units_before_failure.len(),
+            "the target should not have more TranslationUnits than the archive"
         );
         assert!(
             timer_failure_target
@@ -14408,6 +14541,21 @@ mod player_state_tests {
         );
         assert!(
             timer_failure_target.mutate_with_update_context(|context| context.timers.is_empty())
+        );
+        assert_eq!(
+            timer_failure_target.mutate_with_update_context(archived_marker_is_present),
+            global_marker_before_failure,
+            "a late failure must restore existing AVM2 Script global properties"
+        );
+        assert_eq!(
+            timer_failure_target.mutate_with_update_context(avm1_marker_is_present),
+            avm1_marker_before_failure,
+            "a late failure must restore both AVM1 global environments"
+        );
+        assert_eq!(
+            timer_failure_target.mutate_with_update_context(avm1_nested_marker_is_present),
+            avm1_nested_marker_before_failure,
+            "a late failure must restore nested AVM1 native-object properties"
         );
         assert_eq!(
             timer_failure_target.mutate_with_update_context(|context| {

@@ -8624,6 +8624,12 @@ pub(crate) fn player_state_node_codecs<'gc>(
                 .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
             scripts.insert(key, script);
         }
+        let script = *scripts
+            .get(&key)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if let Some(backup) = context.restore_avm2_registry_backup.as_mut() {
+            backup.capture_script_state(script);
+        }
     }
 
     let mut character_movie_clips = HashMap::new();

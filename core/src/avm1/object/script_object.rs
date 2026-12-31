@@ -151,6 +151,63 @@ struct ObjectData<'gc> {
     watchers: PropertyMap<'gc, Watcher<'gc>>,
 }
 
+/// Checkpoint mutable base state for an AVM1 object reachable from a global root.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(crate) struct ObjectStateRestoreBackup<'gc> {
+    object: Object<'gc>,
+    native: NativeObject<'gc>,
+    properties: PropertyMap<'gc, Property<'gc>>,
+    interfaces: Option<Vec<Object<'gc>>>,
+    watchers: PropertyMap<'gc, Watcher<'gc>>,
+}
+
+impl<'gc> ObjectStateRestoreBackup<'gc> {
+    pub(crate) fn capture_reachable(roots: impl IntoIterator<Item = Object<'gc>>) -> Vec<Self> {
+        let mut pending = roots.into_iter().collect::<Vec<_>>();
+        let mut seen = std::collections::HashSet::new();
+        let mut backups = Vec::new();
+        while let Some(object) = pending.pop() {
+            if !seen.insert(object.snapshot_identity()) {
+                continue;
+            }
+            let data = object.0.borrow();
+            for (_, property) in data.properties.iter_in_insertion_order() {
+                if let Value::Object(child) = property.data() {
+                    pending.push(child);
+                }
+                pending.extend(property.getter());
+                pending.extend(property.setter());
+            }
+            if let Some(interfaces) = &data.interfaces {
+                pending.extend(interfaces.iter().copied());
+            }
+            for (_, watcher) in data.watchers.iter_in_insertion_order() {
+                pending.push(watcher.callback);
+                if let Value::Object(child) = watcher.user_data {
+                    pending.push(child);
+                }
+            }
+            backups.push(Self {
+                object,
+                native: data.native,
+                properties: data.properties.clone(),
+                interfaces: data.interfaces.clone(),
+                watchers: data.watchers.clone(),
+            });
+        }
+        backups
+    }
+
+    pub(crate) fn restore(self, mc: &Mutation<'gc>) {
+        let mut data = self.object.0.borrow_mut(mc);
+        data.native = self.native;
+        data.properties = self.properties;
+        data.interfaces = self.interfaces;
+        data.watchers = self.watchers;
+    }
+}
+
 impl fmt::Debug for Object<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Object")

@@ -207,13 +207,23 @@ pub struct Avm2<'gc> {
     pub optimizer_settings: OptimizerSettings,
 }
 
-/// GC-rooted checkpoint of the stable AVM2 registries for a restore attempt.
+/// GC-rooted checkpoint of AVM2 registries and existing Script globals for a restore attempt.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub(crate) struct Avm2RegistryBackup<'gc> {
     domains: Vec<DomainWeak<'gc>>,
     translation_units: Vec<TranslationUnitWeak<'gc>>,
     domain_states: Vec<crate::avm2::domain::DomainStateBackup<'gc>>,
+    script_states: Vec<crate::avm2::script::ScriptStateBackup<'gc>>,
+}
+
+impl<'gc> Avm2RegistryBackup<'gc> {
+    pub(crate) fn capture_script_state(&mut self, script: crate::avm2::Script<'gc>) {
+        if self.script_states.iter().all(|state| !state.is_for(script)) {
+            self.script_states
+                .push(crate::avm2::script::ScriptStateBackup::capture(script));
+        }
+    }
 }
 
 impl<'gc> Avm2<'gc> {
@@ -474,6 +484,15 @@ impl<'gc> Avm2<'gc> {
                 .filter_map(|domain| domain.upgrade(mc))
                 .map(Domain::state_backup)
                 .collect(),
+            script_states: self
+                .translation_units
+                .iter()
+                .filter_map(|unit| unit.upgrade(mc))
+                .flat_map(|unit| {
+                    (0..unit.abc().scripts.len()).filter_map(move |index| unit.get_script(index))
+                })
+                .map(crate::avm2::script::ScriptStateBackup::capture)
+                .collect(),
         }
     }
 
@@ -485,6 +504,9 @@ impl<'gc> Avm2<'gc> {
     ) {
         for domain_state in backup.domain_states {
             domain_state.restore(mc);
+        }
+        for script_state in backup.script_states {
+            script_state.restore(mc);
         }
         self.domains = backup.domains;
         self.translation_units = backup.translation_units;
