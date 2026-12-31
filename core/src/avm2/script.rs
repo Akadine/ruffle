@@ -114,6 +114,7 @@ enum ObjectIntrinsicStateRestoreBackup<'gc> {
     ByteArray(#[collect(require_static)] crate::avm2::bytearray::ByteArrayStorage),
     Xml(crate::avm2::object::XmlObjectRestoreBackup<'gc>),
     XmlList(crate::avm2::object::XmlListObjectRestoreBackup<'gc>),
+    SharedObjectData(Object<'gc>),
 }
 
 impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
@@ -192,6 +193,11 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                     pending.extend(backup.related_objects());
                     Some(ObjectIntrinsicStateRestoreBackup::XmlList(backup))
                 }
+                Object::SharedObjectObject(shared_object) => {
+                    let data = shared_object.data();
+                    pending.push(data);
+                    Some(ObjectIntrinsicStateRestoreBackup::SharedObjectData(data))
+                }
                 Object::ClassObject(class_object) => {
                     pending.push(class_object.prototype());
                     None
@@ -251,6 +257,10 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                 Object::XmlListObject(_),
                 Some(ObjectIntrinsicStateRestoreBackup::XmlList(xml_list)),
             ) => xml_list.restore(mc),
+            (
+                Object::SharedObjectObject(shared_object),
+                Some(ObjectIntrinsicStateRestoreBackup::SharedObjectData(data)),
+            ) => shared_object.restore_snapshot_state(mc, data),
             _ => {}
         }
     }

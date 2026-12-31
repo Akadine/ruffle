@@ -14258,7 +14258,19 @@ mod player_state_tests {
                 crate::avm2::bytearray::ByteArrayStorage::from_vec(context, vec![11, 22, 33]);
             let byte_array =
                 crate::avm2::object::ByteArrayObject::from_storage(context, byte_array_storage);
+            let avm2_shared_data = crate::avm2::object::ScriptObject::new_object(context);
+            avm2_shared_data.set_dynamic_property(
+                AvmString::new_utf8(mc, "checkpointData"),
+                crate::avm2::Value::Integer(31),
+                mc,
+            );
             let mut avm2_activation = crate::avm2::activation::Activation::from_nothing(context);
+            let avm2_shared_object =
+                crate::avm2::object::SharedObjectObject::from_data_and_name(
+                    &mut avm2_activation,
+                    avm2_shared_data.into(),
+                    "rollback-test".to_owned(),
+                );
             let xml_root = crate::avm2::E4XNode::element(
                 mc,
                 None,
@@ -14319,6 +14331,11 @@ mod player_state_tests {
                 crate::avm2::Value::Object(avm2_xml_list.into()),
                 mc,
             );
+            parent.set_dynamic_property(
+                AvmString::new_utf8(mc, "sharedObject"),
+                crate::avm2::Value::Object(avm2_shared_object.into()),
+                mc,
+            );
             global.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointParent"),
                 crate::avm2::Value::Object(parent),
@@ -14326,6 +14343,12 @@ mod player_state_tests {
             );
 
             let avm2_backup = context.avm2.registry_backup(mc);
+            avm2_shared_data.set_dynamic_property(
+                AvmString::new_utf8(mc, "checkpointData"),
+                crate::avm2::Value::Integer(89),
+                mc,
+            );
+            avm2_shared_object.reset_data(context);
             child.set_dynamic_property(
                 AvmString::new_utf8(mc, "checkpointValue"),
                 crate::avm2::Value::Integer(99),
@@ -14407,6 +14430,12 @@ mod player_state_tests {
             else {
                 return false;
             };
+            let Some(crate::avm2::Value::Object(
+                crate::avm2::Object::SharedObjectObject(restored_shared_object),
+            )) = restored_parent.get_dynamic_property(AvmString::new_utf8(mc, "sharedObject"))
+            else {
+                return false;
+            };
             avm1_restored
                 && matches!(
                     restored_child.get_dynamic_property(AvmString::new_utf8(mc, "checkpointValue")),
@@ -14447,6 +14476,11 @@ mod player_state_tests {
                 )
                 && restored_xml_list.restore_test_is_clean()
                 && restored_xml_list.restore_test_target_is(restored_xml.into())
+                && crate::avm2::Object::ptr_eq(restored_shared_object.data(), avm2_shared_data.into())
+                && matches!(
+                    avm2_shared_data.get_dynamic_property(AvmString::new_utf8(mc, "checkpointData")),
+                    Some(crate::avm2::Value::Integer(31))
+                )
         });
 
         assert!(nested_state_restored);
