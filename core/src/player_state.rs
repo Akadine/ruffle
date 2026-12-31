@@ -1493,6 +1493,80 @@ fn display_kind_matches_archive_name(kind: DisplayObjectPathKind, archive_name: 
     }
 }
 
+fn avm1_detached_path_is_consistent(
+    path: &DisplayObjectPathSnapshot,
+    root: &RuntimeNodeRecord,
+) -> bool {
+    let expected_root_kind = match root.type_tag.as_str() {
+        "avm1.button.v1" => DisplayObjectPathKind::Button,
+        "avm1.edit_text.v1" => DisplayObjectPathKind::Text,
+        _ => return true,
+    };
+    if path.segments[0].kind != expected_root_kind {
+        return false;
+    }
+    let Some(tree) = root.payload["detached_display_tree"].as_array() else {
+        return false;
+    };
+    let mut parent_path = Vec::<u32>::new();
+    for (segment_index, segment) in path.segments.iter().enumerate() {
+        let saved = tree.iter().find(|saved| {
+            let Some(saved_path) = saved["path"].as_array() else {
+                return false;
+            };
+            let parsed_path = saved_path
+                .iter()
+                .map(|index| index.as_u64().and_then(|index| u32::try_from(index).ok()))
+                .collect::<Option<Vec<_>>>();
+            let path_matches_parent = parsed_path.as_ref().is_some_and(|saved_path| {
+                if segment_index == 0 {
+                    saved_path.is_empty()
+                } else {
+                    saved_path.len() == parent_path.len() + 1
+                        && saved_path.starts_with(&parent_path)
+                }
+            });
+            if !path_matches_parent {
+                return false;
+            }
+            let depth = saved["depth"]
+                .as_str()
+                .and_then(|depth| depth.parse::<i32>().ok());
+            if depth != Some(segment.depth) {
+                return false;
+            }
+            let name = if saved["name"].is_null() {
+                None
+            } else {
+                SnapshotString::from_json_value(&saved["name"])
+            };
+            if name.as_ref() != segment.name.as_ref() {
+                return false;
+            }
+            match segment.kind {
+                DisplayObjectPathKind::MovieClip => !saved["movie_clip"].is_null(),
+                DisplayObjectPathKind::Button => !saved["button_state"].is_null(),
+                DisplayObjectPathKind::Text => !saved["edit_text"].is_null(),
+                _ => false,
+            }
+        });
+        let Some(saved) = saved else {
+            return false;
+        };
+        parent_path = saved["path"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|index| index.as_u64().and_then(|index| u32::try_from(index).ok()))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        if segment_index == 0 && !parent_path.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Check AVM2 MovieClip descendants against serialized child records before
 /// restore mutates the Player's domain or display state.
 fn detached_archive_path_is_consistent(
@@ -1512,6 +1586,9 @@ fn detached_archive_path_is_consistent(
         "ruffle.avm2.text_line_stage_object.v1" => Some("text_line"),
         "ruffle.avm2.loader_stage_object.v1" => Some("loader_display"),
         "ruffle.avm2.character_stage_object.v1" => root.payload["display_kind"].as_str(),
+        "avm1.button.v1" | "avm1.edit_text.v1" => {
+            return avm1_detached_path_is_consistent(path, root);
+        }
         _ => return true,
     };
     if !root_kind.is_some_and(|kind| display_kind_matches_archive_name(path.segments[0].kind, kind))

@@ -15647,6 +15647,13 @@ mod player_state_tests {
             PlayerStateArchive::from_json(&serde_json::to_vec(&missing_drag_root_json).unwrap())
                 .is_err()
         );
+        let mut mismatched_drag_path_json = archive_json.clone();
+        mismatched_drag_path_json["drag_object"]["target"]["segments"][0]["depth"] =
+            serde_json::json!(i32::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&mismatched_drag_path_json).unwrap())
+                .is_err()
+        );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
 

@@ -75,10 +75,10 @@ and AVM2 display objects. Schema 55 also preserves detached-root transforms and
 visibility, which standalone AVM2 StageObject nodes do not otherwise carry.
 Schema 56 graph-roots detached mouse hover and button-press targets for AVM1 and
 AVM2 objects, preserving shared target identity and detached-root state.
-Archive validation checks detached AVM2 MovieClip child paths against the saved
-child records before bootstrap, so a stale target path is rejected before
-runtime mutation. Other failures discovered after graph reconstruction still
-need a transactional rollback boundary.
+Archive validation checks detached AVM2 MovieClip child paths and detached
+AVM1 Button/EditText tree paths against saved records before bootstrap, so a
+stale target path is rejected before runtime mutation. Other failures discovered
+after graph reconstruction still need a transactional rollback boundary.
 The host popup is recreated by the Desktop UI; detached callback targets and
 unsupported callback graphs fail closed. AVM1 `loadSound()` external
 sources/streaming, timeline substreams, looped or enveloped sounds remain
