@@ -1,15 +1,15 @@
 ## Next Step
 
-Implement AVM1 BevelFilter archive support as schema 87 with a full-runtime
-cold-restore regression. Then continue the remaining gradient, convolution,
-displacement, and display-wrapper audit, keeping renderer/media/host activity
-fail-closed. Schemas 81-86 cover external Sound, StyleSheet rules, BlurFilter,
-ColorMatrixFilter, GlowFilter, and DropShadowFilter; schemas 83-86 are listed in
-`docs/PLAYER_STATE_SERIALIZATION.md`.
+Implement AVM1 GradientBevelFilter/GradientGlowFilter archive support as schema
+88 with a full-runtime cold-restore regression. Then continue the remaining
+convolution, displacement, and display-wrapper audit, keeping renderer/media/
+host activity fail-closed. Schemas 81-87 cover external Sound, StyleSheet rules,
+BlurFilter, ColorMatrixFilter, GlowFilter, DropShadowFilter, and BevelFilter;
+schemas 83-87 are listed in `docs/PLAYER_STATE_SERIALIZATION.md`.
 
-After DropShadowFilter, the full core runtime suite passed 238 tests and the
-broad `tests` suite passed 4559 (382 ignored). The single AVM1 filter fixture
-passed too. The clean scalar-free Release rebuild completed previously in
+After BevelFilter, the core runtime suite passed 239 tests and the broad
+`tests` suite passed 4559 (382 ignored); `avm1/filters_values` passed as well.
+The clean scalar-free Release rebuild completed previously in
 `NativeSwfRunner/build/` with `CMAKE_BUILD_TYPE=Release`, diagnostics off, and
 timing off; do not run fixture tests against that build. Before closure, verify
 runtime and dual-engine fixtures and rebuild Release after the final changes.

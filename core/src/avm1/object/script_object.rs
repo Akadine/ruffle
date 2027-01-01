@@ -1,7 +1,7 @@
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
-use crate::avm1::globals::bevel_filter::{BevelFilter, BevelFilterRestoreState};
+use crate::avm1::globals::bevel_filter::{BevelFilter, BevelFilterRestoreState, BevelFilterType};
 use crate::avm1::globals::blur_filter::BlurFilter;
 use crate::avm1::globals::color_matrix_filter::ColorMatrixFilter;
 use crate::avm1::globals::color_transform::ColorTransformObject;
@@ -815,6 +815,55 @@ impl<'gc> Object<'gc> {
                         "blur_y_bits": blur_y_bits,
                         "strength": strength,
                         "hide_object": hide_object,
+                    }),
+                )
+            }
+            NativeObject::BevelFilter(filter) => {
+                let (
+                    distance_bits,
+                    angle_bits,
+                    highlight,
+                    highlight_alpha,
+                    shadow,
+                    shadow_alpha,
+                    quality,
+                    knockout,
+                    blur_x_bits,
+                    blur_y_bits,
+                    strength,
+                    type_,
+                ) = filter.snapshot_archive_state();
+                if !f64::from_bits(distance_bits).is_finite()
+                    || !f64::from_bits(angle_bits).is_finite()
+                    || !f64::from_bits(blur_x_bits).is_finite()
+                    || !f64::from_bits(blur_y_bits).is_finite()
+                    || !(0..=15).contains(&quality)
+                    || strength > 0xFF00
+                {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "bevel_filter",
+                    true,
+                    None,
+                    json!({
+                        "distance_bits": distance_bits,
+                        "angle_bits": angle_bits,
+                        "highlight": highlight,
+                        "highlight_alpha": highlight_alpha,
+                        "shadow": shadow,
+                        "shadow_alpha": shadow_alpha,
+                        "quality": quality,
+                        "knockout": knockout,
+                        "blur_x_bits": blur_x_bits,
+                        "blur_y_bits": blur_y_bits,
+                        "strength": strength,
+                        "type": match type_ {
+                            BevelFilterType::Inner => 0,
+                            BevelFilterType::Outer => 1,
+                            BevelFilterType::Full => 2,
+                        },
                     }),
                 )
             }
@@ -2581,6 +2630,63 @@ fn drop_shadow_filter_state_from_json(
         ))
 }
 
+fn bevel_filter_state_from_json(
+    value: &serde_json::Value,
+) -> Option<(
+    u64,
+    u64,
+    u32,
+    u8,
+    u32,
+    u8,
+    i32,
+    bool,
+    u64,
+    u64,
+    u16,
+    BevelFilterType,
+)> {
+    let distance_bits = value.get("distance_bits")?.as_u64()?;
+    let angle_bits = value.get("angle_bits")?.as_u64()?;
+    let highlight = u32::try_from(value.get("highlight")?.as_u64()?).ok()?;
+    let highlight_alpha = u8::try_from(value.get("highlight_alpha")?.as_u64()?).ok()?;
+    let shadow = u32::try_from(value.get("shadow")?.as_u64()?).ok()?;
+    let shadow_alpha = u8::try_from(value.get("shadow_alpha")?.as_u64()?).ok()?;
+    let quality = i32::try_from(value.get("quality")?.as_i64()?).ok()?;
+    let knockout = value.get("knockout")?.as_bool()?;
+    let blur_x_bits = value.get("blur_x_bits")?.as_u64()?;
+    let blur_y_bits = value.get("blur_y_bits")?.as_u64()?;
+    let strength = u16::try_from(value.get("strength")?.as_u64()?).ok()?;
+    let type_ = match value.get("type")?.as_u64()? {
+        0 => BevelFilterType::Inner,
+        1 => BevelFilterType::Outer,
+        2 => BevelFilterType::Full,
+        _ => return None,
+    };
+    (f64::from_bits(distance_bits).is_finite()
+        && f64::from_bits(angle_bits).is_finite()
+        && highlight <= 0xFF_FFFF
+        && shadow <= 0xFF_FFFF
+        && (0..=15).contains(&quality)
+        && f64::from_bits(blur_x_bits).is_finite()
+        && f64::from_bits(blur_y_bits).is_finite()
+        && strength <= 0xFF00)
+        .then_some((
+            distance_bits,
+            angle_bits,
+            highlight,
+            highlight_alpha,
+            shadow,
+            shadow_alpha,
+            quality,
+            knockout,
+            blur_x_bits,
+            blur_y_bits,
+            strength,
+            type_,
+        ))
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2651,6 +2757,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             Some("drop_shadow_filter")
                 if drop_shadow_filter_state_from_json(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("bevel_filter")
+                if bevel_filter_state_from_json(&payload["native_value"]).is_some() =>
             {
                 NativeObject::None
             }
@@ -2945,6 +3056,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
                 ),
             )),
+            Some("bevel_filter") => Some(NativeObject::BevelFilter(BevelFilter::from_snapshot_archive_state(
+                mc,
+                bevel_filter_state_from_json(&record.payload["native_value"])
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            ))),
             Some("xml") => {
                 let id_map_id =
                     snapshot_node_id_from_json(&record.payload["native_value"]["id_map"])?;

@@ -211,6 +211,8 @@ Schema 85 archives AVM1 GlowFilter color, alpha, quality, flags, blur axes, and
 fixed-point strength, preserving finite blur-axis bit patterns exactly.
 Schema 86 archives AVM1 DropShadowFilter distance, angle, and blur-axis bit
 patterns alongside color, flags, strength, and hide-object state.
+Schema 87 archives AVM1 BevelFilter distance, angle, blur axes, highlight and
+shadow colors and alpha, strength, quality, knockout, and bevel type.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
