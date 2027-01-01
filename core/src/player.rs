@@ -18870,6 +18870,125 @@ mod player_state_tests {
     }
 
     #[test]
+    fn full_runtime_archive_cold_restores_avm1_stylesheet_native_rules() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "f".repeat(64);
+        let selector = crate::string::WString::from_utf8("p");
+        let second_selector = crate::string::WString::from_utf8("h1");
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let mut format = crate::html::TextFormat::empty();
+            format.font = Some(crate::string::WString::from_utf8("Archive Sans"));
+            format.size = Some(17.5);
+            format.color = Some(swf::Color {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+                a: 0x78,
+            });
+            format.bold = Some(true);
+            format.italic = Some(false);
+            format.left_margin = Some(-0.0);
+            let style_sheet =
+                crate::avm1::globals::style_sheet::StyleSheetObject::new(context.gc_context);
+            style_sheet.set_style(selector.clone(), format.clone());
+            style_sheet.set_style(second_selector.clone(), format);
+            let style_sheet_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            style_sheet_object.set_native(
+                context.gc_context,
+                crate::avm1::NativeObject::StyleSheet(style_sheet),
+            );
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "archiveStyleSheet"),
+                    crate::avm1::Value::Object(style_sheet_object),
+                    crate::avm1::Attribute::empty(),
+                );
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let style_sheet_node = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["native"] == "style_sheet")
+            .expect("archive should preserve AVM1 StyleSheet native rules");
+        let styles = style_sheet_node.payload["native_value"]["styles"]
+            .as_array()
+            .unwrap();
+        assert_eq!(styles.len(), 2);
+        assert_eq!(styles[0]["selector"]["units"], serde_json::json!([104, 49]));
+        assert_eq!(styles[1]["selector"]["units"], serde_json::json!([112]));
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_matches = restored.mutate_with_update_context(|context| {
+            let Some(crate::avm1::Value::Object(object)) = context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "archiveStyleSheet",
+                ))
+            else {
+                return false;
+            };
+            let crate::avm1::NativeObject::StyleSheet(style_sheet) = object.native() else {
+                return false;
+            };
+            let Some(format) = style_sheet.style_sheet().get_style(selector.as_wstr()) else {
+                return false;
+            };
+            let second_style_exists = style_sheet
+                .style_sheet()
+                .get_style(second_selector.as_wstr())
+                .is_some();
+            format.font.as_deref() == Some(ruffle_wstr::WStr::from_units(b"Archive Sans"))
+                && second_style_exists
+                && format.size.map(f64::to_bits) == Some(17.5f64.to_bits())
+                && format.color
+                    == Some(swf::Color {
+                        r: 0x12,
+                        g: 0x34,
+                        b: 0x56,
+                        a: 0x78,
+                    })
+                && format.bold == Some(true)
+                && format.italic == Some(false)
+                && format.left_margin.map(f64::to_bits) == Some((-0.0f64).to_bits())
+        });
+        assert!(restored_matches);
+    }
+
+    #[test]
     fn full_runtime_archive_cold_restores_avm2_shared_object_registry() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");

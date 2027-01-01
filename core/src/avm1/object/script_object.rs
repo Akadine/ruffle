@@ -20,6 +20,7 @@ use crate::avm1::globals::local_connection::{LocalConnection, LocalConnectionRes
 use crate::avm1::globals::netconnection::{NetConnection, NetConnectionRestoreState};
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
+use crate::avm1::globals::style_sheet::StyleSheetObject;
 use crate::avm1::globals::text_snapshot::TextSnapshotObject;
 use crate::avm1::globals::transform::TransformObject;
 use crate::avm1::globals::xml::{Xml, XmlRestoreBackup, XmlStatus};
@@ -720,6 +721,37 @@ impl<'gc> Object<'gc> {
                 None,
                 TextFormatSnapshot::from_format(&format.borrow()).to_json_value(),
             ),
+            NativeObject::StyleSheet(style_sheet) => {
+                let mut styles = style_sheet
+                    .style_sheet()
+                    .snapshot_state()
+                    .into_iter()
+                    .map(|(selector, format)| {
+                        (
+                            SnapshotString::from_wstr(selector.as_wstr()),
+                            TextFormatSnapshot::from_format(&format),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                styles.sort_by(|left, right| {
+                    left.0
+                        .wide
+                        .cmp(&right.0.wide)
+                        .then_with(|| left.0.units.cmp(&right.0.units))
+                });
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "style_sheet",
+                    true,
+                    None,
+                    json!({
+                        "styles": styles.into_iter().map(|(selector, format)| json!({
+                            "selector": selector.to_json_value(),
+                            "format": format.to_json_value(),
+                        })).collect::<Vec<_>>(),
+                    }),
+                )
+            }
             NativeObject::SharedObject(shared_object) => (
                 OBJECT_SNAPSHOT_TYPE_TAG,
                 "shared_object",
@@ -2350,6 +2382,23 @@ fn text_snapshot_chunks_from_json(
         .collect()
 }
 
+fn style_sheet_styles_from_json(
+    value: &serde_json::Value,
+) -> Option<FnvHashMap<WString, TextFormat>> {
+    let styles = value.get("styles")?.as_array()?;
+    let style_count = styles.len();
+    let styles = styles
+        .iter()
+        .map(|style| {
+            Some((
+                SnapshotString::from_json_value(style.get("selector")?)?.to_wstring()?,
+                TextFormatSnapshot::from_json_value(style.get("format")?)?.to_format()?,
+            ))
+        })
+        .collect::<Option<FnvHashMap<_, _>>>()?;
+    (styles.len() == style_count).then_some(styles)
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2395,6 +2444,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             Some("text_format")
                 if TextFormatSnapshot::from_json_value(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("style_sheet")
+                if style_sheet_styles_from_json(&payload["native_value"]).is_some() =>
             {
                 NativeObject::None
             }
@@ -2646,6 +2700,15 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     .and_then(|snapshot| snapshot.to_format())
                     .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
                 Some(NativeObject::TextFormat(Gc::new(mc, RefCell::new(format))))
+            }
+            Some("style_sheet") => {
+                let styles = style_sheet_styles_from_json(&record.payload["native_value"])
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let style_sheet = StyleSheetObject::new(mc);
+                for (selector, format) in styles {
+                    style_sheet.set_style(selector, format);
+                }
+                Some(NativeObject::StyleSheet(style_sheet))
             }
             Some("xml") => {
                 let id_map_id =
