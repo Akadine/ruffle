@@ -5,13 +5,10 @@ wrappers, distinguishing portable values from renderer/media/host activity that
 must remain fail-closed. Schemas 81-85 cover completed external Sound,
 StyleSheet rules, BlurFilter, ColorMatrixFilter, and GlowFilter. Add the next
 bounded full-runtime cold-restore regression. The broad `tests` run reported
-4555 passed and four audio failures. `avm2/soundchannel_position` now matches a
-refreshed Ruffle baseline for the already-intended completed-position behavior,
-and `avm2/soundchannel_soundtransform` passes after SoundChannel retains its
-local transform when the audio instance ends. Still investigate
-`avm2/soundchannel_soundcomplete` (the silence channel does not dispatch its
-completion event, even with 30 ticks) and `from_gnash/misc-swfc.all/sound` (one
-script check runs instead of two). Then rerun the broad suite; do not update
-expected traces without confirming the intended runtime behavior.
-Before closing the goal, rerun runtime and dual-engine fixtures, verify the
-scalars-off Release build in `NativeSwfRunner/build/`, finalize docs, and commit.
+four audio failures. Their focused fixtures now pass: completed SoundChannel
+positions have an updated Ruffle baseline, SoundChannel retains its transform
+after playback ends, and the sound-completion and Gnash fixtures now use the
+test audio backend (with enough ticks for completion). The full fixture suite
+is running; if it passes, rerun the runtime suite and dual-engine fixtures,
+verify the scalars-off Release build in `NativeSwfRunner/build/`, finalize docs,
+and commit before closing the goal.
