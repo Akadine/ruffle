@@ -19629,6 +19629,131 @@ mod player_state_tests {
     }
 
     #[test]
+    fn full_runtime_archive_cold_restores_avm1_convolution_filter_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "f".repeat(64);
+        let state = crate::avm1::globals::convolution_filter::ConvolutionFilterArchiveState {
+            matrix_x: 3,
+            matrix_y: 2,
+            matrix_bits: vec![
+                1.25f32.to_bits(),
+                (-0.0f32).to_bits(),
+                0x7fc0_1234,
+                0.5f32.to_bits(),
+                (-2.75f32).to_bits(),
+                f32::INFINITY.to_bits(),
+            ],
+            divisor_bits: 0x7fc0_4567,
+            bias_bits: f32::NEG_INFINITY.to_bits(),
+            preserve_alpha: false,
+            clamp: false,
+            color: 0xa1_b2_c3,
+            alpha: 0x6d,
+        };
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let filter = crate::avm1::globals::convolution_filter::ConvolutionFilter::from_snapshot_archive_state(
+                context.gc_context,
+                state.clone(),
+            );
+            let filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            filter_object.set_native(
+                context.gc_context,
+                crate::avm1::NativeObject::ConvolutionFilter(filter),
+            );
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "archiveConvolutionFilter"),
+                    crate::avm1::Value::Object(filter_object),
+                    crate::avm1::Attribute::empty(),
+                );
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let filter_node = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["native"] == "convolution_filter")
+            .expect("archive should preserve AVM1 ConvolutionFilter state");
+        assert_eq!(
+            filter_node.payload["native_value"]["matrix_x"],
+            state.matrix_x
+        );
+        assert_eq!(
+            filter_node.payload["native_value"]["matrix_y"],
+            state.matrix_y
+        );
+        assert_eq!(
+            filter_node.payload["native_value"]["matrix_bits"],
+            serde_json::json!(&state.matrix_bits)
+        );
+        assert_eq!(
+            filter_node.payload["native_value"]["divisor_bits"],
+            state.divisor_bits
+        );
+        assert_eq!(
+            filter_node.payload["native_value"]["bias_bits"],
+            state.bias_bits
+        );
+        assert_eq!(
+            filter_node.payload["native_value"]["preserve_alpha"],
+            state.preserve_alpha
+        );
+        assert_eq!(filter_node.payload["native_value"]["clamp"], state.clamp);
+        assert_eq!(filter_node.payload["native_value"]["color"], state.color);
+        assert_eq!(filter_node.payload["native_value"]["alpha"], state.alpha);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_state = restored.mutate_with_update_context(|context| {
+            let Some(crate::avm1::Value::Object(object)) = context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "archiveConvolutionFilter",
+                ))
+            else {
+                return None;
+            };
+            let crate::avm1::NativeObject::ConvolutionFilter(filter) = object.native() else {
+                return None;
+            };
+            Some(filter.snapshot_archive_state())
+        });
+        assert_eq!(restored_state, Some(state));
+    }
+
+    #[test]
     fn full_runtime_archive_cold_restores_avm2_shared_object_registry() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");

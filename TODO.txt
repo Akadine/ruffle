@@ -1,15 +1,15 @@
 ## Next Step
 
-Implement AVM1 ConvolutionFilter archive support as schema 89 with a full-runtime
-cold-restore regression. Then continue the remaining displacement and display-
-wrapper audit, keeping renderer/media/host activity fail-closed. Schemas 81-88
-cover external Sound, StyleSheet rules, BlurFilter, ColorMatrixFilter, GlowFilter,
-DropShadowFilter, BevelFilter, and both gradient filters; schemas 83-88 are
-listed in `docs/PLAYER_STATE_SERIALIZATION.md`.
+Audit AVM1 DisplacementMapFilter archive support as schema 90, including its
+BitmapData graph reference and renderer-owned state, with a full-runtime
+cold-restore regression. Then continue the remaining display-wrapper audit,
+keeping renderer/media/host activity fail-closed. Schemas 81-89 cover external
+Sound, StyleSheet rules, BlurFilter, ColorMatrixFilter, GlowFilter,
+DropShadowFilter, BevelFilter, both gradient filters, and ConvolutionFilter;
+schemas 83-89 are listed in `docs/PLAYER_STATE_SERIALIZATION.md`.
 
-After the gradient filter change, the core runtime suite passed 240 tests and
-the broad `tests` suite passed 4559 (382 ignored); `avm1/filters_values` passed
-as well.
+After ConvolutionFilter, the core runtime suite passed 241 tests and
+the broad `tests` suite passed 4559 (382 ignored); `avm1/filters_values` passed.
 The clean scalar-free Release rebuild completed previously in
 `NativeSwfRunner/build/` with `CMAKE_BUILD_TYPE=Release`, diagnostics off, and
 timing off; do not run fixture tests against that build. Before closure, verify

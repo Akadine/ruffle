@@ -5,7 +5,9 @@ use crate::avm1::globals::bevel_filter::{BevelFilter, BevelFilterRestoreState, B
 use crate::avm1::globals::blur_filter::BlurFilter;
 use crate::avm1::globals::color_matrix_filter::ColorMatrixFilter;
 use crate::avm1::globals::color_transform::ColorTransformObject;
-use crate::avm1::globals::convolution_filter::{ConvolutionFilter, ConvolutionFilterRestoreState};
+use crate::avm1::globals::convolution_filter::{
+    ConvolutionFilter, ConvolutionFilterArchiveState, ConvolutionFilterRestoreState,
+};
 use crate::avm1::globals::date::Date;
 use crate::avm1::globals::displacement_map_filter::{
     DisplacementMapFilter, DisplacementMapFilterRestoreState,
@@ -909,6 +911,34 @@ impl<'gc> Object<'gc> {
                             BevelFilterType::Full => 2,
                         },
                         "knockout": state.knockout,
+                    }),
+                )
+            }
+            NativeObject::ConvolutionFilter(filter) => {
+                let state = filter.snapshot_archive_state();
+                if state.matrix_x > 15
+                    || state.matrix_y > 15
+                    || usize::from(state.matrix_x) * usize::from(state.matrix_y)
+                        != state.matrix_bits.len()
+                    || state.color > 0xFF_FFFF
+                {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "convolution_filter",
+                    true,
+                    None,
+                    json!({
+                        "matrix_x": state.matrix_x,
+                        "matrix_y": state.matrix_y,
+                        "matrix_bits": state.matrix_bits,
+                        "divisor_bits": state.divisor_bits,
+                        "bias_bits": state.bias_bits,
+                        "preserve_alpha": state.preserve_alpha,
+                        "clamp": state.clamp,
+                        "color": state.color,
+                        "alpha": state.alpha,
                     }),
                 )
             }
@@ -2780,6 +2810,40 @@ fn gradient_filter_state_from_json(
         })
 }
 
+fn convolution_filter_state_from_json(
+    value: &serde_json::Value,
+) -> Option<ConvolutionFilterArchiveState> {
+    let matrix_x = u8::try_from(value.get("matrix_x")?.as_u64()?).ok()?;
+    let matrix_y = u8::try_from(value.get("matrix_y")?.as_u64()?).ok()?;
+    let matrix_bits = value
+        .get("matrix_bits")?
+        .as_array()?
+        .iter()
+        .map(|value| u32::try_from(value.as_u64()?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let divisor_bits = u32::try_from(value.get("divisor_bits")?.as_u64()?).ok()?;
+    let bias_bits = u32::try_from(value.get("bias_bits")?.as_u64()?).ok()?;
+    let preserve_alpha = value.get("preserve_alpha")?.as_bool()?;
+    let clamp = value.get("clamp")?.as_bool()?;
+    let color = u32::try_from(value.get("color")?.as_u64()?).ok()?;
+    let alpha = u8::try_from(value.get("alpha")?.as_u64()?).ok()?;
+    (matrix_x <= 15
+        && matrix_y <= 15
+        && usize::from(matrix_x) * usize::from(matrix_y) == matrix_bits.len()
+        && color <= 0xFF_FFFF)
+        .then_some(ConvolutionFilterArchiveState {
+            matrix_x,
+            matrix_y,
+            matrix_bits,
+            divisor_bits,
+            bias_bits,
+            preserve_alpha,
+            clamp,
+            color,
+            alpha,
+        })
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2860,6 +2924,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             Some("gradient_bevel_filter" | "gradient_glow_filter")
                 if gradient_filter_state_from_json(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("convolution_filter")
+                if convolution_filter_state_from_json(&payload["native_value"]).is_some() =>
             {
                 NativeObject::None
             }
@@ -3170,6 +3239,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 GradientFilter::from_snapshot_archive_state(
                     mc,
                     gradient_filter_state_from_json(&record.payload["native_value"])
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+            )),
+            Some("convolution_filter") => Some(NativeObject::ConvolutionFilter(
+                ConvolutionFilter::from_snapshot_archive_state(
+                    mc,
+                    convolution_filter_state_from_json(&record.payload["native_value"])
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
                 ),
             )),

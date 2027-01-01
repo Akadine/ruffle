@@ -215,6 +215,8 @@ Schema 87 archives AVM1 BevelFilter distance, angle, blur axes, highlight and
 shadow colors and alpha, strength, quality, knockout, and bevel type.
 Schema 88 archives AVM1 GradientBevelFilter and GradientGlowFilter state,
 including exact numeric fields, filter type, and each color/alpha/ratio stop.
+Schema 89 archives AVM1 ConvolutionFilter dimensions, exact matrix/divisor/bias
+float bits, alpha/clamp flags, and default color.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
