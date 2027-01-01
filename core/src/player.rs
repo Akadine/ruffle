@@ -16015,6 +16015,72 @@ mod player_state_tests {
     }
 
     #[test]
+    fn runtime_restore_backups_reinstate_avm2_local_connection_and_queue() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm2/array_holes/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        while !player.preload(&mut ExecutionLimit::none()) {}
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+
+        let local_connection_restored = player.mutate_with_update_context(|context| {
+            let domain = context.avm2.playerglobals_domain();
+            let class = crate::avm2::player_state::resolve_fte_playerglobal_class(
+                context,
+                "LocalConnection",
+            )
+            .expect("LocalConnection class should resolve without initialization");
+            let mut activation = crate::avm2::Activation::from_domain(context, domain);
+            let local_connection = crate::avm2::object::LocalConnectionObject::from_snapshot_shell(
+                activation.gc(),
+                class,
+            );
+            let name = crate::string::AvmString::new_utf8(activation.gc(), "_rollback-avm2");
+            assert!(local_connection.connect(&mut activation, name));
+            let domain_name = crate::local_connection::LocalConnections::get_domain(
+                activation.context.root_swf.url(),
+            );
+            activation.context.local_connections.send(
+                &domain_name,
+                (activation.domain(), local_connection),
+                name,
+                crate::string::AvmString::new_utf8(activation.gc(), "dispatch"),
+                vec![flash_lso::types::Value::Number(17.0)],
+            );
+
+            let runtime_backup = RuntimeStateRestoreBackup::capture(activation.context);
+            *activation.context.local_connections = crate::local_connection::LocalConnections::empty();
+            assert!(!activation.context.local_connections.has_runtime_state());
+            runtime_backup.restore(activation.context);
+
+            let registrations = activation
+                .context
+                .local_connections
+                .avm2_registration_states();
+            let messages = activation.context.local_connections.queued_message_states();
+            local_connection.is_connected()
+                && registrations.is_some_and(|registrations| registrations.len() == 1)
+                && matches!(
+                    messages.as_slice(),
+                    [crate::local_connection::QueuedMessageArchiveState::Message {
+                        source: crate::local_connection::LocalConnectionKind::Avm2(_, source),
+                        arguments,
+                        ..
+                    }] if source.is_connected()
+                        && matches!(arguments.as_slice(), [flash_lso::types::Value::Number(value)] if *value == 17.0)
+                )
+        });
+
+        assert!(local_connection_restored);
+    }
+
+    #[test]
     fn runtime_restore_backups_reinstate_avm1_net_stream_decoder_and_manager() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/array_holes/test.swf");
