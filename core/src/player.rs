@@ -19801,6 +19801,30 @@ mod player_state_tests {
                 Value::String(AvmString::new_utf8(mc, "shared")),
                 Attribute::empty(),
             );
+            let cached_child_nodes = Object::new_with_native(
+                &strings,
+                None::<Value<'_>>,
+                crate::avm1::NativeObject::Array(()),
+            );
+            cached_child_nodes.set_snapshot_property(
+                mc,
+                AvmString::new_utf8(mc, "0"),
+                Value::Object(child_object),
+                Attribute::empty(),
+            );
+            cached_child_nodes.set_snapshot_property(
+                mc,
+                AvmString::new_utf8(mc, "1"),
+                Value::Object(next_child_object),
+                Attribute::empty(),
+            );
+            cached_child_nodes.set_snapshot_property(
+                mc,
+                AvmString::new_utf8(mc, "length"),
+                Value::Number(2.0),
+                Attribute::empty(),
+            );
+            child.set_snapshot_cached_child_nodes(cached_child_nodes, mc);
             ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, document)
         });
         let swf_hash = "b".repeat(64);
@@ -19823,6 +19847,9 @@ mod player_state_tests {
                 return false;
             };
             let Some(next_child) = xml.root().get_child_by_index(1) else {
+                return false;
+            };
+            let Some(cached_child_nodes) = child.snapshot_archive_state().3 else {
                 return false;
             };
             xml.root()
@@ -19848,6 +19875,15 @@ mod player_state_tests {
                 && matches!(
                     child.attributes().get_own_stored_property(AvmString::new_utf8(mc, "label")),
                     Some(Value::String(value)) if value.to_utf8_lossy() == "shared"
+                )
+                && matches!(
+                    cached_child_nodes.get_own_stored_property(AvmString::new_utf8(mc, "0")),
+                    Some(Value::Object(object)) if object.snapshot_identity()
+                        == child.snapshot_script_object().unwrap().snapshot_identity()
+                )
+                && matches!(
+                    cached_child_nodes.native(),
+                    crate::avm1::NativeObject::Array(_)
                 )
         });
         assert!(xml_graph_restored);

@@ -278,6 +278,11 @@ impl<'gc> XmlNode<'gc> {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_snapshot_cached_child_nodes(self, cached: Object<'gc>, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.0), XmlNodeData, cached_child_nodes).set(Some(cached));
+    }
+
     pub(crate) fn restore_archive_links(
         self,
         mc: &Mutation<'gc>,
