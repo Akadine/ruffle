@@ -19262,6 +19262,114 @@ mod player_state_tests {
     }
 
     #[test]
+    fn full_runtime_archive_cold_restores_avm1_drop_shadow_filter_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "c".repeat(64);
+        let state = (
+            (-12.75f64).to_bits(),
+            1.125f64.to_bits(),
+            0x12_34_56,
+            0x7f,
+            5,
+            true,
+            true,
+            9.5f64.to_bits(),
+            17.25f64.to_bits(),
+            0x1234,
+            true,
+        );
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let filter =
+                crate::avm1::globals::drop_shadow_filter::DropShadowFilter::from_snapshot_archive_state(
+                    context.gc_context,
+                    state,
+                );
+            let filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            filter_object.set_native(
+                context.gc_context,
+                crate::avm1::NativeObject::DropShadowFilter(filter),
+            );
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "archiveDropShadowFilter"),
+                    crate::avm1::Value::Object(filter_object),
+                    crate::avm1::Attribute::empty(),
+                );
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let filter_node = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["native"] == "drop_shadow_filter")
+            .expect("archive should preserve AVM1 DropShadowFilter state");
+        assert_eq!(
+            filter_node.payload["native_value"]["distance_bits"],
+            state.0
+        );
+        assert_eq!(filter_node.payload["native_value"]["angle_bits"], state.1);
+        assert_eq!(filter_node.payload["native_value"]["color"], state.2);
+        assert_eq!(filter_node.payload["native_value"]["alpha"], state.3);
+        assert_eq!(filter_node.payload["native_value"]["quality"], state.4);
+        assert_eq!(filter_node.payload["native_value"]["inner"], state.5);
+        assert_eq!(filter_node.payload["native_value"]["knockout"], state.6);
+        assert_eq!(filter_node.payload["native_value"]["blur_x_bits"], state.7);
+        assert_eq!(filter_node.payload["native_value"]["blur_y_bits"], state.8);
+        assert_eq!(filter_node.payload["native_value"]["strength"], state.9);
+        assert_eq!(filter_node.payload["native_value"]["hide_object"], state.10);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_state = restored.mutate_with_update_context(|context| {
+            let Some(crate::avm1::Value::Object(object)) = context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "archiveDropShadowFilter",
+                ))
+            else {
+                return None;
+            };
+            let crate::avm1::NativeObject::DropShadowFilter(filter) = object.native() else {
+                return None;
+            };
+            Some(filter.snapshot_archive_state())
+        });
+        assert_eq!(restored_state, Some(state));
+    }
+
+    #[test]
     fn full_runtime_archive_cold_restores_avm2_shared_object_registry() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");
