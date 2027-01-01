@@ -131,8 +131,10 @@ restore test covers an AVM2 Video wrapper reconnecting to the identity-shared
 NetStream and receiving the replayed frame. Transaction rollback restores the
 prior NetStream cursor and visible bitmap, then reconstructs the prior decoder
 history before the next frame is consumed; replaced decoder registrations are
-released. `ExternalVideoBackend` opts in only for software-proxied codecs, not
-opaque or asynchronous H.264. A full-runtime late-failure regression starts
+released. `ExternalVideoBackend` opts in for software-proxied codecs and for
+H.264 when its synchronous OpenH264 decoder is configured. WebCodecs H.264,
+opaque/asynchronous H.264, and H.264 without a loaded OpenH264 decoder remain
+fail-closed. A full-runtime late-failure regression starts
 with a decoded NetStream attached to an AVM2 Video and verifies the original
 display and wrapper identity, manager root, and still-usable backend decoder
 handle survive the failed restore without leaked registrations.

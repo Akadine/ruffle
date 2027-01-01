@@ -104,13 +104,28 @@ impl ExternalVideoBackend {
     }
 }
 
+fn supports_stream_checkpoints(
+    codec: VideoCodec,
+    openh264_available: bool,
+    software: &SoftwareVideoBackend,
+) -> bool {
+    // WebCodecs H.264 is asynchronous; only a configured OpenH264 decoder can
+    // be rebuilt and replayed synchronously with the archived frame history.
+    if codec == VideoCodec::H264 {
+        return openh264_available;
+    }
+    software.supports_stream_checkpoints(codec)
+}
+
 // NOTE: The stream handles coming in through this API must not be
 // conflated with the ones stored in `streams` as `Proxied`.
 impl VideoBackend for ExternalVideoBackend {
     fn supports_stream_checkpoints(&self, codec: VideoCodec) -> bool {
-        // Only software-proxied codecs can promise deterministic replay.
-        // External H.264 decoders may be asynchronous or opaque.
-        self.software.supports_stream_checkpoints(codec)
+        #[cfg(feature = "openh264")]
+        let openh264_available = self.openh264_codec.is_some();
+        #[cfg(not(feature = "openh264"))]
+        let openh264_available = false;
+        supports_stream_checkpoints(codec, openh264_available, &self.software)
     }
 
     fn unregister_video_stream(&mut self, stream: VideoStreamHandle) {
@@ -240,6 +255,21 @@ mod tests {
         ] {
             assert!(!backend.supports_stream_checkpoints(codec), "{codec:?}");
         }
+    }
+
+    #[test]
+    fn external_backend_checkpoints_h264_only_with_synchronous_openh264() {
+        let software = SoftwareVideoBackend::new();
+        assert!(supports_stream_checkpoints(
+            VideoCodec::H264,
+            true,
+            &software
+        ));
+        assert!(!supports_stream_checkpoints(
+            VideoCodec::H264,
+            false,
+            &software
+        ));
     }
 }
 
