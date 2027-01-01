@@ -5,10 +5,10 @@ wrappers, distinguishing portable values from renderer/media/host activity that
 must remain fail-closed. Schemas 81-85 cover completed external Sound,
 StyleSheet rules, BlurFilter, ColorMatrixFilter, and GlowFilter. Add the next
 bounded full-runtime cold-restore regression. The broad `tests` run reported
-four audio failures. Their focused fixtures now pass: completed SoundChannel
-positions have an updated Ruffle baseline, SoundChannel retains its transform
-after playback ends, and the sound-completion and Gnash fixtures now use the
-test audio backend (with enough ticks for completion). The full fixture suite
-is running; if it passes, rerun the runtime suite and dual-engine fixtures,
-verify the scalars-off Release build in `NativeSwfRunner/build/`, finalize docs,
-and commit before closing the goal.
+no audio failures: the full conformance suite passed 4559 tests (382 ignored).
+The former failures were fixed by updating the completed-position baseline,
+retaining SoundChannel transforms after playback ends, and enabling the test
+audio backend for the sound-completion and Gnash fixtures. The clean Release
+rebuild with diagnostics disabled is running in `NativeSwfRunner/build/`. After
+it completes, continue the AVM1 wrapper/display audit and verify runtime and
+dual-engine fixtures before considering closure.
