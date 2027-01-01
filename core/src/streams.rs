@@ -262,6 +262,15 @@ pub struct NetStreamSource {
 
     /// The currently playing sound stream
     sound_instance: Cell<Option<SoundInstanceHandle>>,
+
+    /// Latest backend cursor sampled during a stream tick.
+    audio_position_ms: Cell<Option<f64>>,
+
+    /// Deferred audio cursor to resume after cold restore.
+    restore_audio_position_ms: Cell<Option<f64>>,
+
+    /// Whether the current backend supports portable substream resume.
+    audio_checkpoint_supported: Cell<bool>,
 }
 
 #[derive(Clone, Debug, Collect)]
@@ -313,6 +322,9 @@ pub(crate) struct NetStreamArchiveState {
     offset: usize,
     preload_offset: usize,
     flv_header: Option<FlvHeaderSnapshot>,
+    stream_time_bits: u64,
+    playing: bool,
+    audio_stream: Option<NetStreamAudioSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -320,6 +332,20 @@ struct FlvHeaderSnapshot {
     version: u8,
     type_flags: u8,
     data_offset: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NetStreamAudioSnapshot {
+    chunks: Vec<(usize, usize)>,
+    compression: u8,
+    sample_rate: u16,
+    is_stereo: bool,
+    is_16_bit: bool,
+    wrapping: u8,
+    num_samples_per_block: u16,
+    latency_seek: i16,
+    extra_data: Option<Vec<u8>>,
+    position_ms_bits: u64,
 }
 
 impl NetStreamArchiveState {
@@ -334,6 +360,20 @@ impl NetStreamArchiveState {
                 "version": header.version,
                 "type_flags": header.type_flags,
                 "data_offset": header.data_offset,
+            })),
+            "stream_time_bits": self.stream_time_bits,
+            "playing": self.playing,
+            "audio_stream": self.audio_stream.as_ref().map(|audio| serde_json::json!({
+                "chunks": audio.chunks,
+                "compression": audio.compression,
+                "sample_rate": audio.sample_rate,
+                "is_stereo": audio.is_stereo,
+                "is_16_bit": audio.is_16_bit,
+                "wrapping": audio.wrapping,
+                "num_samples_per_block": audio.num_samples_per_block,
+                "latency_seek": audio.latency_seek,
+                "extra_data": audio.extra_data,
+                "position_ms_bits": audio.position_ms_bits,
             })),
         })
     }
@@ -371,6 +411,102 @@ impl NetStreamArchiveState {
                     .and_then(|value| u32::try_from(value).ok())?,
             })
         };
+        let stream_time_bits = match value.get("stream_time_bits") {
+            None => 0,
+            Some(value) => value.as_u64()?,
+        };
+        let playing = match value.get("playing") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        };
+        let audio_stream = if value["audio_stream"].is_null() {
+            None
+        } else {
+            let audio = &value["audio_stream"];
+            let chunks = audio["chunks"]
+                .as_array()?
+                .iter()
+                .map(|chunk| {
+                    let chunk = chunk.as_array()?;
+                    if chunk.len() != 2 {
+                        return None;
+                    }
+                    Some((
+                        chunk[0].as_u64().and_then(|v| usize::try_from(v).ok())?,
+                        chunk[1].as_u64().and_then(|v| usize::try_from(v).ok())?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let extra_data = if audio["extra_data"].is_null() {
+                None
+            } else {
+                Some(
+                    audio["extra_data"]
+                        .as_array()?
+                        .iter()
+                        .map(|byte| byte.as_u64().and_then(|v| u8::try_from(v).ok()))
+                        .collect::<Option<Vec<_>>>()?,
+                )
+            };
+            let audio_snapshot = NetStreamAudioSnapshot {
+                chunks,
+                compression: audio["compression"]
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())?,
+                sample_rate: audio["sample_rate"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())?,
+                is_stereo: audio["is_stereo"].as_bool()?,
+                is_16_bit: audio["is_16_bit"].as_bool()?,
+                wrapping: audio["wrapping"]
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())?,
+                num_samples_per_block: audio["num_samples_per_block"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())?,
+                latency_seek: audio["latency_seek"]
+                    .as_i64()
+                    .and_then(|v| i16::try_from(v).ok())?,
+                extra_data,
+                position_ms_bits: audio["position_ms_bits"].as_u64()?,
+            };
+            let position_ms = f64::from_bits(audio_snapshot.position_ms_bits);
+            if AudioCompression::from_u8(audio_snapshot.compression).is_none()
+                || audio_snapshot.sample_rate == 0
+                || audio_snapshot.wrapping > 1
+                || !position_ms.is_finite()
+                || position_ms < 0.0
+                || position_ms * 48.0 > f64::from(u32::MAX)
+            {
+                return None;
+            }
+            Some(audio_snapshot)
+        };
+        if offset > buffer.len()
+            || preload_offset > offset
+            || !f64::from_bits(stream_time_bits).is_finite()
+            || f64::from_bits(stream_time_bits) < 0.0
+            || flv_header.as_ref().is_some_and(|header| {
+                usize::try_from(header.data_offset).map_or(true, |header_offset| {
+                    header_offset > offset || header_offset > buffer.len()
+                })
+            })
+            || audio_stream.as_ref().is_some_and(|audio| {
+                audio.chunks.is_empty()
+                    || audio
+                        .chunks
+                        .windows(2)
+                        .any(|chunks| chunks[0].1 > chunks[1].0)
+                    || audio
+                        .chunks
+                        .iter()
+                        .any(|(start, end)| start > end || *end > buffer.len())
+                    || flv_header.is_none()
+                    || !playing
+            })
+        {
+            return None;
+        }
         Some(Self {
             buffer,
             expected_length,
@@ -378,6 +514,9 @@ impl NetStreamArchiveState {
             offset,
             preload_offset,
             flv_header,
+            stream_time_bits,
+            playing,
+            audio_stream,
         })
     }
 }
@@ -394,6 +533,9 @@ impl Default for NetStreamSource {
             queued_seek_time: Cell::new(None),
             audio_stream: RefCell::new(None),
             sound_instance: Cell::new(None),
+            audio_position_ms: Cell::new(None),
+            restore_audio_position_ms: Cell::new(None),
+            audio_checkpoint_supported: Cell::new(false),
         }
     }
 }
@@ -408,29 +550,23 @@ impl<'gc> NetStream<'gc> {
                 header,
                 video_stream: None,
                 frame_id: 0,
-            }) if usize::try_from(header.data_offset).ok() == Some(source.offset.get())
-                && source.preload_offset.get() == source.offset.get() =>
-            {
-                Some(FlvHeaderSnapshot {
-                    version: header.version,
-                    type_flags: header.type_flags.bits(),
-                    data_offset: header.data_offset,
-                })
-            }
+            }) => Some(FlvHeaderSnapshot {
+                version: header.version,
+                type_flags: header.type_flags.bits(),
+                data_offset: header.data_offset,
+            }),
             _ => return None,
         };
         if source.offset.get() > source.buffer.borrow().as_slice().data().len()
             || source.preload_offset.get() > source.offset.get()
             || (flv_header.is_none()
                 && (source.offset.get() != 0 || source.preload_offset.get() != 0))
-            || source.stream_time.get() != 0.0
+            || !source.stream_time.get().is_finite()
+            || source.stream_time.get() < 0.0
             || source.queued_seek_time.get().is_some()
-            || source.audio_stream.borrow().is_some()
-            || source.sound_instance.get().is_some()
             || self.0.last_decoded_bitmap.borrow().is_some()
             || self.0.url.borrow().is_some()
             || self.0.attached_to.get().is_some()
-            || self.0.playing.get()
             || self.0.avm2_client.get().is_some_and(|client| {
                 !matches!(self.0.avm_object.get(), Some(NetStreamKind::Avm2(object))
                     if Avm2Object::ptr_eq(client, object.into()))
@@ -438,6 +574,46 @@ impl<'gc> NetStream<'gc> {
         {
             return None;
         }
+        let audio_stream = match source.audio_stream.borrow().as_ref() {
+            None if source.sound_instance.get().is_none() => None,
+            Some((substream, stream_info))
+                if self.0.playing.get()
+                    && (source.sound_instance.get().is_some()
+                        || source.restore_audio_position_ms.get().is_some())
+                    && source.audio_checkpoint_supported.get() =>
+            {
+                let position_ms = source
+                    .audio_position_ms
+                    .get()
+                    .or(source.restore_audio_position_ms.get())?;
+                if !position_ms.is_finite() || position_ms < 0.0 {
+                    return None;
+                }
+                let chunks = substream
+                    .iter_chunks()
+                    .map(|chunk| (chunk.start(), chunk.end()))
+                    .collect::<Vec<_>>();
+                if chunks.is_empty() {
+                    return None;
+                }
+                Some(NetStreamAudioSnapshot {
+                    chunks,
+                    compression: stream_info.stream_format.compression as u8,
+                    sample_rate: stream_info.stream_format.sample_rate,
+                    is_stereo: stream_info.stream_format.is_stereo,
+                    is_16_bit: stream_info.stream_format.is_16_bit,
+                    wrapping: match stream_info.wrapping {
+                        SoundStreamWrapping::Swf => 0,
+                        SoundStreamWrapping::Unwrapped => 1,
+                    },
+                    num_samples_per_block: stream_info.num_samples_per_block,
+                    latency_seek: stream_info.latency_seek,
+                    extra_data: stream_info.extra_data.as_ref().map(|data| data.to_vec()),
+                    position_ms_bits: position_ms.to_bits(),
+                })
+            }
+            _ => return None,
+        };
         Some(NetStreamArchiveState {
             buffer: source.buffer.borrow().as_slice().data().to_vec(),
             expected_length: source.expected_length.get(),
@@ -445,6 +621,9 @@ impl<'gc> NetStream<'gc> {
             offset: source.offset.get(),
             preload_offset: source.preload_offset.get(),
             flv_header,
+            stream_time_bits: source.stream_time.get().to_bits(),
+            playing: self.0.playing.get(),
+            audio_stream,
         })
     }
 
@@ -454,8 +633,39 @@ impl<'gc> NetStream<'gc> {
         gc_context: &Mutation<'gc>,
         state: NetStreamArchiveState,
     ) {
+        let buffer = Buffer::from(state.buffer);
+        let restored_audio_position_ms = state
+            .audio_stream
+            .as_ref()
+            .map(|audio| f64::from_bits(audio.position_ms_bits));
+        let audio_stream = state.audio_stream.map(|audio| {
+            let mut substream = Substream::new(buffer.clone());
+            for (start, end) in audio.chunks {
+                substream
+                    .append(buffer.get(start..end).expect("validated audio chunk range"))
+                    .expect("audio substream chunk belongs to its source buffer");
+            }
+            let stream_info = SoundStreamInfo {
+                wrapping: match audio.wrapping {
+                    0 => SoundStreamWrapping::Swf,
+                    1 => SoundStreamWrapping::Unwrapped,
+                    _ => unreachable!("validated sound stream wrapping"),
+                },
+                stream_format: SoundFormat {
+                    compression: AudioCompression::from_u8(audio.compression)
+                        .expect("validated sound compression"),
+                    sample_rate: audio.sample_rate,
+                    is_stereo: audio.is_stereo,
+                    is_16_bit: audio.is_16_bit,
+                },
+                num_samples_per_block: audio.num_samples_per_block,
+                latency_seek: audio.latency_seek,
+                extra_data: audio.extra_data.map(Vec::into_boxed_slice),
+            };
+            (substream, stream_info)
+        });
         let source = NetStreamSource {
-            buffer: RefCell::new(Buffer::from(state.buffer)),
+            buffer: RefCell::new(buffer),
             offset: Cell::new(state.offset),
             expected_length: Cell::new(state.expected_length),
             preload_offset: Cell::new(state.preload_offset),
@@ -468,16 +678,20 @@ impl<'gc> NetStream<'gc> {
                 video_stream: None,
                 frame_id: 0,
             })),
-            stream_time: Cell::new(0.0),
+            stream_time: Cell::new(f64::from_bits(state.stream_time_bits)),
             queued_seek_time: Cell::new(None),
-            audio_stream: RefCell::new(None),
+            audio_stream: RefCell::new(audio_stream),
             sound_instance: Cell::new(None),
+            audio_position_ms: Cell::new(restored_audio_position_ms),
+            restore_audio_position_ms: Cell::new(restored_audio_position_ms),
+            audio_checkpoint_supported: Cell::new(restored_audio_position_ms.is_some()),
         };
         unlock!(Gc::write(gc_context, self.0), NetStreamData, source)
             .set(Gc::new(gc_context, source));
         self.0
             .buffer_time
             .set(f64::from_bits(state.buffer_time_bits));
+        self.0.playing.set(state.playing);
     }
 
     pub(crate) fn cold_archive_root(self) -> Option<NetStreamArchiveRoot<'gc>> {
@@ -1042,9 +1256,13 @@ impl<'gc> NetStream<'gc> {
     /// audio data has been streamed.
     fn cleanup_sound_stream(self, context: &mut UpdateContext<'gc>) {
         let source = self.source();
+        if source.restore_audio_position_ms.get().is_some() {
+            return;
+        }
         if !Self::sound_currently_playing(context, source.sound_instance.get()) {
             source.audio_stream.replace(None);
             source.sound_instance.set(None);
+            source.audio_position_ms.set(None);
         }
     }
 
@@ -1059,7 +1277,19 @@ impl<'gc> NetStream<'gc> {
         if !Self::sound_currently_playing(context, source.sound_instance.get())
             && let Some((substream, sound_stream_head)) = &mut *source.audio_stream.borrow_mut()
         {
-            let sound_instance = if let Some(mc) = self.0.attached_to.get() {
+            let restore_position = source.restore_audio_position_ms.get();
+            let sound_instance = if let Some(position_ms) = restore_position {
+                if !context.audio.supports_substream_checkpoints()
+                    || self.0.attached_to.get().is_some()
+                {
+                    return Err(DecodeError::CheckpointUnsupported.into());
+                }
+                context.audio.start_substream_at_position(
+                    substream.clone(),
+                    sound_stream_head,
+                    position_ms,
+                )?
+            } else if let Some(mc) = self.0.attached_to.get() {
                 context.audio_manager.start_substream(
                     context.audio,
                     substream.clone(),
@@ -1072,6 +1302,16 @@ impl<'gc> NetStream<'gc> {
                     .start_substream(substream.clone(), sound_stream_head)?
             };
             source.sound_instance.set(Some(sound_instance));
+            source.restore_audio_position_ms.set(None);
+            source
+                .audio_checkpoint_supported
+                .set(context.audio.supports_substream_checkpoints());
+            source.audio_position_ms.set(
+                context
+                    .audio
+                    .get_sound_position(sound_instance)
+                    .or(restore_position),
+            );
         }
 
         Ok(())
@@ -1422,6 +1662,14 @@ impl<'gc> NetStream<'gc> {
     /// `dt` is the elapsed time since the last tick.
     pub fn tick(self, context: &mut UpdateContext<'gc>, dt: FloatDuration) {
         let source = self.source();
+        source
+            .audio_checkpoint_supported
+            .set(context.audio.supports_substream_checkpoints());
+        if let Some(sound_instance) = source.sound_instance.get() {
+            source
+                .audio_position_ms
+                .set(context.audio.get_sound_position(sound_instance));
+        }
         let seek_offset = source.queued_seek_time.take();
         if let Some(offset) = seek_offset {
             self.execute_seek(context, offset);

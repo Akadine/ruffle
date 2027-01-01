@@ -118,12 +118,14 @@ Schema 60 adds structural AVM1 display-tree links to graph-backed AVM2 Video
 StageObjects, so attached Video instances can be recreated in a cold Player
 while preserving the AVM2 wrapper and pre-decode NetStream identity/manager
 state. Schema 61 also preserves an already-parsed FLV header and its source
-cursor before any media tag is consumed. FLV frame/audio-tag parsing and
-consumed audio/video decoder state, embedded SWF video streams, and external
-media remain fail-closed.
+cursor before any media tag is consumed. Schema 62 preserves active FLV audio
+substream chunk ranges, format, and decoder position for NetStreams when the
+audio backend can replay compressed substreams. Unsupported audio backends,
+decoded video frames, embedded SWF video streams, and external media remain
+fail-closed.
 
-Decoded/consumed `StreamManager` NetStreams, active timeline audio streams,
-queued or AVM2 LocalConnections, active NetConnections, sockets, and host
+Decoded video/embedded media, active timeline audio streams, queued or AVM2
+LocalConnections, active NetConnections, sockets, and host
 ExternalInterface callbacks/providers fail closed at capture; these roots are
 never silently dropped. AVM1/AVM2 NetStream source buffers can be saved before
 decoder consumption, and AVM1 LocalConnection listener roots/handles restore

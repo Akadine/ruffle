@@ -689,6 +689,35 @@ impl AudioMixer {
         Ok(handle)
     }
 
+    /// Starts a decoded substream at its saved wall-clock decoder position.
+    pub fn start_substream_at_position(
+        &mut self,
+        stream_data: Substream,
+        stream_info: &SoundStreamInfo,
+        position_ms: f64,
+    ) -> Result<SoundInstanceHandle, DecodeError> {
+        if !position_ms.is_finite() || position_ms < 0.0 {
+            return Err(DecodeError::CheckpointUnsupported);
+        }
+        let mut stream = self.make_stream_from_buffer_substream(stream_info, stream_data)?;
+        let frames = position_ms * f64::from(self.output_sample_rate) / 1000.0;
+        if !frames.is_finite() || frames > f64::from(u32::MAX) {
+            return Err(DecodeError::CheckpointUnsupported);
+        }
+        for _ in 0..frames.round() as u32 {
+            if stream.is_exhausted() {
+                return Err(DecodeError::CheckpointUnsupported);
+            }
+            stream.next();
+        }
+
+        let mut sound_instances = self
+            .sound_instances
+            .lock()
+            .expect("Cannot be called reentrant");
+        Ok(sound_instances.insert(SoundInstance::new_stream(stream)))
+    }
+
     /// Stops a playing sound instance.
     pub fn stop_sound(&mut self, sound: SoundInstanceHandle) {
         let mut sound_instances = self
@@ -1203,6 +1232,22 @@ macro_rules! impl_audio_mixer_backend {
             stream_info: &SoundStreamInfo,
         ) -> Result<SoundInstanceHandle, DecodeError> {
             self.$mixer.start_substream(stream_data, stream_info)
+        }
+
+        #[inline]
+        fn supports_substream_checkpoints(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        fn start_substream_at_position(
+            &mut self,
+            stream_data: ruffle_core::backend::audio::Substream,
+            stream_info: &SoundStreamInfo,
+            position_ms: f64,
+        ) -> Result<SoundInstanceHandle, DecodeError> {
+            self.$mixer
+                .start_substream_at_position(stream_data, stream_info, position_ms)
         }
 
         #[inline]

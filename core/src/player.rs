@@ -4142,6 +4142,19 @@ impl Player {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         archive.validate_swf(swf_sha256)?;
+        let has_net_stream_audio_checkpoint = archive.nodes.iter().any(|node| {
+            (node.payload["kind"] == "net_stream"
+                && node.payload["stream_state"]["audio_stream"].is_object())
+                || (node.payload["native"] == "net_stream"
+                    && node.payload["native_value"]["audio_stream"].is_object())
+        });
+        if has_net_stream_audio_checkpoint
+            && !self.mutate_with_update_context(|context| {
+                context.audio.supports_substream_checkpoints()
+            })
+        {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         if archive
             .audio_manager
             .as_ref()
@@ -17462,6 +17475,10 @@ mod player_state_tests {
         });
 
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(
+            archive.version,
+            crate::player_state::PLAYER_STATE_ARCHIVE_VERSION
+        );
         assert_eq!(archive.active_net_stream_roots.len(), 1);
         assert_eq!(source.save_state_block_reason(), None);
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
@@ -17601,6 +17618,194 @@ mod player_state_tests {
         assert_eq!(target.save_state_block_reason(), None);
         let restored_archive = target.snapshot_runtime_archive(&swf_hash).unwrap();
         assert_eq!(restored_archive.active_net_stream_roots.len(), 1);
+    }
+
+    #[cfg(all(feature = "serde", feature = "audio"))]
+    #[test]
+    fn full_runtime_archive_cold_restores_attached_avm2_net_stream_audio_cursor() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "a".repeat(64);
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_audio(CheckpointAudioBackend::default())
+                .with_autoplay(false)
+                .build()
+        };
+        let make_flv = || {
+            let mut bytes = vec![0x46, 0x4c, 0x56, 1, 1, 0, 0, 0, 9];
+            bytes.extend_from_slice(&0_u32.to_le_bytes());
+            let mut audio_payload = vec![0x0e]; // 44.1 kHz, 16-bit mono PCM
+            for sample in 0..44_100_i32 {
+                audio_payload.extend_from_slice(&(sample as i16).to_le_bytes());
+            }
+            let tag_size = audio_payload.len() as u32;
+            bytes.push(8);
+            bytes.extend_from_slice(&[
+                (tag_size >> 16) as u8,
+                (tag_size >> 8) as u8,
+                tag_size as u8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            bytes.extend_from_slice(&audio_payload);
+            bytes.extend_from_slice(&(11_u32 + tag_size).to_le_bytes());
+            bytes
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            assert!(context.audio.supports_substream_checkpoints());
+            let mut activation = Avm2Activation::from_nothing(context);
+            let package = activation
+                .strings()
+                .intern_static(ruffle_wstr::WStr::from_units(b"flash.net"));
+            let class_name = activation
+                .strings()
+                .intern_static(ruffle_wstr::WStr::from_units(b"NetStream"));
+            let namespace = crate::avm2::Namespace::package(
+                package,
+                crate::avm2::api_version::ApiVersion::VM_INTERNAL,
+                activation.strings(),
+            );
+            let class = activation
+                .context
+                .avm2
+                .playerglobals_domain()
+                .get_defined_value(
+                    &mut activation,
+                    crate::avm2::QName::new(namespace, class_name),
+                )
+                .unwrap()
+                .as_object()
+                .and_then(crate::avm2::Object::as_class_object)
+                .expect("playerglobal NetStream class");
+            let object =
+                crate::avm2::object::NetStreamObject::from_snapshot_shell(activation.gc(), class);
+            let net_stream = object.netstream();
+            let mut bytes = make_flv();
+            net_stream.set_expected_length(bytes.len() + 1);
+            net_stream.load_buffer(activation.context, &mut bytes);
+            net_stream.resume(activation.context);
+            net_stream.tick(activation.context, FloatDuration::from_millis(100.0));
+            activation.context.audio.tick();
+            net_stream.tick(activation.context, FloatDuration::ZERO);
+            assert!(net_stream.cold_archive_state().is_some());
+
+            let root = activation.context.stage.root_clip().expect("root clip");
+            let video =
+                crate::display_object::Video::new(activation.gc(), root.movie(), 192, 108, None);
+            let video_object = crate::avm2::object::StageObject::for_display_object(
+                activation.gc(),
+                video.into(),
+                activation.context.avm2.classes().video,
+            );
+            video.restore_avm2_stage_object(video_object, activation.gc());
+            video.attach_netstream(activation.context, net_stream);
+            video.set_depth(1002);
+            video.set_name(
+                activation.gc(),
+                AvmString::new_utf8(activation.gc(), "audioVideo"),
+            );
+            video.set_parent(activation.context, Some(root.into()));
+            root.as_movie_clip()
+                .expect("root is a MovieClip")
+                .replace_at_depth(activation.context, video.into(), 1002);
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(
+            archive.version,
+            crate::player_state::PLAYER_STATE_ARCHIVE_VERSION
+        );
+        assert_eq!(archive.active_net_stream_roots.len(), 1);
+        let saved_audio_position = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["kind"] == "net_stream")
+            .and_then(|node| {
+                node.payload["stream_state"]["audio_stream"]["position_ms_bits"].as_u64()
+            })
+            .map(f64::from_bits)
+            .expect("archive stores the active audio decoder cursor");
+        assert!(saved_audio_position > 0.0);
+        let mut malformed_audio_cursor = serde_json::to_value(&archive).unwrap();
+        let net_stream_node = malformed_audio_cursor["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| node["payload"]["kind"] == "net_stream")
+            .unwrap();
+        net_stream_node["payload"]["stream_state"]["audio_stream"]["chunks"][0][1] =
+            serde_json::json!(u64::MAX);
+        assert!(
+            PlayerStateArchive::from_json(&serde_json::to_vec(&malformed_audio_cursor).unwrap())
+                .is_err()
+        );
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let unsupported_player = PlayerBuilder::new()
+            .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+            .with_autoplay(false)
+            .build();
+        let mut unsupported = unsupported_player.lock().unwrap();
+        while !unsupported.preload(&mut ExecutionLimit::none()) {}
+        assert!(
+            unsupported
+                .restore_runtime_archive(&archive, &swf_hash)
+                .is_err()
+        );
+        assert_eq!(unsupported.save_state_block_reason(), None);
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.set_is_playing(true);
+        target.run_frame();
+        target.set_is_playing(false);
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        let restored_audio_position = target.mutate_with_update_context(|context| {
+            let Some(root) = context.stage.root_clip() else {
+                return Err("root");
+            };
+            let Some(video) = root.as_movie_clip().and_then(|root| {
+                root.iter_render_list()
+                    .find_map(|display| display.as_video())
+            }) else {
+                return Err("video");
+            };
+            let Some((_, _, Some(stream))) = video.snapshot_archive_state() else {
+                return Err("video stream state");
+            };
+            stream.tick(context, FloatDuration::ZERO);
+            let Some(state) = stream.cold_archive_state() else {
+                return Err("restored NetStream state");
+            };
+            let state = state.to_json_value();
+            state["audio_stream"]["position_ms_bits"]
+                .as_u64()
+                .map(f64::from_bits)
+                .ok_or("audio cursor")
+        });
+        let restored_audio_position =
+            restored_audio_position.unwrap_or_else(|failure| panic!("restore failed at {failure}"));
+        assert!(
+            (restored_audio_position - saved_audio_position).abs() < 1.0,
+            "saved={saved_audio_position}, restored={restored_audio_position}"
+        );
+        assert_eq!(target.save_state_block_reason(), None);
     }
 
     #[test]

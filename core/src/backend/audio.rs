@@ -197,6 +197,27 @@ pub trait AudioBackend: Any {
         stream_info: &SoundStreamInfo,
     ) -> Result<SoundInstanceHandle, DecodeError>;
 
+    /// Whether this backend can cold-resume a decoded substream at a sample
+    /// position by rebuilding its decoder from the archived compressed data.
+    fn supports_substream_checkpoints(&self) -> bool {
+        false
+    }
+
+    /// Starts a substream after consuming decoded output up to its saved
+    /// position. Backends without portable decoder replay only support zero.
+    fn start_substream_at_position(
+        &mut self,
+        stream_data: Substream,
+        stream_info: &SoundStreamInfo,
+        position_ms: f64,
+    ) -> Result<SoundInstanceHandle, DecodeError> {
+        if position_ms == 0.0 {
+            self.start_substream(stream_data, stream_info)
+        } else {
+            Err(DecodeError::CheckpointUnsupported)
+        }
+    }
+
     /// Stops a playing sound instance.
     /// No-op if the sound is not playing.
     fn stop_sound(&mut self, sound: SoundInstanceHandle);
@@ -1421,6 +1442,44 @@ mod tests {
                     &stream_info,
                     2000.0,
                 )
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn substream_checkpoint_restarts_at_saved_decoder_position() {
+        let sample_rate = 5512_u16;
+        let mut samples = Vec::with_capacity(usize::from(sample_rate) * 2);
+        for index in 0..sample_rate {
+            samples.extend_from_slice(&(index as i16).to_le_bytes());
+        }
+        let buffer = ruffle_common::buffer::Buffer::from(samples);
+        let mut substream = Substream::new(buffer.clone());
+        substream
+            .append(buffer.get(0..buffer.len()).unwrap())
+            .unwrap();
+        let stream_info = SoundStreamInfo {
+            wrapping: SoundStreamWrapping::Unwrapped,
+            stream_format: swf::SoundFormat {
+                compression: swf::AudioCompression::Uncompressed,
+                sample_rate,
+                is_stereo: false,
+                is_16_bit: true,
+            },
+            num_samples_per_block: 0,
+            latency_seek: 0,
+            extra_data: None,
+        };
+        let mut mixer = AudioMixer::new(2, u32::from(sample_rate));
+        let handle = mixer
+            .start_substream_at_position(substream.clone(), &stream_info, 100.0)
+            .unwrap();
+        let position = mixer.get_sound_position(handle).unwrap();
+        assert!((100.0..=101.0).contains(&position), "position={position}");
+        assert!(
+            mixer
+                .start_substream_at_position(substream, &stream_info, 2000.0)
                 .is_err()
         );
     }
