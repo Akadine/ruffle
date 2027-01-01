@@ -157,6 +157,9 @@ been instantiated remain fail-closed rather than being silently reconstructed
 with a different script-object identity.
 Schema 70 preserves parent and sibling links when an XMLNode wrapper is itself
 the saved root, including cyclic references back to its owning XML document.
+Schema 71 archives disconnected AVM1 XMLSocket wrapper timeouts and pending
+read-buffer bytes. XMLSocket objects retaining host transport handles remain
+fail-closed because those handles cannot be rebound safely.
 
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host

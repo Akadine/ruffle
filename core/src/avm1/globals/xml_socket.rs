@@ -49,6 +49,21 @@ impl<'gc> XmlSocket<'gc> {
         *self.0.read_buffer.borrow_mut() = state.0.read_buffer.into_inner();
     }
 
+    pub(crate) fn cold_archive_state(self) -> Option<(u32, Vec<u8>)> {
+        if self.handle().is_some() {
+            return None;
+        }
+        Some((
+            self.timeout(),
+            self.0.read_buffer.borrow().iter().copied().collect(),
+        ))
+    }
+
+    pub(crate) fn restore_cold_archive_state(self, timeout: u32, read_buffer: Vec<u8>) {
+        self.set_timeout(timeout);
+        *self.0.read_buffer.borrow_mut() = read_buffer.into_iter().collect();
+    }
+
     pub fn handle(self) -> Option<SocketHandle> {
         self.0.handle.get()
     }

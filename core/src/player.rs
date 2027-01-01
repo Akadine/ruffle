@@ -19967,6 +19967,42 @@ mod player_state_tests {
     }
 
     #[test]
+    fn avm1_xml_socket_archive_cold_restores_disconnected_transport_state() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let socket = player.enter_arena_mut(|mc, root, _| {
+            let object = Object::new_without_proto(mc);
+            let socket = crate::avm1::globals::xml_socket::XmlSocket::new(mc);
+            socket.set_timeout(4750);
+            socket.read_buffer().extend([b'<', b'x', b'/', b'>']);
+            object.set_native(mc, crate::avm1::NativeObject::XmlSocket(socket));
+            ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, object)
+        });
+        let swf_hash = "d".repeat(64);
+        let archive = player
+            .snapshot_avm1_object_archive(&socket, &swf_hash)
+            .expect("disconnected XMLSocket wrapper should be archivable");
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let restored_player = PlayerBuilder::new().build();
+        let mut restored_player = restored_player.lock().unwrap();
+        let handles = restored_player
+            .restore_avm1_object_archive(&archive, &swf_hash)
+            .expect("disconnected XMLSocket wrapper should cold-restore");
+        let restored_socket = restored_player.enter_arena(|_, root, _| {
+            let object = handles[0].fetch_from_root_set(&root.dynamic_root);
+            match object.native() {
+                crate::avm1::NativeObject::XmlSocket(socket) => Some((
+                    socket.handle(),
+                    socket.timeout(),
+                    socket.read_buffer().iter().copied().collect::<Vec<_>>(),
+                )),
+                _ => None,
+            }
+        });
+        assert_eq!(restored_socket, Some((None, 4750, b"<x/>".to_vec())));
+    }
+
+    #[test]
     fn player_round_trips_rooted_avm1_object_subgraph() {
         let player = PlayerBuilder::new().build();
         let mut player = player.lock().unwrap();

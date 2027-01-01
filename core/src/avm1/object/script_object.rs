@@ -756,6 +756,18 @@ impl<'gc> Object<'gc> {
                     .map(|name| SnapshotString::from_wstr(name.as_wstr()).to_json_value())
                     .unwrap_or(serde_json::Value::Null),
             ),
+            NativeObject::XmlSocket(socket) => {
+                let (timeout, read_buffer) = socket
+                    .cold_archive_state()
+                    .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "xml_socket",
+                    true,
+                    None,
+                    json!({"timeout": timeout, "read_buffer": read_buffer}),
+                )
+            }
             NativeObject::NetStream(net_stream) => (
                 OBJECT_SNAPSHOT_TYPE_TAG,
                 "net_stream",
@@ -2395,6 +2407,20 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("xml_socket")
+                if payload["native_value"]["timeout"]
+                    .as_u64()
+                    .is_some_and(|value| u32::try_from(value).is_ok())
+                    && payload["native_value"]["read_buffer"]
+                        .as_array()
+                        .is_some_and(|buffer| {
+                            buffer.iter().all(|byte| {
+                                byte.as_u64().is_some_and(|byte| u8::try_from(byte).is_ok())
+                            })
+                        }) =>
+            {
+                NativeObject::None
+            }
             Some("net_stream")
                 if crate::streams::NetStreamArchiveState::from_json_value(
                     &payload["native_value"],
@@ -2704,6 +2730,27 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 let local_connection = LocalConnection::new(mc);
                 local_connection.restore_connection_name(name);
                 Some(NativeObject::LocalConnection(local_connection))
+            }
+            Some("xml_socket") => {
+                let timeout = u32::try_from(
+                    record.payload["native_value"]["timeout"]
+                        .as_u64()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                )
+                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                let read_buffer = record.payload["native_value"]["read_buffer"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|byte| {
+                        byte.as_u64()
+                            .and_then(|byte| u8::try_from(byte).ok())
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let socket = XmlSocket::new(mc);
+                socket.restore_cold_archive_state(timeout, read_buffer);
+                Some(NativeObject::XmlSocket(socket))
             }
             Some("net_stream") => {
                 let state = crate::streams::NetStreamArchiveState::from_json_value(
