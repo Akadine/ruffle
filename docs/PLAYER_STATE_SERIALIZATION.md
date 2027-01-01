@@ -195,7 +195,10 @@ active runtime roots are present. Completed one-off URL requests, URL buttons, a
 child SWFs do not permanently block saving. Pending or active Stage3D Context3D
 sessions also block saving: TextureObject uploads (including `ATFTextureData`
 uploaded through Flash APIs), GPU buffers/programs, and renderer-context state
-are not archived or recreated. AudioManager global
+are not archived or recreated. With the `jpegxr` feature enabled, TextureObject
+retains the latest raw ATF payload per texture side and clears it when that side
+is overwritten by a non-ATF upload; this upload data is not yet serialized or
+rehydrated by player archives. AudioManager global
 transform/buffer configuration and each DisplayObject's sound transform,
 scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.
 
