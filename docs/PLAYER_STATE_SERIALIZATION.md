@@ -198,6 +198,10 @@ fail-closed.
 Schema 81 preserves completed, non-streaming AVM1 `Sound.loadSound()` wrapper
 state and its registered source through the existing sound-source graph. In-flight
 and streaming external sounds remain fail-closed.
+Schema 82 preserves AVM1 StyleSheet native selector-to-TextFormat rules in
+stable selector order. Duplicate selectors and invalid selectors or format
+payloads fail validation; unsupported script-property graphs remain subject to
+the existing fail-closed rules.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
@@ -311,7 +315,7 @@ plain/simple HTML text, common flags, colors, dimensions, scroll offsets,
 selection, default TextFormat, ordered per-range formatting, SWF-defined and
 runtime-reassigned variable paths, and AVM2 StyleSheet rule state with graph identity. Restored
 variable-backed fields rebind after archived AVM1 properties are restored.
-AVM1/custom/dynamic StyleSheet objects, image spans, and dynamic Shape drawing remain fail-closed. FTE TextLines use a dedicated two-phase node codec; detached lines and connected block/sibling links are supported when the fallback display/text state remains within the supported subset. FontDescription, ElementFormat, TabStop and built-in Justifier identities are preserved through graph links. GraphicElement dimensions and optional DisplayObject links preserve shared StageObject references. ContentElement `eventMirror` links retain listener/callback state. Boxed AVM1 Boolean/Number/String wrappers, Date timestamps, ColorTransform bits, Transform MovieClipReference paths, captured TextSnapshot text, and TextFormat fields are lossless for finite numeric inputs. Custom TextJustifier subclasses, unsupported EventDispatcher callback/node shapes, unsupported GraphicElement targets, dynamic own-property state, and otherwise transformed FTE lines remain fail-closed. ContentElement event mirrors preserve ordered DispatchObject listeners and their callback graph edges.
+AVM1 StyleSheet native rules preserve selector-to-TextFormat state; unsupported dynamic StyleSheet property graphs, image spans, and dynamic Shape drawing remain fail-closed. FTE TextLines use a dedicated two-phase node codec; detached lines and connected block/sibling links are supported when the fallback display/text state remains within the supported subset. FontDescription, ElementFormat, TabStop and built-in Justifier identities are preserved through graph links. GraphicElement dimensions and optional DisplayObject links preserve shared StageObject references. ContentElement `eventMirror` links retain listener/callback state. Boxed AVM1 Boolean/Number/String wrappers, Date timestamps, ColorTransform bits, Transform MovieClipReference paths, captured TextSnapshot text, and TextFormat fields are lossless for finite numeric inputs. Custom TextJustifier subclasses, unsupported EventDispatcher callback/node shapes, unsupported GraphicElement targets, dynamic own-property state, and otherwise transformed FTE lines remain fail-closed. ContentElement event mirrors preserve ordered DispatchObject listeners and their callback graph edges.
 LoaderDisplay nodes also carry a structural path so stage-anchored Loader
 instances can be reattached before AVM1 display-tree
 rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name
@@ -319,8 +323,8 @@ rather than old-process display-object IDs.
 
 Missing script `ClassObject`s are rebuilt from their ABC definitions with
 traits/prototypes but without running class initializers; archived object and
-static properties are restored by the graph codec. AVM1/custom/dynamic
-StyleSheet objects, TextBlock-generated FTE TextLines, dynamic Shape drawings, and other unsupported
+static properties are restored by the graph codec. Unsupported custom/dynamic
+AVM1 StyleSheet property graphs, TextBlock-generated FTE TextLines, dynamic Shape drawings, and other unsupported
 display classes remain fail-closed. Known target-library display-character mismatches for MovieClip, Graphic, MorphShape, Text,
 EditText, Bitmap, and SimpleButton are rejected before domain/bootstrap mutation. When a referenced
 SWF definition is only present in the archive's LoadBytes movie table, the same character ID/type

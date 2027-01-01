@@ -1,8 +1,9 @@
 ## Next Step
 
-Audit the remaining AVM1-native save-state boundaries and close the next
-bounded gap with a cold-restore regression. Schema 81 now preserves completed,
-non-streaming AVM1 `Sound.loadSound()` wrapper state and registered source bytes;
-keep in-flight and streaming sound state fail-closed. Re-run runtime and
-dual-engine fixture verification, rebuild the scalars-off release in
-`NativeSwfRunner/build/`, finalize docs, and commit.
+Audit the remaining AVM1-native graph boundaries (including AVM1 Video and
+unsupported dynamic wrappers), distinguishing portable script-visible state
+from media or host activity that must remain fail-closed. Schema 81 preserves
+completed external Sound state; schema 82 preserves native StyleSheet rules.
+Choose the next bounded payload and add a full-runtime cold-restore regression.
+Before closing the goal, rerun runtime and dual-engine fixtures, verify the
+scalars-off Release build in `NativeSwfRunner/build/`, finalize docs, and commit.
