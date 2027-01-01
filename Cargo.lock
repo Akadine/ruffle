@@ -5169,6 +5169,7 @@ name = "ruffle_video_external"
 version = "0.8.0"
 dependencies = [
  "bzip2",
+ "flv-rs",
  "hex",
  "js-sys",
  "libloading",

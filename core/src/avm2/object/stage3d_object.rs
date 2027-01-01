@@ -50,6 +50,10 @@ impl<'gc> Stage3DObject<'gc> {
         }
     }
 
+    pub fn has_context3d_state(self) -> bool {
+        !matches!(self.0.context3d_status.get(), Context3DStatus::None)
+    }
+
     pub fn set_requesting_context3d(self, mc: &Mutation<'gc>, profile: Context3DProfile) {
         self.set_status(mc, Context3DStatus::Requested { profile });
     }

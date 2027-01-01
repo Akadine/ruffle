@@ -1689,13 +1689,70 @@ impl<'gc> NetStream<'gc> {
                         }
                     }
                     Err(e) => {
-                        tracing::error!("Decoding video frame {} failed: {}", frame_id, e);
-                        source.video_checkpoint_supported.set(false);
+                        if codec == VideoCodec::H264
+                            && matches!(e, ruffle_video::error::Error::DecoderNoOutputFrame)
+                            && context.video.supports_stream_checkpoints(codec)
+                        {
+                            if let Some(checkpoint) = source.video_checkpoint.borrow_mut().as_mut()
+                            {
+                                checkpoint.events.push(NetStreamVideoEventSnapshot::Frame {
+                                    codec: codec as u8,
+                                    frame_id,
+                                    data: data.to_vec(),
+                                });
+                            }
+                        } else {
+                            tracing::error!("Decoding video frame {} failed: {}", frame_id, e);
+                            source.video_checkpoint_supported.set(false);
+                        }
                     }
                 }
             }
             (_, _, FlvVideoPacket::CommandFrame(_command)) => {
                 tracing::warn!("Stub: FLV command frame processing")
+            }
+            (None, Some(VideoCodec::H264), FlvVideoPacket::AvcSequenceHeader(data)) => {
+                let video_handle = match context.video.register_video_stream(
+                    1,
+                    (8, 8),
+                    VideoCodec::H264,
+                    VideoDeblocking::UseVideoPacketValue,
+                ) {
+                    Ok(video_handle) => video_handle,
+                    Err(error) => {
+                        tracing::error!("Registering H.264 decoder failed: {error}");
+                        source.video_checkpoint_supported.set(false);
+                        return;
+                    }
+                };
+                self.record_video_checkpoint_registration(
+                    context,
+                    1,
+                    (8, 8),
+                    VideoCodec::H264,
+                    VideoDeblocking::UseVideoPacketValue,
+                );
+                if let Some(NetStreamType::Flv { video_stream, .. }) =
+                    &mut *source.stream_type.borrow_mut()
+                {
+                    *video_stream = Some(video_handle);
+                }
+                match context
+                    .video
+                    .configure_video_stream_decoder(video_handle, data)
+                {
+                    Ok(()) => {
+                        if let Some(checkpoint) = source.video_checkpoint.borrow_mut().as_mut() {
+                            checkpoint
+                                .events
+                                .push(NetStreamVideoEventSnapshot::Configuration(data.to_vec()));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!("Configuring H.264 decoder failed: {error}");
+                        source.video_checkpoint_supported.set(false);
+                    }
+                }
             }
             (Some(video_handle), _, FlvVideoPacket::AvcSequenceHeader(data)) => {
                 match context
@@ -1749,8 +1806,22 @@ impl<'gc> NetStream<'gc> {
                         }
                     }
                     Err(e) => {
-                        tracing::error!("Decoding video frame {} failed: {}", frame_id, e);
-                        source.video_checkpoint_supported.set(false);
+                        if codec == VideoCodec::H264
+                            && matches!(e, ruffle_video::error::Error::DecoderNoOutputFrame)
+                            && context.video.supports_stream_checkpoints(codec)
+                        {
+                            if let Some(checkpoint) = source.video_checkpoint.borrow_mut().as_mut()
+                            {
+                                checkpoint.events.push(NetStreamVideoEventSnapshot::Frame {
+                                    codec: codec as u8,
+                                    frame_id,
+                                    data: data.to_vec(),
+                                });
+                            }
+                        } else {
+                            tracing::error!("Decoding video frame {} failed: {}", frame_id, e);
+                            source.video_checkpoint_supported.set(false);
+                        }
                     }
                 }
             }
@@ -1842,7 +1913,7 @@ impl<'gc> NetStream<'gc> {
                                 frame_id: *frame_id,
                             },
                         )?;
-                        last_decoded_bitmap = Some(context.video.decode_video_stream_frame(
+                        match context.video.decode_video_stream_frame(
                             stream,
                             EncodedFrame {
                                 codec,
@@ -1850,7 +1921,12 @@ impl<'gc> NetStream<'gc> {
                                 frame_id: *frame_id,
                             },
                             context.renderer,
-                        )?);
+                        ) {
+                            Ok(bitmap) => last_decoded_bitmap = Some(bitmap),
+                            Err(ruffle_video::error::Error::DecoderNoOutputFrame)
+                                if codec == VideoCodec::H264 => {}
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
             }

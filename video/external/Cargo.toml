@@ -43,6 +43,9 @@ features = [
     "VideoDecoderConfig", "VideoDecoderInit", "VideoFrame", "VideoPixelFormat",
 ]
 
+[dev-dependencies]
+flv-rs = { path = "../../flv" }
+
 [features]
 openh264 = ["libloading", "reqwest", "hex", "bzip2", "tempfile", "sha2"]
 webcodecs = ["web-sys", "js-sys", "wasm-bindgen", "tracing-subscriber", "tracing-wasm"]

@@ -134,7 +134,11 @@ history before the next frame is consumed; replaced decoder registrations are
 released. `ExternalVideoBackend` opts in for software-proxied codecs and for
 H.264 when its synchronous OpenH264 decoder is configured. WebCodecs H.264,
 opaque/asynchronous H.264, and H.264 without a loaded OpenH264 decoder remain
-fail-closed. A full-runtime late-failure regression starts
+fail-closed. H.264 AVC sequence headers initialize a missing FLV NetStream
+decoder, and consumed packets that produce no output are included in checkpoint
+history so replay preserves decoder state without replacing the visible frame.
+Both the Player archive path and a configured OpenH264 FLV replay test cover
+this no-output case. A full-runtime late-failure regression starts
 with a decoded NetStream attached to an AVM2 Video and verifies the original
 display and wrapper identity, manager root, and still-usable backend decoder
 handle survive the failed restore without leaked registrations.
@@ -165,8 +169,9 @@ fail-closed because those handles cannot be rebound safely.
 Schema 72 archives AVM1 FileReference metadata, Date object edges, post data,
 and selected file bytes; restore does not replay host dialogs or transfers.
 Schema 73 preserves disconnected AVM1 NetConnection wrapper identity. Active
-or server-backed connections remain fail-closed because their native handles
-are process-local. Schema 74 archives queued AVM1 LocalConnection failures and
+or server-backed connections and live socket transports are permanent security
+exclusions: save files never capture or replay host transport/session state,
+which could be edited to bypass server authority. Schema 74 archives queued AVM1 LocalConnection failures and
 messages, including their send-time connection key, callback name, and AMF
 arguments. Schema 75 archives AVM2 LocalConnection listener objects, callback
 clients, and their ApplicationDomain identities. Schema 76 also archives
@@ -187,7 +192,10 @@ restore, including AVM1 queued messages. Transaction rollback also checkpoints
 NetStream source/manager state and AVM1/AVM2 LocalConnection registrations,
 queued messages, and wrapper handles. Desktop disables Save State while unsupported
 active runtime roots are present. Completed one-off URL requests, URL buttons, and external
-child SWFs do not permanently block saving. AudioManager global
+child SWFs do not permanently block saving. Pending or active Stage3D Context3D
+sessions also block saving: TextureObject uploads (including `ATFTextureData`
+uploaded through Flash APIs), GPU buffers/programs, and renderer-context state
+are not archived or recreated. AudioManager global
 transform/buffer configuration and each DisplayObject's sound transform,
 scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.
 

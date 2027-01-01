@@ -465,3 +465,83 @@ impl VideoDecoder for H264Decoder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flv_rs::{CodecId, FlvReader, Header, Tag, TagData, VideoPacket};
+
+    #[test]
+    #[ignore = "requires an installed OpenH264 2.7 library; set RUFFLE_TEST_OPENH264_LIBRARY"]
+    fn configured_openh264_replays_consumed_h264_history() {
+        let library = std::env::var_os("RUFFLE_TEST_OPENH264_LIBRARY")
+            .expect("OpenH264 test library path must be set");
+        let codec = OpenH264Codec::load_existing(library).unwrap();
+        let bytes = include_bytes!("../../../../tests/tests/swfs/visual/video/h264/hsv.flv");
+        let mut reader = FlvReader::from_source(bytes);
+        Header::parse(&mut reader).unwrap();
+        let mut configuration = None;
+        let mut frames = Vec::new();
+        loop {
+            let tag = match Tag::parse(&mut reader) {
+                Ok(tag) => tag,
+                Err(flv_rs::Error::EndOfData) => break,
+                Err(error) => panic!("failed to parse H.264 test FLV: {error}"),
+            };
+            let TagData::Video(video) = tag.data else {
+                continue;
+            };
+            if video.codec_id != CodecId::Avc {
+                continue;
+            }
+            match video.data {
+                VideoPacket::AvcSequenceHeader(data) => configuration = Some(data.to_vec()),
+                VideoPacket::AvcNalu { data, .. } => frames.push(data.to_vec()),
+                _ => {}
+            }
+        }
+        let configuration = configuration.expect("H.264 test FLV has a sequence header");
+        assert!(!frames.is_empty(), "H.264 test FLV has encoded frames");
+        let first_decode = decode_history(&codec, &configuration, &frames);
+        let restored_decode = decode_history(&codec, &configuration, &frames);
+        assert_eq!(restored_decode, first_decode);
+    }
+
+    fn decode_history(
+        codec: &OpenH264Codec,
+        configuration: &[u8],
+        frames: &[Vec<u8>],
+    ) -> Vec<Option<(u32, u32, Vec<u8>)>> {
+        let mut decoder = H264Decoder::new(codec).unwrap();
+        decoder.configure_decoder(configuration).unwrap();
+        frames
+            .iter()
+            .enumerate()
+            .map(|(frame_id, data)| {
+                let frame_id = frame_id as u32;
+                decoder
+                    .preload_frame(EncodedFrame {
+                        codec: swf::VideoCodec::H264,
+                        data,
+                        frame_id,
+                    })
+                    .unwrap();
+                let mut decoded = None;
+                match decoder.decode_frame_dyn(
+                    EncodedFrame {
+                        codec: swf::VideoCodec::H264,
+                        data,
+                        frame_id,
+                    },
+                    &mut |frame| {
+                        decoded = Some((frame.width(), frame.height(), frame.data().to_vec()));
+                    },
+                ) {
+                    Ok(()) => Some(decoded.expect("decoded H.264 frame callback")),
+                    Err(Error::DecoderNoOutputFrame) => None,
+                    Err(error) => panic!("decode frame {frame_id} failed: {error}"),
+                }
+            })
+            .collect()
+    }
+}

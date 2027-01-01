@@ -2758,6 +2758,11 @@ impl Player {
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.external_interface.has_runtime_state()
+                || context
+                    .stage
+                    .stage3ds()
+                    .iter()
+                    .any(|stage3d| stage3d.has_context3d_state())
             {
                 return Err(
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
@@ -3173,8 +3178,13 @@ impl Player {
                 || context.sockets.has_runtime_state()
                 || context.stream_manager.archive_roots().is_none()
                 || context.external_interface.has_runtime_state()
+                || context
+                    .stage
+                    .stage3ds()
+                    .iter()
+                    .any(|stage3d| stage3d.has_context3d_state())
             {
-                Some("Save states are unavailable while this SWF has active connection, stream, or host state.")
+                Some("Save states are unavailable while this SWF has active connection, graphics, stream, or host state.")
             } else {
                 None
             }
@@ -6688,7 +6698,7 @@ mod player_state_tests {
 
     impl ruffle_video::backend::VideoBackend for CheckpointVideoBackend {
         fn supports_stream_checkpoints(&self, codec: VideoCodec) -> bool {
-            codec == VideoCodec::H263
+            matches!(codec, VideoCodec::H263 | VideoCodec::H264)
         }
 
         fn unregister_video_stream(&mut self, stream: ruffle_video::VideoStreamHandle) {
@@ -6708,7 +6718,7 @@ mod player_state_tests {
             codec: VideoCodec,
             _filter: swf::VideoDeblocking,
         ) -> Result<ruffle_video::VideoStreamHandle, ruffle_video::error::Error> {
-            if codec != VideoCodec::H263 {
+            if !matches!(codec, VideoCodec::H263 | VideoCodec::H264) {
                 return Err(ruffle_video::error::Error::UnsupportedCodec(codec));
             }
             let stream = self.streams.insert(None);
@@ -6750,6 +6760,9 @@ mod player_state_tests {
                 .get_mut(stream)
                 .ok_or(ruffle_video::error::Error::VideoStreamIsNotRegistered)?;
             let marker = encoded_frame.data.last().copied().unwrap_or_default();
+            if encoded_frame.codec == VideoCodec::H264 && marker == 0xA0 {
+                return Err(ruffle_video::error::Error::DecoderNoOutputFrame);
+            }
             if last_frame.is_some_and(|last_marker| marker != last_marker.wrapping_add(0x11)) {
                 return Err(ruffle_video::error::Error::DecoderNoOutputFrame);
             }
@@ -18479,6 +18492,98 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
+    fn full_runtime_archive_replays_h264_video_history_with_no_output_frames() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "f".repeat(64);
+        let decode_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .with_video(CheckpointVideoBackend::new(decode_count.clone()))
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.mutate_with_update_context(|context| {
+            let root_clip = context.stage.root_clip().expect("root clip");
+            let mut activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("H.264 no-output checkpoint test"),
+                root_clip,
+            );
+            let object =
+                crate::avm1::Object::new(activation.strings(), None::<crate::avm1::Value<'_>>);
+            let net_stream = crate::streams::NetStream::new_avm1(activation.gc(), object);
+            assert!(object.set_native(
+                activation.gc(),
+                crate::avm1::NativeObject::NetStream(net_stream),
+            ));
+            let mut flv = vec![b'F', b'L', b'V', 1, 4, 0, 0, 0, 9];
+            let mut previous_tag_size = 0_u32;
+            for payload in [
+                vec![0x17, 0, 0, 0, 0, 1],
+                vec![0x17, 1, 0, 0, 0, 0xA0],
+                vec![0x27, 1, 0, 0, 0, 0x11],
+            ] {
+                flv.extend_from_slice(&previous_tag_size.to_be_bytes());
+                flv.push(9);
+                flv.extend_from_slice(&[0, 0, payload.len() as u8, 0, 0, 0, 0, 0, 0, 0]);
+                flv.extend_from_slice(&payload);
+                previous_tag_size = 11 + payload.len() as u32;
+            }
+            net_stream.load_buffer(activation.context, &mut flv);
+            net_stream.play(activation.context, None);
+            for _ in 0..3 {
+                net_stream.tick(activation.context, FloatDuration::from_millis(100.0));
+            }
+            assert!(net_stream.last_decoded_bitmap().is_some());
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let video_state = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["native"] == "net_stream")
+            .map(|node| &node.payload["native_value"]["video_stream"])
+            .expect("archive contains NetStream video decoder state");
+        assert_eq!(video_state["events"].as_array().unwrap().len(), 3);
+        assert_eq!(decode_count.load(Ordering::SeqCst), 1);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        target.mutate_with_update_context(|context| {
+            let roots = context.stream_manager.archive_roots().unwrap();
+            let crate::streams::NetStreamArchiveRoot::Avm1(object) = roots[0] else {
+                panic!("archived stream is AVM1");
+            };
+            let crate::avm1::NativeObject::NetStream(net_stream) = object.native() else {
+                panic!("archived native object is NetStream");
+            };
+            net_stream.tick(context, FloatDuration::ZERO);
+        });
+        assert_eq!(decode_count.load(Ordering::SeqCst), 2);
+        let restored_bitmap = target.mutate_with_update_context(|context| {
+            let roots = context.stream_manager.archive_roots()?;
+            let crate::streams::NetStreamArchiveRoot::Avm1(object) = *roots.first()? else {
+                return None;
+            };
+            let crate::avm1::NativeObject::NetStream(net_stream) = object.native() else {
+                return None;
+            };
+            Some(net_stream.last_decoded_bitmap().is_some())
+        });
+        assert_eq!(restored_bitmap, Some(true));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
     fn full_runtime_archive_cold_restores_consumed_attached_avm2_net_stream_video_state() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");
@@ -18841,6 +18946,28 @@ mod player_state_tests {
                 activation.context,
                 object,
                 "rtmp://game.example/live".to_owned(),
+            );
+        });
+
+        assert!(player.save_state_block_reason().is_some());
+        assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_blocks_requested_stage3d_contexts() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let player = PlayerBuilder::new()
+            .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|context| {
+            let stage3d = context.stage.stage3ds()[0];
+            stage3d.set_requesting_context3d(
+                context.gc_context,
+                ruffle_render::backend::Context3DProfile::Baseline,
             );
         });
 
