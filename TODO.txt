@@ -4,7 +4,12 @@ Continue the AVM1-native graph audit across the remaining filter and display
 wrappers, distinguishing portable values from renderer/media/host activity that
 must remain fail-closed. Schemas 81-84 cover completed external Sound,
 StyleSheet rules, BlurFilter, and all ColorMatrixFilter bits. Add the next
-bounded full-runtime cold-restore regression; rerun the broad Ruffle suite and
-resolve the four known audio fixture failures before closure.
+bounded full-runtime cold-restore regression. The broad `tests` run reported
+4555 passed and four audio failures: `avm2/soundchannel_position` and
+`avm2/soundchannel_soundcomplete` mismatch their `output.ruffle.txt` comparisons,
+`avm2/soundchannel_soundtransform` still reads back default channel transforms,
+and `from_gnash/misc-swfc.all/sound` reports one script check instead of two.
+Investigate these before closure; do not update expected traces without
+confirming the intended runtime behavior.
 Before closing the goal, rerun runtime and dual-engine fixtures, verify the
 scalars-off Release build in `NativeSwfRunner/build/`, finalize docs, and commit.
