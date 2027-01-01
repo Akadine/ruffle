@@ -144,6 +144,8 @@ it to the Player, AVM1, and AVM2 before rebuilding graph nodes, so a forced
 version such as 10.5 survives a cold restore. Legacy headers without a saved
 PlayerVersion leave the target Player's configured version unchanged; a failed
 late graph restore rolls back the target's prior PlayerVersion.
+Schema 66 adds lossless AVM1 Transform wrapper state by graph-linking its
+MovieClipReference node, preserving the path and any cached weak target identity.
 
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host
@@ -250,7 +252,7 @@ plain/simple HTML text, common flags, colors, dimensions, scroll offsets,
 selection, default TextFormat, ordered per-range formatting, SWF-defined and
 runtime-reassigned variable paths, and AVM2 StyleSheet rule state with graph identity. Restored
 variable-backed fields rebind after archived AVM1 properties are restored.
-AVM1/custom/dynamic StyleSheet objects, image spans, and dynamic Shape drawing remain fail-closed. FTE TextLines use a dedicated two-phase node codec; detached lines and connected block/sibling links are supported when the fallback display/text state remains within the supported subset. FontDescription, ElementFormat, TabStop and built-in Justifier identities are preserved through graph links. GraphicElement dimensions and optional DisplayObject links preserve shared StageObject references. ContentElement `eventMirror` links retain listener/callback state. Boxed AVM1 Boolean/Number/String wrappers, Date timestamps and ColorTransform bits are lossless. Custom TextJustifier subclasses, unsupported EventDispatcher callback/node shapes, unsupported GraphicElement targets, dynamic own-property state, and otherwise transformed FTE lines remain fail-closed. ContentElement event mirrors preserve ordered DispatchObject listeners and their callback graph edges.
+AVM1/custom/dynamic StyleSheet objects, image spans, and dynamic Shape drawing remain fail-closed. FTE TextLines use a dedicated two-phase node codec; detached lines and connected block/sibling links are supported when the fallback display/text state remains within the supported subset. FontDescription, ElementFormat, TabStop and built-in Justifier identities are preserved through graph links. GraphicElement dimensions and optional DisplayObject links preserve shared StageObject references. ContentElement `eventMirror` links retain listener/callback state. Boxed AVM1 Boolean/Number/String wrappers, Date timestamps, ColorTransform bits, and Transform MovieClipReference paths are lossless. Custom TextJustifier subclasses, unsupported EventDispatcher callback/node shapes, unsupported GraphicElement targets, dynamic own-property state, and otherwise transformed FTE lines remain fail-closed. ContentElement event mirrors preserve ordered DispatchObject listeners and their callback graph edges.
 LoaderDisplay nodes also carry a structural path so stage-anchored Loader
 instances can be reattached before AVM1 display-tree
 rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name

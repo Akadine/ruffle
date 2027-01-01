@@ -18,9 +18,11 @@ use crate::avm1::globals::local_connection::{LocalConnection, LocalConnectionRes
 use crate::avm1::globals::netconnection::{NetConnection, NetConnectionRestoreState};
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
+use crate::avm1::globals::transform::TransformObject;
 use crate::avm1::globals::xml::XmlRestoreBackup;
 use crate::avm1::globals::xml_socket::{XmlSocket, XmlSocketRestoreState};
 use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
+use crate::avm1::object_reference::MovieClipReference;
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
 use crate::avm1::xml::XmlNodeRestoreBackup;
@@ -625,6 +627,7 @@ impl<'gc> Object<'gc> {
             return Ok(id);
         }
         let mut avm1_sound_source = None;
+        let mut transform_reference = None;
         let (type_tag, native_kind, case_sensitive, native_function_code, native_value) =
             match data.native {
                 NativeObject::None => (
@@ -672,6 +675,21 @@ impl<'gc> Object<'gc> {
                     None,
                     json!({"bits":value.snapshot_bits()}),
                 ),
+                NativeObject::Transform(transform) => {
+                    transform_reference = transform
+                        .snapshot_reference()
+                        .map(|reference| reference.snapshot_node(mc, graph))
+                        .transpose()?;
+                    (
+                        OBJECT_SNAPSHOT_TYPE_TAG,
+                        "transform",
+                        true,
+                        None,
+                        transform_reference
+                            .map(|reference| json!({"clip_reference": reference.get()}))
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                }
                 NativeObject::SharedObject(shared_object) => (
                     OBJECT_SNAPSHOT_TYPE_TAG,
                     "shared_object",
@@ -807,6 +825,7 @@ impl<'gc> Object<'gc> {
 
         let mut strong_refs = Vec::new();
         strong_refs.extend(detached_display_refs);
+        strong_refs.extend(transform_reference);
         if let Some(code_node) = native_function_code {
             strong_refs.push(code_node);
         }
@@ -2121,6 +2140,12 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("transform")
+                if payload["native_value"].is_null()
+                    || payload["native_value"]["clip_reference"].as_u64().is_some() =>
+            {
+                NativeObject::None
+            }
             Some("shared_object") if payload["native_value"]["name"].as_str().is_some() => {
                 NativeObject::None
             }
@@ -2232,6 +2257,19 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     ColorTransformObject::from_snapshot_bits(bits),
                 )))
             }
+            Some("transform") => {
+                let clip = if record.payload["native_value"].is_null() {
+                    None
+                } else {
+                    let id = snapshot_node_id_from_json(
+                        &record.payload["native_value"]["clip_reference"],
+                    )?;
+                    Some(MovieClipReference::from_snapshot_node(graph, id)?)
+                };
+                Some(NativeObject::Transform(
+                    TransformObject::from_snapshot_reference(clip),
+                ))
+            }
             Some("string") => Some(NativeObject::String(snapshot_string_from_json(
                 mc,
                 &record.payload["native_value"],
@@ -2301,6 +2339,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
         let mut expected_refs = Vec::new();
+        if record.payload["native"].as_str() == Some("transform")
+            && !record.payload["native_value"].is_null()
+        {
+            expected_refs.push(snapshot_node_id_from_json(
+                &record.payload["native_value"]["clip_reference"],
+            )?);
+        }
         if !record.payload["detached_display_tree"].is_null() {
             if !matches!(
                 record.payload["native"].as_str(),
@@ -2830,6 +2875,15 @@ mod snapshot_tests {
             sound.set_position(1234);
             sound.set_duration(Some(4321));
             boxed_sound.0.borrow_mut(mc).native = NativeObject::Sound(sound);
+            let transform = Object::new_without_proto(mc);
+            let transform_reference =
+                MovieClipReference::from_path(mc, WStr::from_units(b"_root.target"));
+            transform.0.borrow_mut(mc).native = NativeObject::Transform(
+                TransformObject::from_snapshot_reference(Some(transform_reference)),
+            );
+            let unbound_transform = Object::new_without_proto(mc);
+            unbound_transform.0.borrow_mut(mc).native =
+                NativeObject::Transform(TransformObject::from_snapshot_reference(None));
             let objects = [
                 boxed_bool,
                 boxed_number,
@@ -2837,6 +2891,8 @@ mod snapshot_tests {
                 boxed_date,
                 boxed_color_transform,
                 boxed_sound,
+                transform,
+                unbound_transform,
             ];
             let mut writer = PlayerStateGraphBuilder::new(
                 "4".repeat(64),
@@ -2913,6 +2969,25 @@ mod snapshot_tests {
             assert_eq!(duration, Some(4321));
             assert!(sound_handle.is_none());
             assert!(!has_instance);
+
+            let restored_transform = Object::from_snapshot_node(&graph, ids[6]).unwrap();
+            let NativeObject::Transform(restored_transform) = restored_transform.0.borrow().native
+            else {
+                panic!("AVM1 Transform should retain its native wrapper");
+            };
+            assert_eq!(
+                restored_transform
+                    .snapshot_reference()
+                    .unwrap()
+                    .path()
+                    .to_utf8_lossy(),
+                "_root.target"
+            );
+            let restored_unbound_transform = Object::from_snapshot_node(&graph, ids[7]).unwrap();
+            assert!(matches!(
+                restored_unbound_transform.0.borrow().native,
+                NativeObject::Transform(transform) if transform.snapshot_reference().is_none()
+            ));
         });
     }
 }

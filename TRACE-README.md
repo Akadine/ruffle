@@ -210,7 +210,8 @@ frame. A full-runtime late-failure regression starts with an already-decoded
 NetStream attached to an AVM2 Video, then verifies the original display/wrapper
 identity, StreamManager root, and live backend decoder handle survive rollback
 and remain usable. Schema 65 stores the effective PlayerVersion in full, including major,
-minor, build, and internal-build components. Desktop initializes a fresh Player
+minor, build, and internal-build components. Schema 66 graph-archives AVM1 Transform
+wrappers with their MovieClipReference path and cached weak target edge. Desktop initializes a fresh Player
 with that version before preload, and core restore applies it before graph
 restore; legacy headers without a saved version preserve the target Player's
 configured version. If graph restoration fails late, the target's prior version

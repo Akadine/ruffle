@@ -33,6 +33,14 @@ impl<'gc> TransformObject<'gc> {
         let (_, _, clip) = self.clip?.resolve_reference(activation)?;
         Some(clip)
     }
+
+    pub(crate) fn snapshot_reference(self) -> Option<MovieClipReference<'gc>> {
+        self.clip
+    }
+
+    pub(crate) fn from_snapshot_reference(clip: Option<MovieClipReference<'gc>>) -> Self {
+        Self { clip }
+    }
 }
 
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
