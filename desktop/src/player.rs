@@ -147,6 +147,12 @@ impl ActivePlayer {
     ) -> Self {
         let player_id = PlayerId::new();
         let autoplay = pending_state_restore.is_none();
+        // Build the fresh Player with the archive's emulation version before
+        // preloading, so version-dependent playerglobals match the saved state.
+        let restored_player_version = pending_state_restore
+            .as_ref()
+            .and_then(|pending| pending.archive.header.player_version)
+            .map(PlayerVersion::from);
         let mut builder = PlayerBuilder::new();
 
         match CpalAudioBackend::new(preferences.output_device_name().as_deref()) {
@@ -351,7 +357,10 @@ impl ActivePlayer {
             .with_load_behavior(opt.player.load_behavior.unwrap_or(LoadBehavior::Streaming))
             .with_spoofed_url(opt.player.spoof_url.clone().map(|url| url.to_string()))
             .with_page_url(opt.player.spoof_url.clone().map(|url| url.to_string()))
-            .with_player_version(opt.player.player_version.map(PlayerVersion::last_of_major))
+            .with_player_version(
+                restored_player_version
+                    .or_else(|| opt.player.player_version.map(PlayerVersion::last_of_major)),
+            )
             .with_player_runtime(opt.player.player_runtime.unwrap_or_default())
             .with_frame_rate(opt.player.frame_rate)
             .with_avm2_early_binding_enabled(opt.avm2_early_binding_enabled)

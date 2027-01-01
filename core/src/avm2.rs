@@ -229,6 +229,10 @@ impl<'gc> Avm2RegistryBackup<'gc> {
 }
 
 impl<'gc> Avm2<'gc> {
+    pub(crate) fn set_player_version(&mut self, player_version: PlayerVersion) {
+        self.player_version = player_version;
+    }
+
     /// Construct a new AVM interpreter.
     pub fn new(
         context: &mut StringContext<'gc>,

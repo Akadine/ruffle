@@ -1183,6 +1183,7 @@ mod test {
                 "2".repeat(64),
                 PlayerStateHeader {
                     version: PLAYER_STATE_HEADER_VERSION,
+                    player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
                     frames_advanced_total: 0,
                     current_frame: Some(1),
                     frame_rate: 12.0,

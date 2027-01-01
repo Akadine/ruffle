@@ -129,6 +129,13 @@ for replay on backends that explicitly support decoder reconstruction. Its cold
 restore test covers an AVM2 Video wrapper reconnecting to the identity-shared
 NetStream and receiving the replayed frame.
 
+Schema 65 adds scalar-header version 4 and records the effective emulated
+PlayerVersion (major, minor, build, and internal-build components). Restore
+initializes a fresh Desktop Player with that version before preload and applies
+it to the Player, AVM1, and AVM2 before rebuilding graph nodes, so a forced
+version such as 10.5 survives a cold restore. Legacy headers without a saved
+PlayerVersion leave the target Player's configured version unchanged.
+
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host
 ExternalInterface callbacks/providers fail closed at capture; these roots are

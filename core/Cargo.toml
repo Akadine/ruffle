@@ -96,7 +96,7 @@ default_compatibility_rules = []
 egui = ["dep:egui", "dep:egui_extras", "png"]
 jpegxr = ["ruffle_render/jpegxr", "lzma"]
 default_font = []
-serde = ["serde/derive"]
+serde = ["serde/derive", "ruffle_common/serde"]
 debug_scalars = []
 
 [dev-dependencies]

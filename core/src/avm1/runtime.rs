@@ -3863,6 +3863,10 @@ impl<'gc> Avm1<'gc> {
         self.player_version
     }
 
+    pub(crate) fn set_player_version(&mut self, player_version: PlayerVersion) {
+        self.player_version = player_version;
+    }
+
     pub fn get_register(&self, id: usize) -> Option<&Value<'gc>> {
         self.registers.get(id)
     }

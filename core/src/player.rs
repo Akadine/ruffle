@@ -2570,6 +2570,7 @@ impl Player {
             self.enter_arena(|_, root, _| root.timers.elapsed_time().as_millis());
         Ok(PlayerStateHeader {
             version: PLAYER_STATE_HEADER_VERSION,
+            player_version: Some(self.player_version.into()),
             frames_advanced_total: self.frames_advanced_total,
             current_frame: self.current_frame,
             frame_rate: self.frame_rate,
@@ -2593,7 +2594,12 @@ impl Player {
         if self.frame_phase != FramePhase::Idle {
             return Err(PlayerStateHeaderError::NotAtFrameBoundary);
         }
-        if header.version != PLAYER_STATE_HEADER_VERSION {
+        let player_version_header_is_valid = match header.version {
+            3 => header.player_version.is_none(),
+            4 => header.player_version.is_some(),
+            _ => false,
+        };
+        if !player_version_header_is_valid {
             return Err(PlayerStateHeaderError::UnsupportedVersion);
         }
         if !header.frame_rate.is_finite()
@@ -2626,6 +2632,9 @@ impl Player {
         header: &PlayerStateHeader,
     ) -> Result<(), PlayerStateHeaderError> {
         self.validate_state_header_for_restore(header)?;
+        if let Some(version) = header.player_version {
+            self.set_player_version(version.into());
+        }
         let elapsed = Duration::from_millis(header.wall_clock_elapsed_ms);
         if !self.enter_arena_mut(|_, root, _| root.timers.restore_elapsed_time(elapsed)) {
             return Err(PlayerStateHeaderError::InvalidSchedulerState);
@@ -2644,6 +2653,14 @@ impl Player {
         self.frame_phase = FramePhase::Idle;
         self.needs_render = true;
         Ok(())
+    }
+
+    fn set_player_version(&mut self, version: PlayerVersion) {
+        self.enter_arena_mut(|_, root, player| {
+            player.player_version = version;
+            root.avm1.set_player_version(version);
+            root.avm2.set_player_version(version);
+        });
     }
 
     /// Capture a typed AVM1 script-object subgraph using this Player's GC arena.
@@ -3159,49 +3176,60 @@ impl Player {
         self.preflight_runtime_unit_dependencies(archive)?;
         self.preflight_target_display_characters(archive)?;
 
-        let restored = self.mutate_with_update_context_and_shells(|context, restore_shells| {
-            restore_shells.clear();
-            let result = (|| {
-                if context.avm2.snapshot_domain_registry(context.gc_context) != archive.avm2_domains
-                    || !Self::translation_unit_registries_match(
-                        &archive.avm2_translation_units,
-                        &context
-                            .avm2
-                            .snapshot_translation_unit_registry(context.gc_context),
-                    )
-                    || archive.avm2_translation_units.iter().any(|unit| {
-                        unit.live
-                            && context
+        let previous_player_version = self.player_version;
+        if let Some(version) = archive.header.player_version {
+            self.set_player_version(version.into());
+        }
+        let restored_result =
+            self.mutate_with_update_context_and_shells(|context, restore_shells| {
+                restore_shells.clear();
+                let result = (|| {
+                    if context.avm2.snapshot_domain_registry(context.gc_context)
+                        != archive.avm2_domains
+                        || !Self::translation_unit_registries_match(
+                            &archive.avm2_translation_units,
+                            &context
                                 .avm2
-                                .translation_unit_by_id(context.gc_context, unit.id)
-                                .is_none()
-                    })
-                {
-                    return Err(
-                        crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
-                    );
-                }
-                let codecs = crate::avm2::player_state::player_state_node_codecs(context, archive)?;
-                let codec_refs = codecs
-                    .iter()
-                    .map(|codec| codec.as_ref())
-                    .collect::<Vec<_>>();
-                let graph = restore_player_state_graph(
-                    archive,
-                    context.gc_context,
-                    restore_shells,
-                    &codec_refs,
-                )?;
-                let root = restore_object_root(&graph, archive.root_nodes[0])?;
-                Ok::<_, PlayerStateOperationError>(Avm2ObjectHandle::stash_in_root_set(
-                    context.gc_context,
-                    &context.dynamic_root,
-                    root,
-                ))
-            })();
-            restore_shells.clear();
-            result
-        })?;
+                                .snapshot_translation_unit_registry(context.gc_context),
+                        )
+                        || archive.avm2_translation_units.iter().any(|unit| {
+                            unit.live
+                                && context
+                                    .avm2
+                                    .translation_unit_by_id(context.gc_context, unit.id)
+                                    .is_none()
+                        })
+                    {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    }
+                    let codecs =
+                        crate::avm2::player_state::player_state_node_codecs(context, archive)?;
+                    let codec_refs = codecs
+                        .iter()
+                        .map(|codec| codec.as_ref())
+                        .collect::<Vec<_>>();
+                    let graph = restore_player_state_graph(
+                        archive,
+                        context.gc_context,
+                        restore_shells,
+                        &codec_refs,
+                    )?;
+                    let root = restore_object_root(&graph, archive.root_nodes[0])?;
+                    Ok::<_, PlayerStateOperationError>(Avm2ObjectHandle::stash_in_root_set(
+                        context.gc_context,
+                        &context.dynamic_root,
+                        root,
+                    ))
+                })();
+                restore_shells.clear();
+                result
+            });
+        if restored_result.is_err() {
+            self.set_player_version(previous_player_version);
+        }
+        let restored = restored_result?;
         self.restore_state_header(&archive.header)?;
         Ok(restored)
     }
@@ -3239,30 +3267,39 @@ impl Player {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
         self.preflight_target_display_characters(archive)?;
-        self.mutate_with_update_context_and_shells(|context, restore_shells| {
-            restore_shells.clear();
-            let result = (|| {
-                let codecs = crate::avm1::player_state_node_codecs();
-                let codec_refs = codecs
-                    .iter()
-                    .map(|codec| codec.as_ref())
-                    .collect::<Vec<_>>();
-                let graph = restore_player_state_graph(
-                    archive,
-                    context.gc_context,
-                    restore_shells,
-                    &codec_refs,
-                )?;
-                archive
-                    .avm1_runtime
-                    .as_ref()
-                    .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
-                    .restore_into(context, &graph)?;
-                Ok::<_, PlayerStateOperationError>(())
-            })();
-            restore_shells.clear();
-            result
-        })?;
+        let previous_player_version = self.player_version;
+        if let Some(version) = archive.header.player_version {
+            self.set_player_version(version.into());
+        }
+        let restore_result =
+            self.mutate_with_update_context_and_shells(|context, restore_shells| {
+                restore_shells.clear();
+                let result = (|| {
+                    let codecs = crate::avm1::player_state_node_codecs();
+                    let codec_refs = codecs
+                        .iter()
+                        .map(|codec| codec.as_ref())
+                        .collect::<Vec<_>>();
+                    let graph = restore_player_state_graph(
+                        archive,
+                        context.gc_context,
+                        restore_shells,
+                        &codec_refs,
+                    )?;
+                    archive
+                        .avm1_runtime
+                        .as_ref()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?
+                        .restore_into(context, &graph)?;
+                    Ok::<_, PlayerStateOperationError>(())
+                })();
+                restore_shells.clear();
+                result
+            });
+        if restore_result.is_err() {
+            self.set_player_version(previous_player_version);
+        }
+        restore_result?;
         self.restore_state_header(&archive.header)?;
         Ok(())
     }
@@ -5034,7 +5071,11 @@ impl Player {
         self.preflight_target_display_characters(archive)?;
         let mut archive_for_restore = archive.clone();
 
-        self.mutate_with_update_context_and_shells(|context, restore_shells| {
+        let previous_player_version = self.player_version;
+        if let Some(version) = archive.header.player_version {
+            self.set_player_version(version.into());
+        }
+        let restore_result = self.mutate_with_update_context_and_shells(|context, restore_shells| {
             restore_shells.clear();
             let previous_global_sound_transform =
                 context.audio_manager.global_sound_transform().clone();
@@ -5790,7 +5831,11 @@ impl Player {
                 *context.restore_runtime_state_backup = None;
             }
             result
-        })?;
+        });
+        if restore_result.is_err() {
+            self.set_player_version(previous_player_version);
+        }
+        restore_result?;
         self.restore_state_header(&archive.header)?;
         if let Some(input) = &archive.input
             && !input.restore_into(&mut self.input)
@@ -5815,8 +5860,13 @@ impl Player {
             return Err(PlayerStateHeaderError::NotPaused.into());
         }
         archive.validate_swf(swf_sha256)?;
+        self.validate_state_header_for_restore(&archive.header)?;
 
-        let restored_handles =
+        let previous_player_version = self.player_version;
+        if let Some(version) = archive.header.player_version {
+            self.set_player_version(version.into());
+        }
+        let restored_handles_result =
             self.mutate_with_update_context_and_shells(|context, restore_shells| {
                 restore_shells.clear();
                 let result: Result<Vec<ObjectHandle>, PlayerStateOperationError> = (|| {
@@ -5849,7 +5899,11 @@ impl Player {
                 );
                 restore_shells.clear();
                 result
-            })?;
+            });
+        if restored_handles_result.is_err() {
+            self.set_player_version(previous_player_version);
+        }
+        let restored_handles = restored_handles_result?;
         self.restore_state_header(&archive.header)?;
         Ok(restored_handles)
     }
@@ -18192,6 +18246,60 @@ mod player_state_tests {
         assert!(response.is_err());
         assert_eq!(player.save_state_block_reason(), None);
         assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_ok());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_restores_forced_player_version_with_subversion() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "9".repeat(64);
+        let forced_version = PlayerVersion::new(10, 5, 0, 0);
+        let alternate_version = PlayerVersion::new(9, 0, 0, 0);
+        let make_player = |player_version| {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .with_player_version(player_version)
+                .build()
+        };
+
+        let source_player = make_player(Some(forced_version));
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.header.player_version, Some(forced_version.into()));
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let target_player = make_player(None);
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        assert_ne!(target.player_version, forced_version);
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        assert_eq!(target.player_version, forced_version);
+        let (context_version, avm1_version) = target.mutate_with_update_context(|context| {
+            (context.player_version, context.avm1.player_version())
+        });
+        assert_eq!(context_version, forced_version);
+        assert_eq!(avm1_version, forced_version);
+
+        let mut legacy_json = serde_json::to_value(&archive).unwrap();
+        legacy_json["version"] = serde_json::json!(64);
+        legacy_json["header"]["version"] = serde_json::json!(3);
+        legacy_json["header"]
+            .as_object_mut()
+            .unwrap()
+            .remove("player_version");
+        let legacy_archive =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let legacy_target_player = make_player(Some(alternate_version));
+        let mut legacy_target = legacy_target_player.lock().unwrap();
+        while !legacy_target.preload(&mut ExecutionLimit::none()) {}
+        legacy_target
+            .restore_runtime_archive(&legacy_archive, &swf_hash)
+            .unwrap();
+        assert_eq!(legacy_target.player_version, alternate_version);
     }
 
     #[test]

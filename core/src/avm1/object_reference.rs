@@ -370,6 +370,7 @@ mod snapshot_tests {
                 "1".repeat(64),
                 PlayerStateHeader {
                     version: PLAYER_STATE_HEADER_VERSION,
+                    player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
                     frames_advanced_total: 3,
                     current_frame: Some(2),
                     frame_rate: 12.0,

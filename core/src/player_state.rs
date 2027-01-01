@@ -13,11 +13,48 @@ use crate::player::DragObject;
 use crate::string::AvmString;
 use crate::tag_utils::{SwfMovieData, SwfMovieDataSnapshot};
 use gc_arena::{Gc, GcWeak, Mutation};
+use ruffle_common::player_version::PlayerVersion;
 use ruffle_wstr::{Units, WStr, WString};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use swf::{Point, Rectangle, Twips};
+
+/// Lossless player-version value stored in the scalar header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PlayerVersionSnapshot {
+    /// Flash Player major version.
+    pub major: u8,
+    /// Flash Player minor version.
+    pub minor: u8,
+    /// Flash Player build number.
+    pub build: u16,
+    /// Flash Player internal build number.
+    pub internal_build: u16,
+}
+
+impl From<PlayerVersion> for PlayerVersionSnapshot {
+    fn from(version: PlayerVersion) -> Self {
+        Self {
+            major: version.major,
+            minor: version.minor,
+            build: version.build,
+            internal_build: version.internal_build,
+        }
+    }
+}
+
+impl From<PlayerVersionSnapshot> for PlayerVersion {
+    fn from(version: PlayerVersionSnapshot) -> Self {
+        Self::new(
+            version.major,
+            version.minor,
+            version.build,
+            version.internal_build,
+        )
+    }
+}
 
 /// Versioned deterministic scalar state captured around the GC graph payload.
 ///
@@ -29,6 +66,10 @@ use swf::{Point, Rectangle, Twips};
 pub struct PlayerStateHeader {
     /// Version of this header's serialized representation.
     pub version: u16,
+    /// Effective emulated Player version. `None` is used only by older headers
+    /// that predate player-version persistence.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub player_version: Option<PlayerVersionSnapshot>,
     /// Number of completed simulation frames; the next frame starts at this cursor.
     pub frames_advanced_total: u64,
     /// Current root timeline frame, if one is available.
@@ -52,7 +93,7 @@ pub struct PlayerStateHeader {
 }
 
 /// Current version of [`PlayerStateHeader`].
-pub const PLAYER_STATE_HEADER_VERSION: u16 = 3;
+pub const PLAYER_STATE_HEADER_VERSION: u16 = 4;
 
 /// Lossless representation of a Flash string for snapshot payloads.
 ///
@@ -412,7 +453,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 64;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 65;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1741,9 +1782,14 @@ impl PlayerStateArchive {
                     | 61
                     | 62
                     | 63
+                    | 64
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
-            || self.header.version != PLAYER_STATE_HEADER_VERSION
+            || !match self.header.version {
+                3 => self.header.player_version.is_none(),
+                4 => self.header.player_version.is_some(),
+                _ => false,
+            }
         {
             return Err(PlayerStateArchiveError::UnsupportedFormat);
         }
@@ -2910,6 +2956,7 @@ mod tests {
             header.actions_since_timeout_check
         );
         assert_eq!(restored.rng, header.rng);
+        assert_eq!(restored.player_version, header.player_version);
         assert!(restored.wall_clock_elapsed_ms >= header.wall_clock_elapsed_ms);
     }
 
@@ -2921,6 +2968,7 @@ mod tests {
             let id = GcNodeIds::default().intern(node).unwrap();
             let header = PlayerStateHeader {
                 version: PLAYER_STATE_HEADER_VERSION,
+                player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
                 frames_advanced_total: 17,
                 current_frame: Some(4),
                 frame_rate: 12.0,
@@ -3027,6 +3075,7 @@ mod tests {
     fn state_archive_rejects_dangling_gc_edges() {
         let header = PlayerStateHeader {
             version: PLAYER_STATE_HEADER_VERSION,
+            player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
             frames_advanced_total: 0,
             current_frame: None,
             frame_rate: 12.0,
@@ -3058,6 +3107,7 @@ mod tests {
     fn state_archive_rejects_header_only_payloads() {
         let header = PlayerStateHeader {
             version: PLAYER_STATE_HEADER_VERSION,
+            player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
             frames_advanced_total: 0,
             current_frame: None,
             frame_rate: 12.0,
@@ -3085,6 +3135,7 @@ mod tests {
                 "d".repeat(64),
                 PlayerStateHeader {
                     version: PLAYER_STATE_HEADER_VERSION,
+                    player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
                     frames_advanced_total: 3,
                     current_frame: Some(2),
                     frame_rate: 12.0,
@@ -3126,6 +3177,7 @@ mod tests {
                 "e".repeat(64),
                 PlayerStateHeader {
                     version: PLAYER_STATE_HEADER_VERSION,
+                    player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
                     frames_advanced_total: 0,
                     current_frame: None,
                     frame_rate: 12.0,
@@ -3207,6 +3259,7 @@ mod tests {
     fn two_pass_restorer_rebuilds_cyclic_typed_nodes() {
         let header = PlayerStateHeader {
             version: PLAYER_STATE_HEADER_VERSION,
+            player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
             frames_advanced_total: 9,
             current_frame: Some(4),
             frame_rate: 12.0,

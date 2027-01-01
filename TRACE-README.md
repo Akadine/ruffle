@@ -80,8 +80,22 @@ implicit archive export for remotely hosted SWFs. Do not wire the core archive
 methods into the Web Player; future web support would require a separate product
 decision and must remain disabled by default.
 
-Core's current full-runtime archive is schema version 64, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
-cursor, and wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with typed node
+## Pre-existing bugs found (not fixed here)
+
+- [Ruffle #23373](https://github.com/ruffle-rs/ruffle/issues/23373): an AVM2-loaded
+  AVM1 root that calls `unloadMovie()` on itself can panic at
+  `core/src/display_object/movie_clip.rs:433` (`replace_movie` asserts that
+  `LoaderInfo` is absent). This is outside the save-state/version work and is
+  intentionally unchanged.
+- `core/src/avm2/globals/error.rs:56-60`: `Error.getStackTrace()` checks
+  `player_version >= 18`, while the adjacent comment says stack traces are
+  always enabled for Flash Player 11.5+ (with SWF version 18+). The PlayerVersion
+  refactor only changed the comparison's type; its threshold/behavior is
+  intentionally unchanged here.
+
+Core's current full-runtime archive is schema version 65, with scalar-header version 4 (effective emulated PlayerVersion,
+frame cursor, scheduler/timer values, AVM1 RNG seed/draw cursor, and wall-clock elapsed time), a stable GC NodeId interner,
+and a validated JSON archive envelope with typed node
 records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
 Production codecs cover AVM1 `MovieClipReference`, values, plain script objects/Array markers, `SuperObject` (`this`
 edge and prototype depth), and MovieClip/Button/EditText wrappers; bytecode-backed functions and captured scopes are
@@ -188,7 +202,11 @@ decoded encoded frames, then rebuilds the decoder on cold restore for
 checkpoint-capable software codecs. Unsupported video backends remain
 fail-closed. A cold-Player integration test also verifies that an attached AVM2
 Video reconnects to the identity-shared NetStream and receives its replayed
-frame.
+frame. Schema 65 stores the effective PlayerVersion in full, including major,
+minor, build, and internal-build components. Desktop initializes a fresh Player
+with that version before preload, and core restore applies it before graph
+restore; legacy headers without a saved version preserve the target Player's
+configured version.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear
