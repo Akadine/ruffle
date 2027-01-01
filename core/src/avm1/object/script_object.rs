@@ -728,7 +728,7 @@ impl<'gc> Object<'gc> {
                 json!({"name":shared_object.borrow().name()}),
             ),
             NativeObject::Sound(sound) => {
-                let (target, position, duration, source, has_instance) = sound
+                let (target, position, duration, source, has_instance, external) = sound
                     .snapshot_wrapper_state()
                     .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
                 avm1_sound_source = source;
@@ -745,6 +745,17 @@ impl<'gc> Object<'gc> {
                         "duration": duration,
                         "has_source": source.is_some(),
                         "has_instance": has_instance,
+                        "external": external.map(|(will_autoplay, transform, load_id)| json!({
+                            "will_autoplay": will_autoplay,
+                            "load_id": load_id,
+                            "transform": {
+                                "volume": transform.volume,
+                                "left_to_left": transform.left_to_left,
+                                "left_to_right": transform.left_to_right,
+                                "right_to_left": transform.right_to_left,
+                                "right_to_right": transform.right_to_right,
+                            },
+                        })),
                     }),
                 )
             }
@@ -2788,6 +2799,37 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 let sound = crate::avm1::globals::sound::Sound::empty(mc, target);
                 sound.set_position(position);
                 sound.set_duration(duration);
+                if !record.payload["native_value"]["external"].is_null() {
+                    let external = &record.payload["native_value"]["external"];
+                    let transform = &external["transform"];
+                    let read_transform = |key: &str| {
+                        transform[key]
+                            .as_i64()
+                            .and_then(|value| i32::try_from(value).ok())
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                    };
+                    sound.restore_external_state(
+                        mc,
+                        Some((
+                            external["will_autoplay"]
+                                .as_bool()
+                                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                            crate::display_object::SoundTransform {
+                                volume: read_transform("volume")?,
+                                left_to_left: read_transform("left_to_left")?,
+                                left_to_right: read_transform("left_to_right")?,
+                                right_to_left: read_transform("right_to_left")?,
+                                right_to_right: read_transform("right_to_right")?,
+                            },
+                            u32::try_from(
+                                external["load_id"]
+                                    .as_u64()
+                                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                            )
+                            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?,
+                        )),
+                    );
+                }
                 Some(NativeObject::Sound(sound))
             }
             Some("local_connection") => {
@@ -3602,7 +3644,7 @@ mod snapshot_tests {
             let NativeObject::Sound(restored_sound) = restored_sound.0.borrow().native else {
                 panic!("AVM1 Sound should retain its native wrapper");
             };
-            let (target, position, duration, sound_handle, has_instance) = restored_sound
+            let (target, position, duration, sound_handle, has_instance, external) = restored_sound
                 .snapshot_wrapper_state()
                 .expect("empty AVM1 Sound should remain restorable");
             assert_eq!(target.unwrap().to_utf8_lossy(), "_root.owner");
@@ -3610,6 +3652,7 @@ mod snapshot_tests {
             assert_eq!(duration, Some(4321));
             assert!(sound_handle.is_none());
             assert!(!has_instance);
+            assert!(external.is_none());
 
             let restored_transform = Object::from_snapshot_node(&graph, ids[6]).unwrap();
             let NativeObject::Transform(restored_transform) = restored_transform.0.borrow().native

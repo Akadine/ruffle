@@ -186,7 +186,10 @@ pub use crate::avm2::object::text_block_object::{
 pub use crate::avm2::object::textformat_object::{
     TextFormatObject, TextFormatObjectWeak, textformat_allocator,
 };
-pub use crate::avm2::object::texture_object::{TextureObject, TextureObjectWeak};
+pub(crate) use crate::avm2::object::texture_object::TextureUpload;
+pub use crate::avm2::object::texture_object::{
+    TextureObject, TextureObjectDescriptor, TextureObjectWeak,
+};
 pub use crate::avm2::object::timer_object::{TimerObject, TimerObjectWeak, timer_allocator};
 pub use crate::avm2::object::vector_object::{VectorObject, VectorObjectWeak, vector_allocator};
 pub use crate::avm2::object::vertex_buffer_3d_object::{

@@ -375,6 +375,29 @@ pub(crate) fn abc_file_sha256(abc: &swf::avm2::types::AbcFile) -> Option<String>
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// State for one of the Stage's stable Stage3D instances.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Stage3DObjectArchiveRecord {
+    /// Index in the Stage's stable four-element `stage3Ds` list.
+    pub stage3d_index: u8,
+    /// Whether the Stage3D is visible.
+    pub visible: bool,
+    /// Exact x-coordinate bits.
+    pub x_bits: u64,
+    /// Exact y-coordinate bits.
+    pub y_bits: u64,
+    /// Pending Context3D profile: 0 baseline, 1 baseline-constrained,
+    /// 2 baseline-extended, 3 standard, 4 standard-constrained, 5 standard-extended.
+    pub requested_profile: Option<u8>,
+    /// Profile for an allocated but untouched Context3D.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ready_profile: Option<u8>,
+    /// Graph node preserving the Context3D wrapper identity.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub context3d_node: Option<u32>,
+}
+
 /// Versioned engine-native snapshot envelope. A complete archive contains all
 /// strongly reachable runtime nodes and their type-specific state.
 #[derive(Clone, Debug, PartialEq)]
@@ -449,6 +472,9 @@ pub struct PlayerStateArchive {
     /// Captured LoaderInfo intrinsic state, keyed by the owning Loader handle.
     #[cfg_attr(feature = "serde", serde(default))]
     pub loader_infos: Vec<LoaderInfoArchiveRecord>,
+    /// Pending Stage3D Context3D requests and Stage3D placement state.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stage3d_objects: Vec<Stage3DObjectArchiveRecord>,
     /// Stable post-frame Loader callback metadata; display roots are graph IDs.
     #[cfg_attr(feature = "serde", serde(default))]
     pub loader_callbacks: Vec<LoaderCallbackArchiveRecord>,
@@ -459,7 +485,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 78;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 81;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1783,6 +1809,17 @@ impl PlayerStateArchive {
             local_connection_messages: Vec::new(),
             active_net_stream_roots: Vec::new(),
             loader_infos: Vec::new(),
+            stage3d_objects: (0_u8..4)
+                .map(|stage3d_index| Stage3DObjectArchiveRecord {
+                    stage3d_index,
+                    visible: true,
+                    x_bits: 0.0_f64.to_bits(),
+                    y_bits: 0.0_f64.to_bits(),
+                    requested_profile: None,
+                    ready_profile: None,
+                    context3d_node: None,
+                })
+                .collect(),
             loader_callbacks: Vec::new(),
             root_nodes: Vec::new(),
             nodes: Vec::new(),
@@ -1800,6 +1837,146 @@ impl PlayerStateArchive {
             }
         {
             return Err(PlayerStateArchiveError::UnsupportedFormat);
+        }
+        let stage3d_state_is_valid = if self.version >= 79 {
+            self.stage3d_objects.len() == 4
+                && self
+                    .nodes
+                    .iter()
+                    .filter(|node| node.type_tag == "ruffle.avm2.context3d_object.v1")
+                    .count()
+                    == self
+                        .stage3d_objects
+                        .iter()
+                        .filter(|stage3d| stage3d.context3d_node.is_some())
+                        .count()
+                && self
+                    .stage3d_objects
+                    .iter()
+                    .enumerate()
+                    .all(|(index, stage3d)| {
+                        stage3d.stage3d_index == index as u8
+                            && match (
+                                stage3d.requested_profile,
+                                stage3d.ready_profile,
+                                stage3d.context3d_node,
+                            ) {
+                                (Some(profile), None, None) => profile <= 5,
+                                (None, None, None) => true,
+                                (None, Some(profile), Some(node_id)) if profile <= 5 => {
+                                    self.nodes.iter().any(|node| {
+                                        node.id.get() == node_id
+                                            && node.type_tag == "ruffle.avm2.context3d_object.v1"
+                                            && node.payload["stage3d_index"].as_u64()
+                                                == Some(index as u64)
+                                            && node.payload["profile"].as_u64()
+                                                == Some(u64::from(profile))
+                                    })
+                                }
+                                _ => false,
+                            }
+                    })
+        } else {
+            true
+        };
+        if !stage3d_state_is_valid {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        let texture_state_is_valid = if self.version >= 80 {
+            self.nodes
+                .iter()
+                .filter(|node| node.type_tag == "ruffle.avm2.texture3d_object.v1")
+                .all(|node| {
+                    let descriptor = &node.payload["descriptor"];
+                    let width = descriptor["width"].as_u64();
+                    let height = descriptor["height"].as_u64();
+                    let format = descriptor["format"].as_u64();
+                    let is_cube = descriptor["is_cube"].as_bool();
+                    let kind = node.payload["texture_kind"].as_str();
+                    let context3d_node = node.payload["context3d_node"]
+                        .as_u64()
+                        .and_then(|id| u32::try_from(id).ok())
+                        .and_then(NodeId::from_u32);
+                    node.payload["kind"] == "texture3d"
+                        && width.is_some_and(|width| width > 0 && width <= u32::MAX as u64)
+                        && height.is_some_and(|height| height > 0 && height <= u32::MAX as u64)
+                        && format.is_some_and(|format| format <= 5)
+                        && is_cube.is_some_and(|is_cube| {
+                            is_cube == (kind == Some("cube")) && (!is_cube || width == height)
+                        })
+                        && descriptor["optimize_for_render_to_texture"].is_boolean()
+                        && descriptor["streaming_levels"]
+                            .as_u64()
+                            .is_some_and(|levels| levels <= u32::MAX as u64)
+                        && matches!(kind, Some("texture" | "rectangle" | "cube"))
+                        && context3d_node.is_some_and(|context3d_node| {
+                            node.strong_refs.first() == Some(&context3d_node)
+                                && node.weak_refs.is_empty()
+                                && node.payload["slots"].as_array().is_some_and(|slots| {
+                                    slots.iter().enumerate().all(|(index, slot)| {
+                                        slot["index"].as_u64() == Some(index as u64)
+                                            && slot.get("value").is_some()
+                                    })
+                                })
+                                && (node.payload["uploads"].is_null()
+                                    || node.payload["uploads"].as_array().is_some_and(|uploads| {
+                                        uploads.iter().all(|upload| {
+                                            let upload_width = upload["width"].as_u64();
+                                            let upload_height = upload["height"].as_u64();
+                                            let upload_side = upload["side"].as_u64();
+                                            let upload_data = upload["data"].as_array();
+                                            upload_width.is_some_and(|upload_width| {
+                                                upload_width > 0
+                                                    && upload_width <= width.unwrap_or(0)
+                                            }) && upload_height.is_some_and(|upload_height| {
+                                                upload_height > 0
+                                                    && upload_height <= height.unwrap_or(0)
+                                            }) && upload_side.is_some_and(|upload_side| {
+                                                if is_cube == Some(true) {
+                                                    upload_side < 6
+                                                } else {
+                                                    upload_side == 0
+                                                }
+                                            }) && upload_data.is_some_and(|data| {
+                                                let maximum = upload_width.and_then(|width| {
+                                                    upload_height.and_then(|height| {
+                                                        let pixels = width
+                                                            .checked_mul(height)?
+                                                            .checked_mul(4)?;
+                                                        let blocks = width
+                                                            .div_ceil(4)
+                                                            .checked_mul(height.div_ceil(4))?
+                                                            .checked_mul(16)?;
+                                                        Some(pixels.max(blocks))
+                                                    })
+                                                });
+                                                maximum.is_some_and(|maximum| {
+                                                    !data.is_empty()
+                                                        && data.len() as u64 <= maximum
+                                                        && data.iter().all(|byte| {
+                                                            byte.as_u64()
+                                                                .is_some_and(|byte| byte <= 255)
+                                                        })
+                                                })
+                                            })
+                                        })
+                                    }))
+                                && self.nodes.iter().any(|context3d| {
+                                    context3d.id == context3d_node
+                                        && context3d.type_tag == "ruffle.avm2.context3d_object.v1"
+                                        && self.stage3d_objects.iter().any(|stage3d| {
+                                            stage3d.context3d_node == Some(context3d_node.get())
+                                                && context3d.payload["stage3d_index"].as_u64()
+                                                    == Some(u64::from(stage3d.stage3d_index))
+                                        })
+                                })
+                        })
+                })
+        } else {
+            true
+        };
+        if !texture_state_is_valid {
+            return Err(PlayerStateArchiveError::InvalidArchive);
         }
         if self.swf_sha256.len() != 64
             || !self.swf_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -1986,6 +2163,31 @@ impl PlayerStateArchive {
             .iter()
             .filter(|node| node.type_tag == "avm1.object.v1" && node.payload["native"] == "sound")
         {
+            if self.version >= 81 && !node.payload["native_value"]["external"].is_null() {
+                let external = &node.payload["native_value"]["external"];
+                let transform = &external["transform"];
+                let valid_transform = [
+                    "volume",
+                    "left_to_left",
+                    "left_to_right",
+                    "right_to_left",
+                    "right_to_right",
+                ]
+                .into_iter()
+                .all(|key| {
+                    transform[key]
+                        .as_i64()
+                        .is_some_and(|value| i32::try_from(value).is_ok())
+                });
+                if external["will_autoplay"].as_bool().is_none()
+                    || external["load_id"]
+                        .as_u64()
+                        .is_none_or(|value| u32::try_from(value).is_err())
+                    || !valid_transform
+                {
+                    return Err(PlayerStateArchiveError::InvalidArchive);
+                }
+            }
             let has_source = node.payload["native_value"]["has_source"]
                 .as_bool()
                 .unwrap_or(false);
@@ -2482,6 +2684,7 @@ pub struct PlayerStateGraphBuilder {
     pending_nodes: std::collections::HashSet<NodeId>,
     native_callable_nodes: HashMap<Vec<usize>, NodeId>,
     avm1_sound_sources: Vec<(NodeId, crate::backend::audio::SoundHandle)>,
+    stage3d_objects: Option<Vec<Stage3DObjectArchiveRecord>>,
 }
 
 impl PlayerStateGraphBuilder {
@@ -2494,6 +2697,7 @@ impl PlayerStateGraphBuilder {
             pending_nodes: std::collections::HashSet::new(),
             native_callable_nodes: HashMap::new(),
             avm1_sound_sources: Vec::new(),
+            stage3d_objects: None,
         }
     }
 
@@ -2556,6 +2760,11 @@ impl PlayerStateGraphBuilder {
     /// Attach audio manager state before final graph validation.
     pub fn set_audio_manager(&mut self, snapshot: AudioManagerSnapshot) {
         self.archive.audio_manager = Some(snapshot);
+    }
+
+    /// Attach Stage3D and Context3D state before final graph validation.
+    pub fn set_stage3d_objects(&mut self, stage3d_objects: Vec<Stage3DObjectArchiveRecord>) {
+        self.stage3d_objects = Some(stage3d_objects);
     }
 
     /// Associate one AVM1 Sound graph node with its live registered source.
@@ -2682,8 +2891,12 @@ impl PlayerStateGraphBuilder {
         if !self.pending_nodes.is_empty() {
             return Err(PlayerStateGraphError::IncompleteNodes);
         }
-        self.archive.validate()?;
-        Ok(self.archive)
+        let mut archive = self.archive;
+        if let Some(stage3d_objects) = self.stage3d_objects {
+            archive.stage3d_objects = stage3d_objects;
+        }
+        archive.validate()?;
+        Ok(archive)
     }
 }
 

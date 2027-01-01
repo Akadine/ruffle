@@ -105,6 +105,26 @@ impl<'gc> ExternalSound<'gc> {
     pub fn load_id(self) -> u32 {
         self.0.load_id.get()
     }
+
+    pub(crate) fn snapshot_state(self) -> Option<(bool, SoundTransform, u32)> {
+        if self.is_streaming() || self.is_loading() {
+            return None;
+        }
+        Some((self.will_autoplay(), self.transform(), self.load_id()))
+    }
+
+    pub(crate) fn from_snapshot(
+        mc: &Mutation<'gc>,
+        will_autoplay: bool,
+        transform: SoundTransform,
+        load_id: u32,
+    ) -> Self {
+        let external = Self::empty(mc, false, load_id);
+        external.0.will_autoplay.set(will_autoplay);
+        external.0.transform.set(transform);
+        external.0.is_loading.set(false);
+        external
+    }
 }
 
 /// A `Sound` object that is tied to a sound from the `AudioBackend`.
@@ -188,17 +208,33 @@ impl<'gc> Sound<'gc> {
         Option<u32>,
         Option<SoundHandle>,
         bool,
+        Option<(bool, SoundTransform, u32)>,
     )> {
-        if self.external().is_some() {
-            return None;
-        }
+        let external = match self.external() {
+            Some(external) => Some(external.snapshot_state()?),
+            None => None,
+        };
         Some((
             self.0.target,
             self.position(),
             self.duration(),
             self.sound(),
             self.sound_instance().is_some(),
+            external,
         ))
+    }
+
+    pub(crate) fn restore_external_state(
+        self,
+        mc: &Mutation<'gc>,
+        state: Option<(bool, SoundTransform, u32)>,
+    ) {
+        if let Some((will_autoplay, transform, load_id)) = state {
+            self.set_external(
+                mc,
+                ExternalSound::from_snapshot(mc, will_autoplay, transform, load_id),
+            );
+        }
     }
 
     pub(crate) fn restore_source_handle(self, sound: SoundHandle) {

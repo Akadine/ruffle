@@ -185,6 +185,19 @@ fail-closed.
 Schema 78 stores the raw AVM2 Date timestamp bits, preserving fractional,
 out-of-chrono-range, and invalid Date values; earlier archives' integer
 `timestamp_ms` payloads remain readable.
+Schema 79 stores Stage3D visibility and placement, pending Context3D requests,
+Stage3D wrapper identity, and untouched Context3D identity/profile. Cold restore
+creates an empty Context3D against the target renderer. Context3D instances
+touched by renderer commands and their resources remain fail-closed until typed
+resource and redraw-state snapshots are implemented.
+Schema 80 adds Texture3D wrapper nodes with their typed descriptor and
+Context3D edge, plus ordered snapshots of successful pixel uploads. Cold restore
+recreates texture resources against the target renderer and replays those
+uploads in order. Context3D renderer state outside these texture uploads remains
+fail-closed.
+Schema 81 preserves completed, non-streaming AVM1 `Sound.loadSound()` wrapper
+state and its registered source through the existing sound-source graph. In-flight
+and streaming external sounds remain fail-closed.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
@@ -195,13 +208,14 @@ restore, including AVM1 queued messages. Transaction rollback also checkpoints
 NetStream source/manager state and AVM1/AVM2 LocalConnection registrations,
 queued messages, and wrapper handles. Desktop disables Save State while unsupported
 active runtime roots are present. Completed one-off URL requests, URL buttons, and external
-child SWFs do not permanently block saving. Pending or active Stage3D Context3D
-sessions also block saving: TextureObject uploads (including `ATFTextureData`
-uploaded through Flash APIs), GPU buffers/programs, and renderer-context state
-are not archived or recreated. With the `jpegxr` feature enabled, TextureObject
-retains the latest raw ATF payload per texture side and clears it when that side
-is overwritten by a non-ATF upload; this upload data is not yet serialized or
-rehydrated by player archives. AudioManager global
+child SWFs do not permanently block saving. Pending Context3D requests and
+untouched Context3D wrappers are archived; once a Context3D has issued a
+renderer command, saving remains fail-closed because TextureObject uploads
+(including `ATFTextureData` uploaded through Flash APIs), GPU buffers/programs,
+and renderer-context state are not archived or recreated. With the `jpegxr`
+feature enabled, TextureObject retains the latest raw ATF payload per texture
+side and clears it when that side is overwritten by a non-ATF upload; this data
+is not yet serialized or rehydrated by player archives. AudioManager global
 transform/buffer configuration and each DisplayObject's sound transform,
 scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.
 
