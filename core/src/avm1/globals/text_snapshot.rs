@@ -1,7 +1,8 @@
 //! TextSnapshot object
 
-use gc_arena::Collect;
+use gc_arena::{Collect, Mutation};
 use ruffle_common::avm_string::AvmString;
+use ruffle_wstr::WString;
 
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
@@ -31,6 +32,14 @@ impl<'gc> TextSnapshotObject<'gc> {
 
     pub fn text_snapshot(self) -> TextSnapshot<'gc> {
         self.0
+    }
+
+    pub(crate) fn snapshot_chunks(self) -> Vec<(WString, usize)> {
+        self.0.snapshot_chunks()
+    }
+
+    pub(crate) fn from_snapshot_chunks(mc: &Mutation<'gc>, chunks: Vec<(WString, usize)>) -> Self {
+        Self(TextSnapshot::from_snapshot_chunks(mc, chunks))
     }
 }
 

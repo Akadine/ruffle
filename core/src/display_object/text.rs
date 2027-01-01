@@ -346,7 +346,7 @@ pub struct TextSnapshotData<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 struct TextSnapshotChunk<'gc> {
-    object: Text<'gc>,
+    object: Option<Text<'gc>>,
     #[collect(require_static)]
     text: WString,
     global_index: usize,
@@ -372,7 +372,7 @@ impl<'gc> TextSnapshot<'gc> {
             {
                 let len = text.len();
                 chunks.push(TextSnapshotChunk {
-                    object,
+                    object: Some(object),
                     text,
                     global_index: index,
                 });
@@ -385,6 +385,30 @@ impl<'gc> TextSnapshot<'gc> {
 
     pub fn count(self) -> usize {
         self.0.chunks.iter().map(|c| c.text.len()).sum()
+    }
+
+    pub(crate) fn snapshot_chunks(self) -> Vec<(WString, usize)> {
+        self.0
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.text.clone(), chunk.global_index))
+            .collect()
+    }
+
+    pub(crate) fn from_snapshot_chunks(mc: &Mutation<'gc>, chunks: Vec<(WString, usize)>) -> Self {
+        Self(Gc::new(
+            mc,
+            TextSnapshotData {
+                chunks: chunks
+                    .into_iter()
+                    .map(|(text, global_index)| TextSnapshotChunk {
+                        object: None,
+                        text,
+                        global_index,
+                    })
+                    .collect(),
+            },
+        ))
     }
 
     pub fn get_text(self, from: i32, to: i32, include_newlines: bool) -> WString {

@@ -18,6 +18,7 @@ use crate::avm1::globals::local_connection::{LocalConnection, LocalConnectionRes
 use crate::avm1::globals::netconnection::{NetConnection, NetConnectionRestoreState};
 use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
+use crate::avm1::globals::text_snapshot::TextSnapshotObject;
 use crate::avm1::globals::transform::TransformObject;
 use crate::avm1::globals::xml::XmlRestoreBackup;
 use crate::avm1::globals::xml_socket::{XmlSocket, XmlSocketRestoreState};
@@ -690,6 +691,22 @@ impl<'gc> Object<'gc> {
                             .unwrap_or(serde_json::Value::Null),
                     )
                 }
+                NativeObject::TextSnapshot(snapshot) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "text_snapshot",
+                    true,
+                    None,
+                    json!({
+                        "chunks": snapshot
+                            .snapshot_chunks()
+                            .iter()
+                            .map(|(text, global_index)| json!({
+                                "text": SnapshotString::from_wstr(text.as_wstr()).to_json_value(),
+                                "global_index": global_index,
+                            }))
+                            .collect::<Vec<_>>(),
+                    }),
+                ),
                 NativeObject::SharedObject(shared_object) => (
                     OBJECT_SNAPSHOT_TYPE_TAG,
                     "shared_object",
@@ -2108,6 +2125,34 @@ fn snapshot_node_id_from_json(
         .ok_or(PlayerStateRestoreError::InvalidNodeData)
 }
 
+fn text_snapshot_chunks_from_json(
+    value: &serde_json::Value,
+) -> Result<Vec<(WString, usize)>, PlayerStateRestoreError> {
+    let chunks = value["chunks"]
+        .as_array()
+        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+    let mut expected_global_index = 0usize;
+    chunks
+        .iter()
+        .map(|chunk| {
+            let text = SnapshotString::from_json_value(&chunk["text"])
+                .and_then(|text| text.to_wstring())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let global_index = chunk["global_index"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            if global_index != expected_global_index {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            expected_global_index = expected_global_index
+                .checked_add(text.len())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            Ok((text, global_index))
+        })
+        .collect()
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2143,6 +2188,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             Some("transform")
                 if payload["native_value"].is_null()
                     || payload["native_value"]["clip_reference"].as_u64().is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("text_snapshot")
+                if text_snapshot_chunks_from_json(&payload["native_value"]).is_ok() =>
             {
                 NativeObject::None
             }
@@ -2270,6 +2320,12 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     TransformObject::from_snapshot_reference(clip),
                 ))
             }
+            Some("text_snapshot") => Some(NativeObject::TextSnapshot(
+                TextSnapshotObject::from_snapshot_chunks(
+                    mc,
+                    text_snapshot_chunks_from_json(&record.payload["native_value"])?,
+                ),
+            )),
             Some("string") => Some(NativeObject::String(snapshot_string_from_json(
                 mc,
                 &record.payload["native_value"],
@@ -2884,6 +2940,15 @@ mod snapshot_tests {
             let unbound_transform = Object::new_without_proto(mc);
             unbound_transform.0.borrow_mut(mc).native =
                 NativeObject::Transform(TransformObject::from_snapshot_reference(None));
+            let text_snapshot = Object::new_without_proto(mc);
+            text_snapshot.0.borrow_mut(mc).native =
+                NativeObject::TextSnapshot(TextSnapshotObject::from_snapshot_chunks(
+                    mc,
+                    vec![
+                        (WStr::from_units(b"first").to_owned(), 0),
+                        (WStr::from_units(b"text").to_owned(), 5),
+                    ],
+                ));
             let objects = [
                 boxed_bool,
                 boxed_number,
@@ -2893,6 +2958,7 @@ mod snapshot_tests {
                 boxed_sound,
                 transform,
                 unbound_transform,
+                text_snapshot,
             ];
             let mut writer = PlayerStateGraphBuilder::new(
                 "4".repeat(64),
@@ -2988,6 +3054,22 @@ mod snapshot_tests {
                 restored_unbound_transform.0.borrow().native,
                 NativeObject::Transform(transform) if transform.snapshot_reference().is_none()
             ));
+            let restored_text_snapshot = Object::from_snapshot_node(&graph, ids[8]).unwrap();
+            let NativeObject::TextSnapshot(restored_text_snapshot) =
+                restored_text_snapshot.0.borrow().native
+            else {
+                panic!("AVM1 TextSnapshot should retain its native wrapper");
+            };
+            let restored_text_snapshot = restored_text_snapshot.text_snapshot();
+            assert_eq!(restored_text_snapshot.count(), 9);
+            assert_eq!(
+                restored_text_snapshot.get_text(0, 9, true).to_utf8_lossy(),
+                "first\ntext"
+            );
+            assert_eq!(
+                restored_text_snapshot.find_text(0, WStr::from_units(b"TEXT"), false),
+                5
+            );
         });
     }
 }
