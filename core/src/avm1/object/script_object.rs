@@ -26,6 +26,7 @@ use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::object_reference::MovieClipReference;
 use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
+use crate::avm1::runtime::TextFormatSnapshot;
 use crate::avm1::xml::XmlNodeRestoreBackup;
 use crate::avm1::{Avm1ValueSnapshot, ObjectPtr, Value};
 use crate::backend::audio::{SoundHandle, SoundInstanceHandle};
@@ -706,6 +707,13 @@ impl<'gc> Object<'gc> {
                             }))
                             .collect::<Vec<_>>(),
                     }),
+                ),
+                NativeObject::TextFormat(format) => (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "text_format",
+                    true,
+                    None,
+                    TextFormatSnapshot::from_format(&format.borrow()).to_json_value(),
                 ),
                 NativeObject::SharedObject(shared_object) => (
                     OBJECT_SNAPSHOT_TYPE_TAG,
@@ -2196,6 +2204,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("text_format")
+                if TextFormatSnapshot::from_json_value(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
             Some("shared_object") if payload["native_value"]["name"].as_str().is_some() => {
                 NativeObject::None
             }
@@ -2326,6 +2339,12 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     text_snapshot_chunks_from_json(&record.payload["native_value"])?,
                 ),
             )),
+            Some("text_format") => {
+                let format = TextFormatSnapshot::from_json_value(&record.payload["native_value"])
+                    .and_then(|snapshot| snapshot.to_format())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                Some(NativeObject::TextFormat(Gc::new(mc, RefCell::new(format))))
+            }
             Some("string") => Some(NativeObject::String(snapshot_string_from_json(
                 mc,
                 &record.payload["native_value"],
@@ -2949,6 +2968,33 @@ mod snapshot_tests {
                         (WStr::from_units(b"text").to_owned(), 5),
                     ],
                 ));
+            let mut text_format_data = TextFormat::empty();
+            text_format_data.font = Some(WStr::from_units(b"Archive Sans").to_owned());
+            text_format_data.size = Some(17.5);
+            text_format_data.color = Some(swf::Color {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+                a: 0x78,
+            });
+            text_format_data.align = Some(swf::TextAlign::Center);
+            text_format_data.bold = Some(true);
+            text_format_data.tab_stops = Some(vec![4.5, 19.25]);
+            text_format_data.target = Some(WStr::from_units(b"_blank").to_owned());
+            let format_payload = TextFormatSnapshot::from_format(&text_format_data).to_json_value();
+            assert!(TextFormatSnapshot::from_json_value(&format_payload).is_some());
+            let mut malformed_format_payload = format_payload.clone();
+            malformed_format_payload
+                .as_object_mut()
+                .unwrap()
+                .remove("bold");
+            assert!(TextFormatSnapshot::from_json_value(&malformed_format_payload).is_none());
+            let mut invalid_align_payload = format_payload;
+            invalid_align_payload["align"] = serde_json::json!(9);
+            assert!(TextFormatSnapshot::from_json_value(&invalid_align_payload).is_none());
+            let text_format = Object::new_without_proto(mc);
+            text_format.0.borrow_mut(mc).native =
+                NativeObject::TextFormat(Gc::new(mc, RefCell::new(text_format_data)));
             let objects = [
                 boxed_bool,
                 boxed_number,
@@ -2959,6 +3005,7 @@ mod snapshot_tests {
                 transform,
                 unbound_transform,
                 text_snapshot,
+                text_format,
             ];
             let mut writer = PlayerStateGraphBuilder::new(
                 "4".repeat(64),
@@ -3069,6 +3116,37 @@ mod snapshot_tests {
             assert_eq!(
                 restored_text_snapshot.find_text(0, WStr::from_units(b"TEXT"), false),
                 5
+            );
+            let restored_text_format = Object::from_snapshot_node(&graph, ids[9]).unwrap();
+            let NativeObject::TextFormat(restored_text_format) =
+                restored_text_format.0.borrow().native
+            else {
+                panic!("AVM1 TextFormat should retain its native wrapper");
+            };
+            let restored_text_format = restored_text_format.borrow();
+            assert_eq!(
+                restored_text_format.font.as_deref(),
+                Some(WStr::from_units(b"Archive Sans"))
+            );
+            assert_eq!(
+                restored_text_format.size.map(f64::to_bits),
+                Some(17.5f64.to_bits())
+            );
+            assert_eq!(
+                restored_text_format.color,
+                Some(swf::Color {
+                    r: 0x12,
+                    g: 0x34,
+                    b: 0x56,
+                    a: 0x78,
+                })
+            );
+            assert_eq!(restored_text_format.align, Some(swf::TextAlign::Center));
+            assert_eq!(restored_text_format.bold, Some(true));
+            assert_eq!(restored_text_format.tab_stops, Some(vec![4.5, 19.25]));
+            assert_eq!(
+                restored_text_format.target.as_deref(),
+                Some(WStr::from_units(b"_blank"))
             );
         });
     }

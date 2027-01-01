@@ -478,7 +478,7 @@ struct EditTextDisplaySnapshot {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-struct TextFormatSnapshot {
+pub(crate) struct TextFormatSnapshot {
     font: Option<SnapshotString>,
     size_bits: Option<u64>,
     color: Option<[u8; 4]>,
@@ -511,7 +511,7 @@ struct TextFormatSpanSnapshot {
 }
 
 impl TextFormatSnapshot {
-    fn from_format(format: &TextFormat) -> Self {
+    pub(crate) fn from_format(format: &TextFormat) -> Self {
         Self {
             font: format
                 .font
@@ -553,7 +553,7 @@ impl TextFormatSnapshot {
         }
     }
 
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         self.font
             .as_ref()
             .is_none_or(|value| value.to_wstring().is_some())
@@ -585,7 +585,7 @@ impl TextFormatSnapshot {
                 .is_none_or(|stops| stops.iter().all(|bits| f64::from_bits(*bits).is_finite()))
     }
 
-    fn to_format(&self) -> Option<TextFormat> {
+    pub(crate) fn to_format(&self) -> Option<TextFormat> {
         if !self.is_valid() {
             return None;
         }
@@ -627,6 +627,115 @@ impl TextFormatSnapshot {
             }),
         })
     }
+
+    pub(crate) fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "font": self.font.as_ref().map(SnapshotString::to_json_value),
+            "size_bits": self.size_bits,
+            "color": self.color,
+            "align": self.align,
+            "bold": self.bold,
+            "italic": self.italic,
+            "underline": self.underline,
+            "left_margin_bits": self.left_margin_bits,
+            "right_margin_bits": self.right_margin_bits,
+            "indent_bits": self.indent_bits,
+            "block_indent_bits": self.block_indent_bits,
+            "kerning": self.kerning,
+            "leading_bits": self.leading_bits,
+            "letter_spacing_bits": self.letter_spacing_bits,
+            "tab_stops_bits": self.tab_stops_bits,
+            "bullet": self.bullet,
+            "url": self.url.as_ref().map(SnapshotString::to_json_value),
+            "target": self.target.as_ref().map(SnapshotString::to_json_value),
+            "display": self.display,
+        })
+    }
+
+    pub(crate) fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        let snapshot = Self {
+            font: optional_snapshot_string(value.get("font")?)?,
+            size_bits: optional_u64(value.get("size_bits")?)?,
+            color: optional_color(value.get("color")?)?,
+            align: optional_u8(value.get("align")?)?,
+            bold: optional_bool(value.get("bold")?)?,
+            italic: optional_bool(value.get("italic")?)?,
+            underline: optional_bool(value.get("underline")?)?,
+            left_margin_bits: optional_u64(value.get("left_margin_bits")?)?,
+            right_margin_bits: optional_u64(value.get("right_margin_bits")?)?,
+            indent_bits: optional_u64(value.get("indent_bits")?)?,
+            block_indent_bits: optional_u64(value.get("block_indent_bits")?)?,
+            kerning: optional_bool(value.get("kerning")?)?,
+            leading_bits: optional_u64(value.get("leading_bits")?)?,
+            letter_spacing_bits: optional_u64(value.get("letter_spacing_bits")?)?,
+            tab_stops_bits: optional_u64_vec(value.get("tab_stops_bits")?)?,
+            bullet: optional_bool(value.get("bullet")?)?,
+            url: optional_snapshot_string(value.get("url")?)?,
+            target: optional_snapshot_string(value.get("target")?)?,
+            display: optional_u8(value.get("display")?)?,
+        };
+        snapshot.is_valid().then_some(snapshot)
+    }
+}
+
+fn optional_u64(value: &serde_json::Value) -> Option<Option<u64>> {
+    if value.is_null() {
+        Some(None)
+    } else {
+        Some(Some(value.as_u64()?))
+    }
+}
+
+fn optional_u8(value: &serde_json::Value) -> Option<Option<u8>> {
+    match optional_u64(value)? {
+        Some(value) => Some(Some(u8::try_from(value).ok()?)),
+        None => Some(None),
+    }
+}
+
+fn optional_bool(value: &serde_json::Value) -> Option<Option<bool>> {
+    if value.is_null() {
+        Some(None)
+    } else {
+        Some(Some(value.as_bool()?))
+    }
+}
+
+fn optional_snapshot_string(value: &serde_json::Value) -> Option<Option<SnapshotString>> {
+    if value.is_null() {
+        Some(None)
+    } else {
+        Some(Some(SnapshotString::from_json_value(value)?))
+    }
+}
+
+fn optional_color(value: &serde_json::Value) -> Option<Option<[u8; 4]>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    let color = value.as_array()?;
+    if color.len() != 4 {
+        return None;
+    }
+    Some(Some([
+        u8::try_from(color[0].as_u64()?).ok()?,
+        u8::try_from(color[1].as_u64()?).ok()?,
+        u8::try_from(color[2].as_u64()?).ok()?,
+        u8::try_from(color[3].as_u64()?).ok()?,
+    ]))
+}
+
+fn optional_u64_vec(value: &serde_json::Value) -> Option<Option<Vec<u64>>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    Some(Some(
+        value
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_u64)
+            .collect::<Option<Vec<_>>>()?,
+    ))
 }
 
 impl EditTextDisplaySnapshot {

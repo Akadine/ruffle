@@ -212,7 +212,8 @@ identity, StreamManager root, and live backend decoder handle survive rollback
 and remain usable. Schema 65 stores the effective PlayerVersion in full, including major,
 minor, build, and internal-build components. Schema 66 graph-archives AVM1 Transform
 wrappers with their MovieClipReference path and cached weak target edge. Schema 67
-preserves AVM1 TextSnapshot captured text chunks and offsets. Desktop initializes a fresh Player
+preserves AVM1 TextSnapshot captured text chunks and offsets. Schema 68 preserves
+AVM1 TextFormat's supported formatting payload. Desktop initializes a fresh Player
 with that version before preload, and core restore applies it before graph
 restore; legacy headers without a saved version preserve the target Player's
 configured version. If graph restoration fails late, the target's prior version
