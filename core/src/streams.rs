@@ -408,11 +408,15 @@ impl<'gc> NetStream<'gc> {
                 header,
                 video_stream: None,
                 frame_id: 0,
-            }) => Some(FlvHeaderSnapshot {
-                version: header.version,
-                type_flags: header.type_flags.bits(),
-                data_offset: header.data_offset,
-            }),
+            }) if usize::try_from(header.data_offset).ok() == Some(source.offset.get())
+                && source.preload_offset.get() == source.offset.get() =>
+            {
+                Some(FlvHeaderSnapshot {
+                    version: header.version,
+                    type_flags: header.type_flags.bits(),
+                    data_offset: header.data_offset,
+                })
+            }
             _ => return None,
         };
         if source.offset.get() > source.buffer.borrow().as_slice().data().len()
