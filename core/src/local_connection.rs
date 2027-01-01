@@ -160,14 +160,27 @@ impl<'gc> LocalConnections<'gc> {
         !self.messages.is_empty()
     }
 
-    pub(crate) fn avm1_registration_roots(&self) -> Option<Vec<Avm1Object<'gc>>> {
+    pub(crate) fn avm1_registration_roots(&self) -> Vec<Avm1Object<'gc>> {
         self.connections
             .values()
-            .map(|connection| match connection {
+            .filter_map(|connection| match connection {
                 LocalConnectionKind::Avm1(object) => Some(*object),
                 LocalConnectionKind::Avm2(..) => None,
             })
             .collect()
+    }
+
+    pub(crate) fn avm2_registration_states(
+        &self,
+    ) -> Option<Vec<(Avm2Domain<'gc>, LocalConnectionObject<'gc>, WString)>> {
+        let mut states = Vec::new();
+        for connection in self.connections.values() {
+            let LocalConnectionKind::Avm2(domain, object) = connection else {
+                continue;
+            };
+            states.push((*domain, *object, object.connection_name()?));
+        }
+        Some(states)
     }
 
     pub(crate) fn avm1_queued_message_states(&self) -> Option<Vec<QueuedMessageArchiveState<'gc>>> {
@@ -217,6 +230,24 @@ impl<'gc> LocalConnections<'gc> {
         }
         self.connections
             .insert(AvmString::new(gc, name), LocalConnectionKind::Avm1(object));
+        true
+    }
+
+    pub(crate) fn restore_avm2_registration(
+        &mut self,
+        gc: &Mutation<'gc>,
+        domain: Avm2Domain<'gc>,
+        object: LocalConnectionObject<'gc>,
+        name: WString,
+    ) -> bool {
+        if self.connections.contains_key(name.as_wstr()) {
+            return false;
+        }
+        object.restore_connection_name(name.clone());
+        self.connections.insert(
+            AvmString::new(gc, name),
+            LocalConnectionKind::Avm2(domain, object),
+        );
         true
     }
 

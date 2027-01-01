@@ -15,9 +15,9 @@ use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, ContentElementObject, DateObject,
     DictionaryObject, DispatchObject, DispatchObjectData, ElementData, ElementFormatObject,
     FontDescriptionObject, FunctionObject, FunctionObjectData, LoaderInfoObject, LoaderStream,
-    NamespaceObject, NetStreamObject, Object, RegExpObject, ScriptObject, ScriptObjectData,
-    ScriptObjectWrapper, SharedObjectObject, SoundChannelObject, SoundObject, StageObject,
-    StyleSheetObject, TObject, TabStopObject, TextBlockObject, VectorObject,
+    LocalConnectionObject, NamespaceObject, NetStreamObject, Object, RegExpObject, ScriptObject,
+    ScriptObjectData, ScriptObjectWrapper, SharedObjectObject, SoundChannelObject, SoundObject,
+    StageObject, StyleSheetObject, TObject, TabStopObject, TextBlockObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -55,6 +55,7 @@ pub(crate) const SHARED_OBJECT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.shared_objec
 pub(crate) const SOUND_CHANNEL_OBJECT_TYPE_TAG: &str = "ruffle.avm2.sound_channel_object.v1";
 pub(crate) const SOUND_OBJECT_TYPE_TAG: &str = "ruffle.avm2.sound_object.v1";
 pub(crate) const NET_STREAM_OBJECT_TYPE_TAG: &str = "ruffle.avm2.net_stream_object.v1";
+pub(crate) const LOCAL_CONNECTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.local_connection_object.v1";
 
 pub(crate) fn resolve_sound_object_class<'gc>(
     context: &mut UpdateContext<'gc>,
@@ -242,10 +243,14 @@ pub(crate) fn resolve_fte_playerglobal_class<'gc>(
         "TextElement" => activation.avm2().class_defs().textelement,
         "GroupElement" => activation.avm2().class_defs().groupelement,
         "FontDescription" | "ElementFormat" | "TabStop" | "SpaceJustifier"
-        | "EastAsianJustifier" | "GraphicElement" => {
-            let package = activation
-                .strings()
-                .intern_static(WStr::from_units(b"flash.text.engine"));
+        | "EastAsianJustifier" | "GraphicElement" | "LocalConnection" => {
+            let package = activation.strings().intern_static(WStr::from_units(
+                if local_name == "LocalConnection" {
+                    b"flash.net" as &'static [u8]
+                } else {
+                    b"flash.text.engine" as &'static [u8]
+                },
+            ));
             let class_name = match local_name {
                 "FontDescription" => b"FontDescription" as &'static [u8],
                 "ElementFormat" => b"ElementFormat" as &'static [u8],
@@ -253,6 +258,7 @@ pub(crate) fn resolve_fte_playerglobal_class<'gc>(
                 "SpaceJustifier" => b"SpaceJustifier" as &'static [u8],
                 "EastAsianJustifier" => b"EastAsianJustifier" as &'static [u8],
                 "GraphicElement" => b"GraphicElement" as &'static [u8],
+                "LocalConnection" => b"LocalConnection" as &'static [u8],
                 _ => unreachable!(),
             };
             let name = activation
@@ -1787,6 +1793,9 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                 // SAFETY: this tag is allocated by NetStreamObjectNodeCodec.
                 NetStreamObject(unsafe { Gc::cast(graph.get_erased(id)?) }),
             )),
+            Some(LOCAL_CONNECTION_OBJECT_TYPE_TAG) => Ok(Object::LocalConnectionObject(
+                LocalConnectionObject::from_snapshot_erased(graph.get_erased(id)?),
+            )),
             Some(SCRIPT_OBJECT_TYPE_TAG) => {
                 // SAFETY: the graph tag identifies a ScriptObjectData allocation.
                 let object =
@@ -2838,6 +2847,130 @@ impl<'gc> PlayerStateNodeCodec<'gc> for SoundObjectNodeCodec<'gc> {
             Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
         };
         sound.set_id3(mc, id3);
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct LocalConnectionObjectNodeCodec<'gc> {
+    classes: HashMap<ClassSnapshotKey, ClassObject<'gc>>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for LocalConnectionObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        LOCAL_CONNECTION_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"] != "local_connection"
+            || !payload["properties"].is_array()
+            || !payload["slots"].is_array()
+            || payload["client"].as_u64().is_none()
+            || payload["base_prototype_is_default"].as_bool().is_none()
+            || !(payload["base_prototype"].is_null()
+                || payload["base_prototype"].as_u64().is_some())
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let key = class_key_from_json(&payload["class"])?;
+        let class = self
+            .classes
+            .get(&key)
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(Gc::erase(
+            LocalConnectionObject::from_snapshot_shell(mc, class).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if !record.weak_refs.is_empty() || record.payload["kind"] != "local_connection" {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let key = class_key_from_json(&record.payload["class"])?;
+        let class = self
+            .classes
+            .get(&key)
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let local_connection = LocalConnectionObject::from_snapshot_erased(shell);
+        let base = local_connection.gc_base();
+        if local_connection.instance_class() != class.inner_class_definition() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            base,
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let wrapper = ScriptObjectWrapper(base);
+        let base_prototype_is_default = record.payload["base_prototype_is_default"]
+            .as_bool()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let base_prototype = if record.payload["base_prototype"].is_null() {
+            None
+        } else {
+            let id = record.payload["base_prototype"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            expected_refs.push(id);
+            Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+        };
+        if base_prototype_is_default {
+            if base_prototype.is_some()
+                || !wrapper
+                    .proto()
+                    .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+            {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+        } else {
+            wrapper.set_proto_option(mc, base_prototype);
+        }
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != wrapper.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (slot_id, slot) in slots.iter().enumerate() {
+            let value = Avm2ValueSnapshot::from_json_value(slot)?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            wrapper.set_slot(
+                slot_id,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        let client_id = record.payload["client"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        expected_refs.push(client_id);
+        local_connection.set_client(
+            mc,
+            Avm2ObjectNodeCodec::object_from_graph(graph, client_id)?,
+        );
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -8797,7 +8930,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
         }
     }
     for record in archive.nodes.iter().filter(|node| {
-        node.type_tag == CUSTOM_SCRIPT_OBJECT_TYPE_TAG || node.type_tag == CLASS_OBJECT_TYPE_TAG
+        node.type_tag == CUSTOM_SCRIPT_OBJECT_TYPE_TAG
+            || node.type_tag == CLASS_OBJECT_TYPE_TAG
+            || node.type_tag == LOCAL_CONNECTION_OBJECT_TYPE_TAG
     }) {
         let class_key = class_key_from_json(&record.payload["class"])?;
         if !custom_classes.contains_key(&class_key) {
@@ -9234,6 +9369,9 @@ pub(crate) fn player_state_node_codecs<'gc>(
                 .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
         }),
         Box::new(Avm2CustomScriptObjectNodeCodec {
+            classes: custom_classes.clone(),
+        }),
+        Box::new(LocalConnectionObjectNodeCodec {
             classes: custom_classes,
         }),
         Box::new(Avm2FunctionObjectNodeCodec {
@@ -9475,6 +9613,99 @@ fn snapshot_sound_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_local_connection_object<'gc>(
+    local_connection: LocalConnectionObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let class = local_connection
+        .instance_class()
+        .class_object()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let class_definition = class.inner_class_definition();
+    let class_index = class_definition
+        .abc_class_index()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let unit = class_definition
+        .translation_unit()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let unit_id = context
+        .avm2
+        .translation_unit_id(context.gc_context, unit)
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let (id, is_new) = graph.begin_node(local_connection.0, LOCAL_CONNECTION_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+
+    let base = local_connection.gc_base();
+    let wrapper = ScriptObjectWrapper(base);
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in wrapper.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+
+    let prototype = wrapper.proto();
+    let base_prototype_is_default =
+        prototype.is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()));
+    let base_prototype = if base_prototype_is_default {
+        None
+    } else if let Some(prototype) = prototype {
+        let node = snapshot_object_root(prototype, context, graph)?;
+        strong_refs.push(node);
+        Some(node)
+    } else {
+        None
+    };
+
+    let mut slots = Vec::new();
+    for slot_id in 0..wrapper.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(wrapper.get_slot(slot_id), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(value.to_json_value());
+    }
+    let client = snapshot_object_root(local_connection.client(), context, graph)?;
+    strong_refs.push(client);
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"local_connection",
+            "class":{"unit_id":unit_id,"class_index":class_index},
+            "properties":properties,
+            "slots":slots,
+            "base_prototype_is_default":base_prototype_is_default,
+            "base_prototype":base_prototype.map(NodeId::get),
+            "client":client.get(),
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 fn snapshot_net_stream_object<'gc>(
     net_stream: NetStreamObject<'gc>,
     context: &mut UpdateContext<'gc>,
@@ -9577,6 +9808,9 @@ pub(crate) fn snapshot_object_root<'gc>(
 ) -> Result<NodeId, PlayerStateGraphError> {
     if let Object::NetStreamObject(net_stream) = object {
         return snapshot_net_stream_object(net_stream, context, graph);
+    }
+    if let Object::LocalConnectionObject(local_connection) = object {
+        return snapshot_local_connection_object(local_connection, context, graph);
     }
     if let Object::SoundObject(sound) = object {
         return snapshot_sound_object(sound, context, graph);

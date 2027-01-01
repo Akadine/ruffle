@@ -437,6 +437,9 @@ pub struct PlayerStateArchive {
     /// AVM1 LocalConnection listener roots retained by the local runtime manager.
     #[cfg_attr(feature = "serde", serde(default))]
     pub local_connection_roots: Vec<NodeId>,
+    /// AVM2 LocalConnection listener roots retained by the local runtime manager.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avm2_local_connection_roots: Vec<Avm2LocalConnectionArchiveRecord>,
     /// AVM1 LocalConnection messages waiting for the next connection update.
     #[cfg_attr(feature = "serde", serde(default))]
     pub local_connection_messages: Vec<LocalConnectionMessageArchiveRecord>,
@@ -456,7 +459,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 74;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 75;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -636,6 +639,18 @@ pub struct LocalConnectionMessageArchiveRecord {
     pub source: NodeId,
     /// Failure is fixed at send time; messages retain their target and AMF arguments.
     pub kind: LocalConnectionMessageArchiveKind,
+}
+
+/// One AVM2 LocalConnection listener registered in an ApplicationDomain.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Avm2LocalConnectionArchiveRecord {
+    /// Graph node for the LocalConnection object.
+    pub node_id: NodeId,
+    /// ApplicationDomain used for callback lookup.
+    pub domain_id: u32,
+    /// Canonical listener key retained by the LocalConnection manager.
+    pub name: SnapshotString,
 }
 
 /// Delivery payload for a queued AVM1 LocalConnection message.
@@ -1741,6 +1756,7 @@ impl PlayerStateArchive {
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             local_connection_roots: Vec::new(),
+            avm2_local_connection_roots: Vec::new(),
             local_connection_messages: Vec::new(),
             active_net_stream_roots: Vec::new(),
             loader_infos: Vec::new(),
@@ -1823,6 +1839,7 @@ impl PlayerStateArchive {
                     | 71
                     | 72
                     | 73
+                    | 74
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || !match self.header.version {
@@ -2220,6 +2237,25 @@ impl PlayerStateArchive {
                             || !is_valid_local_connection_arguments(arguments)
                     }
                 }
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
+        let mut avm2_local_connection_roots = std::collections::HashSet::new();
+        if self.avm2_local_connection_roots.iter().any(|listener| {
+            !avm2_local_connection_roots.insert(listener.node_id)
+                || !self.root_nodes.contains(&listener.node_id)
+                || !self
+                    .avm2_domains
+                    .get(listener.domain_id as usize)
+                    .is_some_and(|domain| domain.id == listener.domain_id && domain.live)
+                || listener.name.to_wstring().is_none()
+                || self
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == listener.node_id)
+                    .is_none_or(|node| {
+                        node.type_tag != crate::avm2::player_state::LOCAL_CONNECTION_OBJECT_TYPE_TAG
+                    })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }

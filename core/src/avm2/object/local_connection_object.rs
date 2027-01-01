@@ -66,6 +66,36 @@ pub struct LocalConnectionObjectData<'gc> {
 }
 
 impl<'gc> LocalConnectionObject<'gc> {
+    pub(crate) fn from_snapshot_shell(mc: &Mutation<'gc>, class: ClassObject<'gc>) -> Self {
+        let object = Self(Gc::new(
+            mc,
+            LocalConnectionObjectData {
+                base: ScriptObjectData::new(class),
+                connection_handle: RefCell::new(None),
+                client: Lock::new(None),
+            },
+        ));
+        object.set_client(mc, object.into());
+        object
+    }
+
+    pub(crate) fn from_snapshot_erased(shell: Gc<'gc, ()>) -> Self {
+        // SAFETY: the LocalConnection node codec allocates this exact shell type.
+        Self(unsafe { Gc::cast(shell) })
+    }
+
+    pub(crate) fn connection_name(self) -> Option<ruffle_wstr::WString> {
+        self.0
+            .connection_handle
+            .borrow()
+            .as_ref()
+            .map(|handle| ruffle_wstr::WString::from(handle.name()))
+    }
+
+    pub(crate) fn restore_connection_name(self, name: ruffle_wstr::WString) {
+        *self.0.connection_handle.borrow_mut() = Some(LocalConnectionHandle::new(name));
+    }
+
     pub fn is_connected(self) -> bool {
         self.0.connection_handle.borrow().is_some()
     }

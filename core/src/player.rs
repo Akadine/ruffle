@@ -2749,10 +2749,12 @@ impl Player {
                 );
             }
             let local_connection_objects = context.local_connections.avm1_registration_roots();
+            let avm2_local_connection_objects =
+                context.local_connections.avm2_registration_states();
             let local_connection_messages = context.local_connections.avm1_queued_message_states();
             let active_net_stream_objects = context.stream_manager.archive_roots();
             if active_net_stream_objects.is_none()
-                || local_connection_objects.is_none()
+                || avm2_local_connection_objects.is_none()
                 || local_connection_messages.is_none()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
@@ -2849,10 +2851,30 @@ impl Player {
                 graph.add_root(id);
             }
             let mut local_connection_roots = Vec::new();
-            for object in local_connection_objects.unwrap_or_default() {
+            for object in local_connection_objects {
                 let node_id = object.snapshot_node(context.gc_context, &mut graph)?;
                 graph.add_root(node_id);
                 local_connection_roots.push(node_id);
+            }
+            let mut avm2_local_connection_roots = Vec::new();
+            for (domain, object, name) in avm2_local_connection_objects.unwrap_or_default() {
+                let node_id = crate::avm2::player_state::snapshot_object_root(
+                    crate::avm2::Object::LocalConnectionObject(object),
+                    context,
+                    &mut graph,
+                )?;
+                let domain_id = context
+                    .avm2
+                    .domain_id(context.gc_context, domain)
+                    .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                graph.add_root(node_id);
+                avm2_local_connection_roots.push(
+                    crate::player_state::Avm2LocalConnectionArchiveRecord {
+                        node_id,
+                        domain_id,
+                        name: crate::player_state::SnapshotString::from_wstr(name.as_wstr()),
+                    },
+                );
             }
             let mut local_connection_message_records = Vec::new();
             for message in local_connection_messages.unwrap_or_default() {
@@ -3101,6 +3123,7 @@ impl Player {
             }
             let mut archive = graph.finish()?;
             archive.local_connection_roots = local_connection_roots;
+            archive.avm2_local_connection_roots = avm2_local_connection_roots;
             archive.local_connection_messages = local_connection_message_records;
             archive.active_net_stream_roots = active_net_stream_roots;
             archive.avm1_shared_objects = avm1_shared_objects;
@@ -3135,7 +3158,10 @@ impl Player {
     /// Completed one-off URL requests do not leave this runtime-state gate set.
     pub fn save_state_block_reason(&mut self) -> Option<&'static str> {
         self.mutate_with_update_context(|context| {
-            if context.local_connections.avm1_registration_roots().is_none()
+            if context
+                .local_connections
+                .avm2_registration_states()
+                .is_none()
                 || context
                     .local_connections
                     .avm1_queued_message_states()
@@ -5303,6 +5329,36 @@ impl Player {
                         context.gc_context,
                         name,
                         object,
+                    ) {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    }
+                }
+                for listener in &archive_for_restore.avm2_local_connection_roots {
+                    let object = crate::avm2::player_state::restore_object_root(
+                        &graph,
+                        listener.node_id,
+                    )?;
+                    let crate::avm2::Object::LocalConnectionObject(local_connection) = object
+                    else {
+                        return Err(
+                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
+                        );
+                    };
+                    let domain = context
+                        .avm2
+                        .domain_by_id(context.gc_context, listener.domain_id)
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    let name = listener
+                        .name
+                        .to_wstring()
+                        .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                    if !context.local_connections.restore_avm2_registration(
+                        context.gc_context,
+                        domain,
+                        local_connection,
+                        name,
                     ) {
                         return Err(
                             crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
@@ -18736,6 +18792,66 @@ mod player_state_tests {
         assert!(!target.mutate_with_update_context(|context| {
             context.local_connections.has_queued_messages()
         }));
+        assert_eq!(target.save_state_block_reason(), None);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_cold_restores_avm2_local_connection_listener() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "e".repeat(64);
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let domain = context.avm2.playerglobals_domain();
+            let class = crate::avm2::player_state::resolve_fte_playerglobal_class(
+                context,
+                "LocalConnection",
+            )
+            .expect("LocalConnection class should resolve without initialization");
+            let mut activation = crate::avm2::Activation::from_domain(context, domain);
+            let local_connection = crate::avm2::object::LocalConnectionObject::from_snapshot_shell(
+                activation.gc(),
+                class,
+            );
+            let name = crate::string::AvmString::new_utf8(activation.gc(), "_as3-cold-archive");
+            assert!(local_connection.connect(&mut activation, name));
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.avm2_local_connection_roots.len(), 1);
+        assert_eq!(source.save_state_block_reason(), None);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.set_is_playing(true);
+        target.run_frame();
+        target.set_is_playing(false);
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        let listener_restored = target.mutate_with_update_context(|context| {
+            context
+                .local_connections
+                .has_listener(ruffle_wstr::WStr::from_units(b"_as3-cold-archive"))
+                && context
+                    .local_connections
+                    .avm2_registration_states()
+                    .is_some_and(|listeners| listeners.len() == 1 && listeners[0].1.is_connected())
+        });
+        assert!(listener_restored);
         assert_eq!(target.save_state_block_reason(), None);
     }
 
