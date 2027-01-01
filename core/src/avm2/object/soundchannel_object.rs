@@ -179,7 +179,9 @@ impl<'gc> SoundChannelObject<'gc> {
             SoundChannelData::NotLoaded {
                 sound_transform, ..
             } => sound_transform,
-            SoundChannelData::Loaded { sound_transform, .. } => Some(sound_transform),
+            SoundChannelData::Loaded {
+                sound_transform, ..
+            } => Some(sound_transform),
         }
     }
 
