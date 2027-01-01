@@ -19073,6 +19073,97 @@ mod player_state_tests {
     }
 
     #[test]
+    fn full_runtime_archive_cold_restores_avm1_color_matrix_filter_bits() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "c".repeat(64);
+        let mut state = [0_u32; 20];
+        state[0] = 0x7fc0_0042;
+        state[1] = (-0.0f32).to_bits();
+        state[7] = 1.25f32.to_bits();
+        state[19] = f32::INFINITY.to_bits();
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let filter = crate::avm1::globals::color_matrix_filter::ColorMatrixFilter::from_filter(
+                context.gc_context,
+                swf::ColorMatrixFilter {
+                    matrix: state.map(f32::from_bits),
+                },
+            );
+            let filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            filter_object.set_native(
+                context.gc_context,
+                crate::avm1::NativeObject::ColorMatrixFilter(filter),
+            );
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "archiveColorMatrixFilter"),
+                    crate::avm1::Value::Object(filter_object),
+                    crate::avm1::Attribute::empty(),
+                );
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let filter_node = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["native"] == "color_matrix_filter")
+            .expect("archive should preserve AVM1 ColorMatrixFilter state");
+        assert_eq!(
+            filter_node.payload["native_value"]["matrix_bits"],
+            serde_json::json!(state)
+        );
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_state = restored.mutate_with_update_context(|context| {
+            let Some(crate::avm1::Value::Object(object)) = context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "archiveColorMatrixFilter",
+                ))
+            else {
+                return None;
+            };
+            let crate::avm1::NativeObject::ColorMatrixFilter(filter) = object.native() else {
+                return None;
+            };
+            Some(filter.snapshot_state())
+        });
+        assert_eq!(restored_state, Some(state));
+    }
+
+    #[test]
     fn full_runtime_archive_cold_restores_avm2_shared_object_registry() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");

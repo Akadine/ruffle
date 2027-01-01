@@ -741,6 +741,13 @@ impl<'gc> Object<'gc> {
                     }),
                 )
             }
+            NativeObject::ColorMatrixFilter(filter) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "color_matrix_filter",
+                true,
+                None,
+                json!({"matrix_bits": filter.snapshot_state()}),
+            ),
             NativeObject::StyleSheet(style_sheet) => {
                 let mut styles = style_sheet
                     .style_sheet()
@@ -2429,6 +2436,17 @@ fn blur_filter_state_from_json(value: &serde_json::Value) -> Option<(u64, u64, i
     .then_some((blur_x_bits, blur_y_bits, quality))
 }
 
+fn color_matrix_filter_state_from_json(value: &serde_json::Value) -> Option<[u32; 20]> {
+    value
+        .get("matrix_bits")?
+        .as_array()?
+        .iter()
+        .map(|value| u32::try_from(value.as_u64()?).ok())
+        .collect::<Option<Vec<_>>>()?
+        .try_into()
+        .ok()
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2484,6 +2502,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             Some("blur_filter")
                 if blur_filter_state_from_json(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("color_matrix_filter")
+                if color_matrix_filter_state_from_json(&payload["native_value"]).is_some() =>
             {
                 NativeObject::None
             }
@@ -2750,6 +2773,18 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     mc,
                     blur_filter_state_from_json(&record.payload["native_value"])
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+            )),
+            Some("color_matrix_filter") => Some(NativeObject::ColorMatrixFilter(
+                crate::avm1::globals::color_matrix_filter::ColorMatrixFilter::from_filter(
+                    mc,
+                    swf::ColorMatrixFilter {
+                        matrix: color_matrix_filter_state_from_json(
+                            &record.payload["native_value"],
+                        )
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                        .map(f32::from_bits),
+                    },
                 ),
             )),
             Some("xml") => {
