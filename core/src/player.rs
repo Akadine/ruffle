@@ -6423,13 +6423,63 @@ mod player_state_tests {
     struct CheckpointVideoBackend {
         streams: slotmap::SlotMap<ruffle_video::VideoStreamHandle, Option<u8>>,
         decode_count: std::sync::Arc<AtomicUsize>,
+        stream_count: std::sync::Arc<AtomicUsize>,
+        stream_handles: std::sync::Arc<std::sync::Mutex<Vec<ruffle_video::VideoStreamHandle>>>,
+    }
+
+    #[derive(Clone)]
+    struct DisplayObjectIdentityHandle(gc_arena::DynamicRoot<Rootable![DisplayObject<'_>]>);
+
+    impl DisplayObjectIdentityHandle {
+        fn stash<'gc>(context: &mut UpdateContext<'gc>, object: DisplayObject<'gc>) -> Self {
+            Self(
+                context
+                    .dynamic_root
+                    .stash(context.gc(), Gc::new(context.gc(), object)),
+            )
+        }
+
+        fn fetch<'gc>(&self, roots: DynamicRootSet<'gc>) -> DisplayObject<'gc> {
+            *roots.fetch(&self.0)
+        }
+    }
+
+    #[derive(Clone)]
+    struct Avm2ObjectIdentityHandle(gc_arena::DynamicRoot<Rootable![crate::avm2::Object<'_>]>);
+
+    impl Avm2ObjectIdentityHandle {
+        fn stash<'gc>(context: &mut UpdateContext<'gc>, object: crate::avm2::Object<'gc>) -> Self {
+            Self(
+                context
+                    .dynamic_root
+                    .stash(context.gc(), Gc::new(context.gc(), object)),
+            )
+        }
+
+        fn fetch<'gc>(&self, roots: DynamicRootSet<'gc>) -> crate::avm2::Object<'gc> {
+            *roots.fetch(&self.0)
+        }
     }
 
     impl CheckpointVideoBackend {
         fn new(decode_count: std::sync::Arc<AtomicUsize>) -> Self {
+            Self::with_stream_count(
+                decode_count,
+                std::sync::Arc::new(AtomicUsize::new(0)),
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            )
+        }
+
+        fn with_stream_count(
+            decode_count: std::sync::Arc<AtomicUsize>,
+            stream_count: std::sync::Arc<AtomicUsize>,
+            stream_handles: std::sync::Arc<std::sync::Mutex<Vec<ruffle_video::VideoStreamHandle>>>,
+        ) -> Self {
             Self {
                 streams: slotmap::SlotMap::with_key(),
                 decode_count,
+                stream_count,
+                stream_handles,
             }
         }
     }
@@ -6440,7 +6490,13 @@ mod player_state_tests {
         }
 
         fn unregister_video_stream(&mut self, stream: ruffle_video::VideoStreamHandle) {
-            self.streams.remove(stream);
+            if self.streams.remove(stream).is_some() {
+                self.stream_count.fetch_sub(1, Ordering::SeqCst);
+                self.stream_handles
+                    .lock()
+                    .unwrap()
+                    .retain(|registered| *registered != stream);
+            }
         }
 
         fn register_video_stream(
@@ -6453,7 +6509,10 @@ mod player_state_tests {
             if codec != VideoCodec::H263 {
                 return Err(ruffle_video::error::Error::UnsupportedCodec(codec));
             }
-            Ok(self.streams.insert(None))
+            let stream = self.streams.insert(None);
+            self.stream_count.fetch_add(1, Ordering::SeqCst);
+            self.stream_handles.lock().unwrap().push(stream);
+            Ok(stream)
         }
 
         fn configure_video_stream_decoder(
@@ -15870,7 +15929,7 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn full_runtime_restore_late_failure_reinstates_nested_avm1_sound_and_avm2_intrinsic_aliases() {
+    fn full_runtime_restore_late_failure_reinstates_attached_avm2_video_and_nested_aliases() {
         fn install_class_graph(context: &mut UpdateContext<'_>, marker: i32) -> bool {
             let Some(root) = context
                 .stage
@@ -15975,24 +16034,149 @@ mod player_state_tests {
             true
         }
 
+        fn install_decoded_attached_video<'gc>(
+            context: &mut UpdateContext<'gc>,
+            frame_marker: u8,
+        ) -> Option<(
+            crate::streams::NetStreamHandle,
+            DisplayObjectIdentityHandle,
+            Avm2ObjectIdentityHandle,
+            u32,
+        )> {
+            let mut activation = Avm2Activation::from_nothing(context);
+            let package = activation
+                .strings()
+                .intern_static(ruffle_wstr::WStr::from_units(b"flash.net"));
+            let class_name = activation
+                .strings()
+                .intern_static(ruffle_wstr::WStr::from_units(b"NetStream"));
+            let namespace = crate::avm2::Namespace::package(
+                package,
+                crate::avm2::api_version::ApiVersion::VM_INTERNAL,
+                activation.strings(),
+            );
+            let class = activation
+                .context
+                .avm2
+                .playerglobals_domain()
+                .get_defined_value(
+                    &mut activation,
+                    crate::avm2::QName::new(namespace, class_name),
+                )
+                .ok()?
+                .as_object()
+                .and_then(crate::avm2::Object::as_class_object)?;
+            let stream_object =
+                crate::avm2::object::NetStreamObject::from_snapshot_shell(activation.gc(), class);
+            let net_stream = stream_object.netstream();
+            let mut bytes = vec![
+                0x46,
+                0x4c,
+                0x56,
+                1,
+                4,
+                0,
+                0,
+                0,
+                9, // FLV header
+                0,
+                0,
+                0,
+                0, // PreviousTagSize0
+                9,
+                0,
+                0,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0, // video tag header
+                0x12,
+                frame_marker, // keyframe, H.263, test marker
+                0,
+                0,
+                0,
+                13, // PreviousTagSize
+            ];
+            net_stream.set_expected_length(bytes.len() + 1);
+            net_stream.load_buffer(activation.context, &mut bytes);
+            if !net_stream.sniff_stream_type(activation.context) {
+                return None;
+            }
+            crate::streams::StreamManager::activate(activation.context, net_stream);
+
+            let root = activation.context.stage.root_clip()?;
+            let video =
+                crate::display_object::Video::new(activation.gc(), root.movie(), 192, 108, None);
+            let stage_object = crate::avm2::object::StageObject::for_display_object(
+                activation.gc(),
+                video.into(),
+                activation.context.avm2.classes().video,
+            );
+            video.restore_avm2_stage_object(stage_object, activation.gc());
+            video.attach_netstream(activation.context, net_stream);
+            video.set_depth(1001);
+            video.set_name(
+                activation.gc(),
+                AvmString::new_utf8(activation.gc(), "rollbackVideo"),
+            );
+            video.set_parent(activation.context, Some(root.into()));
+            root.as_movie_clip()?
+                .replace_at_depth(activation.context, video.into(), 1001);
+            net_stream.resume(activation.context);
+            net_stream.tick(activation.context, FloatDuration::from_millis(100.0));
+            let bitmap_width = net_stream.last_decoded_bitmap()?.width;
+            let video_object = video.object2()?;
+
+            Some((
+                crate::streams::NetStreamHandle::stash(activation.context, net_stream),
+                DisplayObjectIdentityHandle::stash(activation.context, video.into()),
+                Avm2ObjectIdentityHandle::stash(activation.context, video_object.into()),
+                bitmap_width,
+            ))
+        }
+
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/simplebutton_symbolclass/test.swf");
         let swf_hash = "e".repeat(64);
-        let make_player = || {
+        let make_player = |decode_count, stream_count, stream_handles| {
             PlayerBuilder::new()
                 .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
                 .with_autoplay(false)
+                .with_video(CheckpointVideoBackend::with_stream_count(
+                    decode_count,
+                    stream_count,
+                    stream_handles,
+                ))
                 .build()
         };
 
-        let source_player = make_player();
+        let source_decode_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let source_stream_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let source_stream_handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source_player = make_player(
+            source_decode_count.clone(),
+            source_stream_count.clone(),
+            source_stream_handles.clone(),
+        );
         let mut source = source_player.lock().unwrap();
         while !source.preload(&mut ExecutionLimit::none()) {}
         source.set_is_playing(true);
         source.run_frame();
         source.set_is_playing(false);
         assert!(source.mutate_with_update_context(|context| install_class_graph(context, 344)));
+        let source_video = source
+            .mutate_with_update_context(|context| install_decoded_attached_video(context, 0xaa));
+        assert!(
+            source_video.is_some(),
+            "source AVM2 Video is attached and decoded"
+        );
+        assert_eq!(source_stream_count.load(Ordering::SeqCst), 1);
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.active_net_stream_roots.len(), 1);
         assert!(
             archive
                 .nodes
@@ -16001,6 +16185,11 @@ mod player_state_tests {
                 .count()
                 >= 2
         );
+        assert!(archive.nodes.iter().any(|node| {
+            node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                && node.payload["display_kind"] == "video"
+                && node.payload["video_state"]["source_kind"] == "net_stream"
+        }));
         drop(source);
 
         let mut malformed_json = serde_json::to_value(&archive).unwrap();
@@ -16029,13 +16218,31 @@ mod player_state_tests {
             PlayerStateArchive::from_json(&serde_json::to_vec(&malformed_json).unwrap())
                 .expect("the missing drag target should fail after class graph restore");
 
-        let target_player = make_player();
+        let target_decode_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let target_stream_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let target_stream_handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let target_player = make_player(
+            target_decode_count.clone(),
+            target_stream_count.clone(),
+            target_stream_handles.clone(),
+        );
         let mut target = target_player.lock().unwrap();
         while !target.preload(&mut ExecutionLimit::none()) {}
         target.set_is_playing(true);
         target.run_frame();
         target.set_is_playing(false);
         assert!(target.mutate_with_update_context(|context| install_class_graph(context, 877)));
+        let target_video = target
+            .mutate_with_update_context(|context| install_decoded_attached_video(context, 0xbb));
+        let (target_stream, target_display, target_wrapper, target_bitmap_width) =
+            target_video.expect("target AVM2 Video is attached and decoded");
+        assert_eq!(target_stream_count.load(Ordering::SeqCst), 1);
+        assert_eq!(target_decode_count.load(Ordering::SeqCst), 1);
+        let target_decoder_handle = *target_stream_handles
+            .lock()
+            .unwrap()
+            .first()
+            .expect("the target frame owns a backend decoder");
         assert!(
             target
                 .restore_runtime_archive(&late_failure_archive, &swf_hash)
@@ -16045,6 +16252,70 @@ mod player_state_tests {
         assert_eq!(
             target.mutate_with_update_context(|context| context.avm1.player_version()),
             crate::DEFAULT_PLAYER_VERSION
+        );
+        let restored_video_state = target.mutate_with_update_context(|context| {
+            let expected_stream = target_stream.fetch(context);
+            let expected_display = target_display.fetch(context.dynamic_root);
+            let expected_wrapper = target_wrapper.fetch(context.dynamic_root);
+            let root = context.stage.root_clip()?;
+            let (display, video) = root
+                .as_movie_clip()?
+                .iter_render_list()
+                .find_map(|display| display.as_video().map(|video| (display, video)))?;
+            let wrapper = video.object2()?;
+            let state = video.snapshot_archive_state()?;
+            let crate::display_object::VideoArchiveSource::NetStream(video_stream) = state.source
+            else {
+                return None;
+            };
+            let roots = context.stream_manager.archive_roots()?;
+            let manager_has_stream = roots.iter().any(|root| match root {
+                crate::streams::NetStreamArchiveRoot::Avm2(object) => {
+                    object.netstream() == expected_stream
+                }
+                crate::streams::NetStreamArchiveRoot::Avm1(_) => false,
+            });
+            let frame_data = [0x12, 0xcc];
+            let preload_frame = ruffle_video::frame::EncodedFrame {
+                codec: VideoCodec::H263,
+                data: &frame_data,
+                frame_id: 1,
+            };
+            if context
+                .video
+                .preload_video_stream_frame(target_decoder_handle, preload_frame)
+                .is_err()
+            {
+                return Some(false);
+            }
+            let decode_frame = ruffle_video::frame::EncodedFrame {
+                codec: VideoCodec::H263,
+                data: &frame_data,
+                frame_id: 1,
+            };
+            let Some(decoded_frame) = context
+                .video
+                .decode_video_stream_frame(target_decoder_handle, decode_frame, context.renderer)
+                .ok()
+            else {
+                return Some(false);
+            };
+            Some(
+                crate::display_object::DisplayObject::ptr_eq(expected_display, display)
+                    && crate::avm2::Object::ptr_eq(wrapper.into(), expected_wrapper)
+                    && video_stream == expected_stream
+                    && manager_has_stream
+                    && expected_stream.last_decoded_bitmap()?.width == target_bitmap_width
+                    && decoded_frame.width == 0xcc_u32,
+            )
+        });
+        assert_eq!(restored_video_state, Some(true));
+        assert_eq!(target_stream_count.load(Ordering::SeqCst), 1);
+        assert_eq!(target_decode_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            target_stream_handles.lock().unwrap().as_slice(),
+            &[target_decoder_handle],
+            "late failure must not leak or replace the target backend decoder"
         );
         let nested_marker_restored = target.mutate_with_update_context(|context| {
             let avm1_sound_restored = match context

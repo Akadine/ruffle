@@ -132,7 +132,10 @@ NetStream and receiving the replayed frame. Transaction rollback restores the
 prior NetStream cursor and visible bitmap, then reconstructs the prior decoder
 history before the next frame is consumed; replaced decoder registrations are
 released. `ExternalVideoBackend` opts in only for software-proxied codecs, not
-opaque or asynchronous H.264.
+opaque or asynchronous H.264. A full-runtime late-failure regression starts
+with a decoded NetStream attached to an AVM2 Video and verifies the original
+display and wrapper identity, manager root, and still-usable backend decoder
+handle survive the failed restore without leaked registrations.
 
 Schema 65 adds scalar-header version 4 and records the effective emulated
 PlayerVersion (major, minor, build, and internal-build components). Restore

@@ -204,9 +204,12 @@ NetStream cursor and bitmap, then rebuilds the backend decoder from saved
 history before consuming another frame; replaced decoder registrations are
 released. `ExternalVideoBackend` advertises checkpoints only for its
 software-proxied codecs. Opaque or asynchronous H.264 remains fail-closed. A
-cold-Player integration test also verifies that an attached AVM2
+cold-Player integration test verifies that an attached AVM2
 Video reconnects to the identity-shared NetStream and receives its replayed
-frame. Schema 65 stores the effective PlayerVersion in full, including major,
+frame. A full-runtime late-failure regression starts with an already-decoded
+NetStream attached to an AVM2 Video, then verifies the original display/wrapper
+identity, StreamManager root, and live backend decoder handle survive rollback
+and remain usable. Schema 65 stores the effective PlayerVersion in full, including major,
 minor, build, and internal-build components. Desktop initializes a fresh Player
 with that version before preload, and core restore applies it before graph
 restore; legacy headers without a saved version preserve the target Player's
