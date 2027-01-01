@@ -783,10 +783,7 @@ impl<'gc> AudioManager<'gc> {
             .map(|sound| {
                 let sound_handle = sound.sound?;
                 let settings = sound.sound_info.as_ref()?;
-                if sound.stream_start_frame.is_some()
-                    || settings.num_loops != 1
-                    || settings.envelope.is_some()
-                {
+                if sound.stream_start_frame.is_some() || settings.num_loops != 1 {
                     return None;
                 }
                 let sound_channel_node = if sound.avm2_object.is_some() {
@@ -809,6 +806,20 @@ impl<'gc> AudioManager<'gc> {
                     return None;
                 }
                 let asset = audio.snapshot_sound_asset(sound_handle)?;
+                let envelope = if let Some(envelope) = &settings.envelope {
+                    let start_sample = f64::from(settings.in_sample.unwrap_or(0))
+                        + f64::from(asset.skip_sample_frames) * 44_100.0
+                            / f64::from(asset.format.sample_rate);
+                    let cursor_sample = (position_ms * 44.1 - start_sample).round();
+                    if !cursor_sample.is_finite()
+                        || !(0.0..=u32::MAX as f64).contains(&cursor_sample)
+                    {
+                        return None;
+                    }
+                    Some(snapshot_sound_envelope(envelope, cursor_sample as u32)?)
+                } else {
+                    None
+                };
                 let display_path = sound
                     .display_object
                     .map(|object| crate::loader::snapshot_display_object_path(object));
@@ -832,6 +843,7 @@ impl<'gc> AudioManager<'gc> {
                         in_sample: settings.in_sample,
                         out_sample: settings.out_sample,
                         num_loops: settings.num_loops,
+                        envelope,
                     },
                     position_ms,
                     local_transform: StateSoundTransformSnapshot {
@@ -1026,7 +1038,16 @@ impl<'gc> AudioManager<'gc> {
                 in_sample: Some(in_sample as u32),
                 out_sample: snapshot.settings.out_sample,
                 num_loops: 1,
-                envelope: None,
+                envelope: snapshot.settings.envelope.as_ref().map(|envelope| {
+                    envelope
+                        .iter()
+                        .map(|point| swf::SoundEnvelopePoint {
+                            sample: point.sample,
+                            left_volume: point.left_volume,
+                            right_volume: point.right_volume,
+                        })
+                        .collect()
+                }),
             };
             let display_object = match &snapshot.display_path {
                 Some(path) => {
@@ -1360,6 +1381,55 @@ impl<'gc> AudioManager<'gc> {
             }
         }
     }
+}
+
+fn snapshot_sound_envelope(
+    envelope: &[swf::SoundEnvelopePoint],
+    cursor_sample: u32,
+) -> Option<Vec<crate::player_state::SoundEnvelopePointSnapshot>> {
+    if envelope
+        .windows(2)
+        .any(|points| points[0].sample >= points[1].sample)
+        || envelope
+            .iter()
+            .any(|point| !point.left_volume.is_finite() || !point.right_volume.is_finite())
+    {
+        return None;
+    }
+    let Some(first) = envelope.first() else {
+        return Some(Vec::new());
+    };
+    let cursor = cursor_sample;
+    let next_index = envelope.partition_point(|point| point.sample <= cursor);
+    let (left_volume, right_volume) = if next_index == 0 {
+        (first.left_volume, first.right_volume)
+    } else if next_index == envelope.len() {
+        let point = &envelope[next_index - 1];
+        (point.left_volume, point.right_volume)
+    } else {
+        let previous = &envelope[next_index - 1];
+        let next = &envelope[next_index];
+        let amount = (cursor - previous.sample) as f64 / f64::from(next.sample - previous.sample);
+        (
+            previous.left_volume + (next.left_volume - previous.left_volume) * amount as f32,
+            previous.right_volume + (next.right_volume - previous.right_volume) * amount as f32,
+        )
+    };
+    Some(
+        std::iter::once(crate::player_state::SoundEnvelopePointSnapshot {
+            sample: 0,
+            left_volume,
+            right_volume,
+        })
+        .chain(envelope[next_index..].iter().map(|point| {
+            crate::player_state::SoundEnvelopePointSnapshot {
+                sample: point.sample - cursor,
+                left_volume: point.left_volume,
+                right_volume: point.right_volume,
+            }
+        }))
+        .collect(),
+    )
 }
 
 impl Default for AudioManager<'_> {

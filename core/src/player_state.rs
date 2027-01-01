@@ -459,7 +459,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 76;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 77;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -789,13 +789,25 @@ impl SoundAssetSnapshot {
 }
 
 /// SoundInfo fields that affect restartable event-sound playback.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SoundInfoSnapshot {
     pub event: u8,
     pub in_sample: Option<u32>,
     pub out_sample: Option<u32>,
     pub num_loops: u16,
+    /// Remaining envelope curve, rebased to the archived playback cursor.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub envelope: Option<Vec<SoundEnvelopePointSnapshot>>,
+}
+
+/// One sound-envelope point, in the SWF's 44.1 kHz sample domain.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SoundEnvelopePointSnapshot {
+    pub sample: u32,
+    pub left_volume: f32,
+    pub right_volume: f32,
 }
 
 /// One active event sound whose source and playback cursor can be rebuilt.
@@ -828,6 +840,14 @@ impl ActiveSoundSnapshot {
             && !self.asset.data.is_empty()
             && (compression != swf::AudioCompression::Mp3 || self.asset.data.len() >= 2)
             && self.settings.num_loops == 1
+            && self.settings.envelope.as_ref().is_none_or(|envelope| {
+                envelope
+                    .iter()
+                    .all(|point| point.left_volume.is_finite() && point.right_volume.is_finite())
+                    && envelope
+                        .windows(2)
+                        .all(|points| points[0].sample < points[1].sample)
+            })
             && self
                 .settings
                 .in_sample
@@ -1772,80 +1792,7 @@ impl PlayerStateArchive {
     /// Validate format metadata and ensure every serialized edge is resolvable.
     pub fn validate(&self) -> Result<(), PlayerStateArchiveError> {
         if self.format != PLAYER_STATE_ARCHIVE_FORMAT
-            || !matches!(
-                self.version,
-                5 | 6
-                    | 7
-                    | 8
-                    | 9
-                    | 10
-                    | 11
-                    | 12
-                    | 13
-                    | 14
-                    | 15
-                    | 16
-                    | 17
-                    | 18
-                    | 19
-                    | 20
-                    | 21
-                    | 22
-                    | 23
-                    | 24
-                    | 25
-                    | 26
-                    | 27
-                    | 28
-                    | 29
-                    | 30
-                    | 31
-                    | 32
-                    | 33
-                    | 34
-                    | 35
-                    | 36
-                    | 37
-                    | 38
-                    | 39
-                    | 40
-                    | 41
-                    | 42
-                    | 43
-                    | 44
-                    | 45
-                    | 46
-                    | 47
-                    | 48
-                    | 49
-                    | 50
-                    | 51
-                    | 52
-                    | 53
-                    | 54
-                    | 55
-                    | 56
-                    | 57
-                    | 58
-                    | 59
-                    | 60
-                    | 61
-                    | 62
-                    | 63
-                    | 64
-                    | 65
-                    | 66
-                    | 67
-                    | 68
-                    | 69
-                    | 70
-                    | 71
-                    | 72
-                    | 73
-                    | 74
-                    | 75
-                    | PLAYER_STATE_ARCHIVE_VERSION
-            )
+            || !matches!(self.version, 5..=PLAYER_STATE_ARCHIVE_VERSION)
             || !match self.header.version {
                 3 => self.header.player_version.is_none(),
                 4 => self.header.player_version.is_some(),

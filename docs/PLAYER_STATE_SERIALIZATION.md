@@ -170,9 +170,14 @@ arguments. Schema 75 archives AVM2 LocalConnection listener objects, callback
 clients, and their ApplicationDomain identities. Schema 76 also archives
 AVM2-originated queued messages, including source-domain identity and AMF0
 arguments.
+Schema 77 checkpoints active single-pass event-sound envelopes by saving the
+remaining curve rebased to the decoder cursor. Envelope points are validated for
+finite gains and strictly increasing sample positions; schema 76 archives remain
+readable. Event-sound loops and unsupported decoder/backend state remain
+fail-closed.
 
 Media decoder state without a supported replay path, active timeline audio
-streams, active NetConnections, socket wrappers, and host ExternalInterface
+streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
 callbacks/providers fail closed at capture; these roots are never silently
 dropped. AVM1/AVM2 NetStream source buffers can be saved before decoder
 consumption, and AVM1/AVM2 LocalConnection listener roots/handles

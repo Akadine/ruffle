@@ -6829,7 +6829,23 @@ mod player_state_tests {
                 in_sample: None,
                 out_sample: None,
                 num_loops: 1,
-                envelope: None,
+                envelope: Some(vec![
+                    crate::backend::audio::swf::SoundEnvelopePoint {
+                        sample: 0,
+                        left_volume: 1.0,
+                        right_volume: 1.0,
+                    },
+                    crate::backend::audio::swf::SoundEnvelopePoint {
+                        sample: 22_050,
+                        left_volume: 0.5,
+                        right_volume: 0.75,
+                    },
+                    crate::backend::audio::swf::SoundEnvelopePoint {
+                        sample: 88_200,
+                        left_volume: 0.25,
+                        right_volume: 0.5,
+                    },
+                ]),
             };
             let local_transform = crate::display_object::SoundTransform {
                 volume: 57,
@@ -6884,9 +6900,34 @@ mod player_state_tests {
             .and_then(|audio| audio.active_sounds.first())
             .expect("archive should contain the active event sound");
         assert!(saved_sound.position_ms > 0.0);
+        assert_eq!(saved_sound.settings.envelope.as_ref().unwrap().len(), 3);
+        assert_eq!(saved_sound.settings.envelope.as_ref().unwrap()[0].sample, 0);
+        assert!(saved_sound.settings.envelope.as_ref().unwrap()[0].left_volume < 1.0);
         assert!(saved_sound.display_path.is_some());
         assert!(saved_sound.sound_channel_node.is_some());
         assert!(saved_sound.sound_object_node.is_some());
+        let saved_envelope = saved_sound.settings.envelope.clone();
+        let mut schema76_compatible = serde_json::to_value(&archive).unwrap();
+        schema76_compatible["version"] = serde_json::json!(76);
+        schema76_compatible["audio_manager"]["active_sounds"][0]["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("envelope");
+        assert!(
+            crate::player_state::PlayerStateArchive::from_json(
+                &serde_json::to_vec(&schema76_compatible).unwrap()
+            )
+            .is_ok()
+        );
+        let mut invalid_envelope = serde_json::to_value(&archive).unwrap();
+        invalid_envelope["audio_manager"]["active_sounds"][0]["settings"]["envelope"][1]["sample"] =
+            serde_json::json!(0);
+        assert!(
+            crate::player_state::PlayerStateArchive::from_json(
+                &serde_json::to_vec(&invalid_envelope).unwrap()
+            )
+            .is_err()
+        );
         let mut mismatched_source_asset = serde_json::to_value(&archive).unwrap();
         let source_node = mismatched_source_asset["nodes"]
             .as_array_mut()
@@ -7030,6 +7071,23 @@ mod player_state_tests {
                 .unwrap()
         });
         assert_eq!(restored_sounds.len(), 1);
+        let restored_envelope = restored_sounds[0]
+            .settings
+            .envelope
+            .as_ref()
+            .expect("restored sound should retain its envelope");
+        let saved_envelope = saved_envelope.as_ref().unwrap();
+        assert_eq!(restored_envelope.len(), saved_envelope.len());
+        assert!(
+            restored_envelope
+                .iter()
+                .zip(saved_envelope)
+                .all(|(restored, saved)| {
+                    restored.sample.abs_diff(saved.sample) <= 3
+                        && (restored.left_volume - saved.left_volume).abs() < 0.0001
+                        && (restored.right_volume - saved.right_volume).abs() < 0.0001
+                })
+        );
         assert_eq!(
             restored.mutate_with_update_context(|context| context
                 .audio_manager
