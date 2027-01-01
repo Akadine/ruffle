@@ -202,6 +202,9 @@ Schema 82 preserves AVM1 StyleSheet native selector-to-TextFormat rules in
 stable selector order. Duplicate selectors and invalid selectors or format
 payloads fail validation; unsupported script-property graphs remain subject to
 the existing fail-closed rules.
+Schema 83 archives AVM1 BlurFilter blur-axis bit patterns and quality, restoring
+the native wrapper's state directly. Non-finite axes or quality outside 0..15
+fail closed.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface

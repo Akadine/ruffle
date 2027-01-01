@@ -126,6 +126,12 @@ impl<'gc> BlurFilter<'gc> {
         )
     }
 
+    pub(crate) fn from_snapshot_state(mc: &Mutation<'gc>, state: (u64, u64, i32)) -> Self {
+        let filter = Self(Gc::new(mc, Default::default()));
+        filter.restore_state(state);
+        filter
+    }
+
     pub(crate) fn restore_state(self, state: (u64, u64, i32)) {
         self.0.blur_x.set(f64::from_bits(state.0));
         self.0.blur_y.set(f64::from_bits(state.1));

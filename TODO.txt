@@ -1,9 +1,9 @@
 ## Next Step
 
-Audit the remaining AVM1-native graph boundaries (including AVM1 Video and
-unsupported dynamic wrappers), distinguishing portable script-visible state
-from media or host activity that must remain fail-closed. Schema 81 preserves
-completed external Sound state; schema 82 preserves native StyleSheet rules.
-Choose the next bounded payload and add a full-runtime cold-restore regression.
+Continue the AVM1-native graph audit across the remaining filter and display
+wrappers, distinguishing portable values from renderer/media/host activity that
+must remain fail-closed. Schemas 81-83 now cover completed external Sound,
+native StyleSheet rules, and BlurFilter state. Choose the next bounded payload
+and add a full-runtime cold-restore regression.
 Before closing the goal, rerun runtime and dual-engine fixtures, verify the
 scalars-off Release build in `NativeSwfRunner/build/`, finalize docs, and commit.
