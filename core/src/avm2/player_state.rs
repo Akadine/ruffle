@@ -12,12 +12,14 @@ use crate::avm2::function::BoundMethod;
 use crate::avm2::method::Method;
 use crate::avm2::namespace::Namespace;
 use crate::avm2::object::{
-    ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, ContentElementObject, DateObject,
-    DictionaryObject, DispatchObject, DispatchObjectData, ElementData, ElementFormatObject,
-    FontDescriptionObject, FunctionObject, FunctionObjectData, LoaderInfoObject, LoaderStream,
-    LocalConnectionObject, NamespaceObject, NetStreamObject, Object, RegExpObject, ScriptObject,
-    ScriptObjectData, ScriptObjectWrapper, SharedObjectObject, SoundChannelObject, SoundObject,
-    StageObject, StyleSheetObject, TObject, TabStopObject, TextBlockObject, VectorObject,
+    ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, ContentElementObject,
+    Context3DObject, DateObject, DictionaryObject, DispatchObject, DispatchObjectData, ElementData,
+    ElementFormatObject, FontDescriptionObject, FunctionObject, FunctionObjectData,
+    LoaderInfoObject, LoaderStream, LocalConnectionObject, NamespaceObject, NetStreamObject,
+    Object, RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper, SharedObjectObject,
+    SoundChannelObject, SoundObject, Stage3DObject, StageObject, StyleSheetObject, TObject,
+    TabStopObject, TextBlockObject, TextureObject, TextureObjectDescriptor, TextureUpload,
+    VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -103,6 +105,9 @@ const FONT_DESCRIPTION_OBJECT_TYPE_TAG: &str = "ruffle.avm2.font_description_obj
 const ELEMENT_FORMAT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.element_format_object.v1";
 const TAB_STOP_OBJECT_TYPE_TAG: &str = "ruffle.avm2.tab_stop_object.v1";
 const TEXT_JUSTIFIER_OBJECT_TYPE_TAG: &str = "ruffle.avm2.text_justifier_object.v1";
+const STAGE3D_OBJECT_TYPE_TAG: &str = "ruffle.avm2.stage3d_object.v1";
+const CONTEXT3D_OBJECT_TYPE_TAG: &str = "ruffle.avm2.context3d_object.v1";
+const TEXTURE3D_OBJECT_TYPE_TAG: &str = "ruffle.avm2.texture3d_object.v1";
 
 pub(crate) fn restored_stage_object_display<'gc>(
     graph: &RestoredPlayerGraph<'gc>,
@@ -1796,6 +1801,15 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
             Some(LOCAL_CONNECTION_OBJECT_TYPE_TAG) => Ok(Object::LocalConnectionObject(
                 LocalConnectionObject::from_snapshot_erased(graph.get_erased(id)?),
             )),
+            Some(STAGE3D_OBJECT_TYPE_TAG) => Ok(Object::Stage3DObject(unsafe {
+                Stage3DObject(Gc::cast(graph.get_erased(id)?))
+            })),
+            Some(CONTEXT3D_OBJECT_TYPE_TAG) => Ok(Object::Context3DObject(unsafe {
+                Context3DObject(Gc::cast(graph.get_erased(id)?))
+            })),
+            Some(TEXTURE3D_OBJECT_TYPE_TAG) => Ok(Object::TextureObject(unsafe {
+                TextureObject(Gc::cast(graph.get_erased(id)?))
+            })),
             Some(SCRIPT_OBJECT_TYPE_TAG) => {
                 // SAFETY: the graph tag identifies a ScriptObjectData allocation.
                 let object =
@@ -2733,8 +2747,8 @@ impl<'gc> PlayerStateNodeCodec<'gc> for SoundChannelObjectNodeCodec<'gc> {
         }
         for (index, slot) in slots.iter().enumerate() {
             let value = Avm2ValueSnapshot::from_json_value(slot)?;
-            if let Avm2ValueSnapshot::Object(id) = value {
-                expected_refs.push(id);
+            if let Avm2ValueSnapshot::Object(id) = &value {
+                expected_refs.push(*id);
             }
             wrapper.set_slot(
                 index,
@@ -6267,6 +6281,283 @@ fn restore_script_properties<'gc>(
     Ok(())
 }
 
+struct Stage3DObjectNodeCodec<'gc> {
+    stage3ds: Vec<Stage3DObject<'gc>>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Stage3DObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        STAGE3D_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        _mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("stage3d") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let stage3d_index = payload["stage3d_index"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let stage3d = self
+            .stage3ds
+            .get(stage3d_index)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(Gc::erase(stage3d.0))
+    }
+
+    fn restore_edges(
+        &self,
+        _mc: &Mutation<'gc>,
+        _shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        _graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if record.payload["kind"].as_str() != Some("stage3d")
+            || record.payload["stage3d_index"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .is_none_or(|index| index >= self.stage3ds.len())
+            || !record.strong_refs.is_empty()
+            || !record.weak_refs.is_empty()
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct Context3DObjectNodeCodec<'gc> {
+    class: ClassObject<'gc>,
+    stage3ds: Vec<Stage3DObject<'gc>>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Context3DObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        CONTEXT3D_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"].as_str() != Some("context3d") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let stage3d_index = payload["stage3d_index"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let stage3d = *self
+            .stage3ds
+            .get(stage3d_index)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let profile = payload["profile"]
+            .as_u64()
+            .and_then(|profile| u8::try_from(profile).ok())
+            .and_then(Stage3DObject::context3d_profile_from_id)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(Gc::erase(
+            Context3DObject::new_for_restore(mc, self.class, stage3d, profile).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        _mc: &Mutation<'gc>,
+        _shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        _graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if record.payload["kind"].as_str() != Some("context3d")
+            || record.payload["stage3d_index"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .is_none_or(|index| index >= self.stage3ds.len())
+            || record.payload["profile"]
+                .as_u64()
+                .and_then(|profile| u8::try_from(profile).ok())
+                .and_then(Stage3DObject::context3d_profile_from_id)
+                .is_none()
+            || !record.strong_refs.is_empty()
+            || !record.weak_refs.is_empty()
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(())
+    }
+}
+
+struct TextureObjectNodeCodec<'gc> {
+    texture_class: ClassObject<'gc>,
+    rectangle_texture_class: ClassObject<'gc>,
+    cube_texture_class: ClassObject<'gc>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for TextureObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        TEXTURE3D_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        let descriptor = TextureObjectDescriptor {
+            width: payload["descriptor"]["width"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            height: payload["descriptor"]["height"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            format: payload["descriptor"]["format"]
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            is_cube: payload["descriptor"]["is_cube"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            optimize_for_render_to_texture: payload["descriptor"]["optimize_for_render_to_texture"]
+                .as_bool()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            streaming_levels: payload["descriptor"]["streaming_levels"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        };
+        if payload["kind"].as_str() != Some("texture3d")
+            || descriptor.width == 0
+            || descriptor.height == 0
+            || descriptor.parsed_format().is_none()
+            || descriptor.is_cube != (payload["texture_kind"] == "cube")
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let class = match payload["texture_kind"].as_str() {
+            Some("texture") if !descriptor.is_cube => self.texture_class,
+            Some("rectangle") if !descriptor.is_cube => self.rectangle_texture_class,
+            Some("cube") if descriptor.is_cube && descriptor.width == descriptor.height => {
+                self.cube_texture_class
+            }
+            _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+        };
+        Ok(Gc::erase(
+            TextureObject::new_for_restore(mc, class, descriptor).0,
+        ))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if record.payload["kind"].as_str() != Some("texture3d") || !record.weak_refs.is_empty() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let context3d_node = record.payload["context3d_node"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if record.strong_refs.first() != Some(&context3d_node) {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let Object::Context3DObject(context3d) =
+            Avm2ObjectNodeCodec::object_from_graph(graph, context3d_node)?
+        else {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        };
+        // SAFETY: this codec allocates TextureObjectData for this tag.
+        let texture = TextureObject(unsafe { Gc::cast(shell) });
+        texture.attach_context3d(context3d, mc);
+        let wrapper = ScriptObjectWrapper(texture.gc_base());
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != wrapper.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let mut expected_refs = vec![context3d_node];
+        for (index, slot) in slots.iter().enumerate() {
+            if slot["index"].as_u64() != Some(index as u64) {
+                return Err(PlayerStateRestoreError::InvalidNodeData);
+            }
+            let value = Avm2ValueSnapshot::from_json_value(&slot["value"])?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            wrapper.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if record.strong_refs != expected_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let descriptor = texture.descriptor();
+        let encoded_uploads = match record.payload.get("uploads") {
+            None | Some(serde_json::Value::Null) => &[][..],
+            Some(value) => value
+                .as_array()
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+        };
+        let uploads = encoded_uploads
+            .iter()
+            .map(|upload| {
+                let side = upload["side"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let width = upload["width"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let height = upload["height"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let data = upload["data"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|byte| {
+                        byte.as_u64()
+                            .and_then(|value| u8::try_from(value).ok())
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if width == 0
+                    || height == 0
+                    || width > descriptor.width
+                    || height > descriptor.height
+                    || (descriptor.is_cube && side >= 6)
+                    || (!descriptor.is_cube && side != 0)
+                {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                }
+                Ok(TextureUpload {
+                    side,
+                    width,
+                    height,
+                    data,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        texture.restore_upload_history(uploads);
+        Ok(())
+    }
+}
+
 struct Avm2DateObjectNodeCodec<'gc> {
     date_class: ClassObject<'gc>,
     schema_version: u16,
@@ -9267,6 +9558,18 @@ pub(crate) fn player_state_node_codecs<'gc>(
         }));
     }
     let base_codecs: Vec<Box<dyn PlayerStateNodeCodec<'gc> + 'gc>> = vec![
+        Box::new(Context3DObjectNodeCodec {
+            class: context.avm2.classes().context3d,
+            stage3ds: context.stage.stage3ds().iter().copied().collect(),
+        }),
+        Box::new(TextureObjectNodeCodec {
+            texture_class: context.avm2.classes().texture,
+            rectangle_texture_class: context.avm2.classes().rectangletexture,
+            cube_texture_class: context.avm2.classes().cubetexture,
+        }),
+        Box::new(Stage3DObjectNodeCodec {
+            stage3ds: context.stage.stage3ds().iter().copied().collect(),
+        }),
         Box::new(SoundChannelObjectNodeCodec {
             class: context.avm2.classes().soundchannel,
         }),
@@ -9805,12 +10108,175 @@ fn snapshot_net_stream_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_context3d_object<'gc>(
+    context3d: Context3DObject<'gc>,
+    context: &UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let stage3d_index = context
+        .stage
+        .stage3ds()
+        .iter()
+        .position(|candidate| Gc::ptr_eq(candidate.0, context3d.stage3d().0))
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let base = context3d.base();
+    let class = context.avm2.classes().context3d;
+    if context3d.has_renderer_state()
+        || base.instance_class() != class.inner_class_definition()
+        || !base
+            .proto()
+            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || base.values().iter().next().is_some()
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let (id, is_new) = graph.begin_node(context3d.0, CONTEXT3D_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"context3d",
+            "stage3d_index":stage3d_index,
+            "profile":context3d.profile_id(),
+        }),
+        Vec::new(),
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+fn snapshot_texture_object<'gc>(
+    texture: TextureObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let classes = context.avm2.classes();
+    let base = texture.gc_base();
+    let wrapper = ScriptObjectWrapper(base);
+    let base_class = wrapper.instance_class();
+    let texture_kind = if base_class == classes.texture.inner_class_definition() {
+        "texture"
+    } else if base_class == classes.rectangletexture.inner_class_definition() {
+        "rectangle"
+    } else if base_class == classes.cubetexture.inner_class_definition() {
+        "cube"
+    } else {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    };
+    let class = match texture_kind {
+        "texture" => classes.texture,
+        "rectangle" => classes.rectangletexture,
+        _ => classes.cubetexture,
+    };
+    let descriptor = texture.descriptor();
+    if descriptor.width == 0
+        || descriptor.height == 0
+        || descriptor.parsed_format().is_none()
+        || descriptor.is_cube != (texture_kind == "cube")
+        || (descriptor.is_cube && descriptor.width != descriptor.height)
+        || !wrapper
+            .proto()
+            .is_some_and(|prototype| Object::ptr_eq(prototype, class.prototype()))
+        || wrapper.values().iter().next().is_some()
+    {
+        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+    }
+    let context3d_node =
+        snapshot_object_root(Object::Context3DObject(texture.context3d()), context, graph)?;
+    let mut strong_refs = vec![context3d_node];
+    let mut slots = Vec::new();
+    for index in 0..wrapper.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(wrapper.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = &value {
+            strong_refs.push(*child);
+        }
+        slots.push(serde_json::json!({
+            "index":index,
+            "value":value.to_json_value(),
+        }));
+    }
+    let (id, is_new) = graph.begin_node(texture.0, TEXTURE3D_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"texture3d",
+            "texture_kind":texture_kind,
+            "descriptor":{
+                "width":descriptor.width,
+                "height":descriptor.height,
+                "format":descriptor.format,
+                "is_cube":descriptor.is_cube,
+                "optimize_for_render_to_texture":descriptor.optimize_for_render_to_texture,
+                "streaming_levels":descriptor.streaming_levels,
+            },
+            "slots":slots,
+            "uploads":texture
+                .upload_history()
+                .into_iter()
+                .map(|upload| serde_json::json!({
+                    "side":upload.side,
+                    "width":upload.width,
+                    "height":upload.height,
+                    "data":upload.data,
+                }))
+                .collect::<Vec<_>>(),
+            "context3d_node":context3d_node.get(),
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
+fn snapshot_stage3d_object<'gc>(
+    stage3d: Stage3DObject<'gc>,
+    context: &UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let stage3d_index = context
+        .stage
+        .stage3ds()
+        .iter()
+        .position(|candidate| Gc::ptr_eq(candidate.0, stage3d.0))
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let (id, is_new) = graph.begin_node(stage3d.0, STAGE3D_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"stage3d",
+            "stage3d_index":stage3d_index,
+        }),
+        Vec::new(),
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 /// Snapshot a supported AVM2 object root into an existing typed graph.
 pub(crate) fn snapshot_object_root<'gc>(
     object: Object<'gc>,
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
+    if let Object::Context3DObject(context3d) = object {
+        return snapshot_context3d_object(context3d, context, graph);
+    }
+    if let Object::TextureObject(texture) = object {
+        return snapshot_texture_object(texture, context, graph);
+    }
+    if let Object::Stage3DObject(stage3d) = object {
+        return snapshot_stage3d_object(stage3d, context, graph);
+    }
     if let Object::NetStreamObject(net_stream) = object {
         return snapshot_net_stream_object(net_stream, context, graph);
     }

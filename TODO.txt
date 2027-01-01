@@ -1,0 +1,8 @@
+## Next Step
+
+Audit the remaining AVM1-native save-state boundaries and close the next
+bounded gap with a cold-restore regression. Schema 81 now preserves completed,
+non-streaming AVM1 `Sound.loadSound()` wrapper state and registered source bytes;
+keep in-flight and streaming sound state fail-closed. Re-run runtime and
+dual-engine fixture verification, rebuild the scalars-off release in
+`NativeSwfRunner/build/`, finalize docs, and commit.

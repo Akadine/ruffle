@@ -95,10 +95,9 @@ pub fn upload_from_bitmap_data<'gc>(
             let side = args.get_u32(1);
             let mip_level = args.get_u32(2);
             if mip_level == 0 {
-                texture.clear_atf_upload(side);
                 texture.context3d().copy_bitmapdata_to_texture(
                     &source.sync(activation.context.renderer).borrow(),
-                    texture.handle(),
+                    texture,
                     // FIXME - is this right?
                     side,
                 );

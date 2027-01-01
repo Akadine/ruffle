@@ -2758,11 +2758,11 @@ impl Player {
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.external_interface.has_runtime_state()
-                || context
-                    .stage
-                    .stage3ds()
-                    .iter()
-                    .any(|stage3d| stage3d.has_context3d_state())
+                || context.stage.stage3ds().iter().any(|stage3d| {
+                    stage3d
+                        .context3d()
+                        .is_some_and(|context3d| context3d.has_renderer_state())
+                })
             {
                 return Err(
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
@@ -2778,6 +2778,35 @@ impl Player {
                 );
             }
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header.clone());
+            let stage3ds = context.stage.stage3ds().iter().copied().collect::<Vec<_>>();
+            let stage3d_objects = stage3ds
+                .iter()
+                .enumerate()
+                .map(|(index, stage3d)| {
+                    let context3d = stage3d.context3d();
+                    let context3d_node = context3d
+                        .map(|context3d| -> Result<u32, PlayerStateOperationError> {
+                            let node = crate::avm2::player_state::snapshot_object_root(
+                                crate::avm2::Object::Context3DObject(context3d),
+                                context,
+                                &mut graph,
+                            )?;
+                            graph.add_root(node);
+                            Ok(node.get())
+                        })
+                        .transpose()?;
+                    Ok(crate::player_state::Stage3DObjectArchiveRecord {
+                        stage3d_index: u8::try_from(index)
+                            .expect("Stage3D count fits the archive index"),
+                        visible: stage3d.visible(),
+                        x_bits: stage3d.x().to_bits(),
+                        y_bits: stage3d.y().to_bits(),
+                        requested_profile: stage3d.requested_context3d_profile_id(),
+                        ready_profile: context3d.map(|context3d| context3d.profile_id()),
+                        context3d_node,
+                    })
+                })
+                .collect::<Result<Vec<_>, PlayerStateOperationError>>()?;
             let context_menu_state = std::mem::take(context.current_context_menu);
             let current_context_menu = context_menu_state
                 .as_ref()
@@ -3133,6 +3162,7 @@ impl Player {
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
                 );
             }
+            graph.set_stage3d_objects(stage3d_objects);
             let mut archive = graph.finish()?;
             archive.local_connection_roots = local_connection_roots;
             archive.avm2_local_connection_roots = avm2_local_connection_roots;
@@ -3182,7 +3212,11 @@ impl Player {
                     .stage
                     .stage3ds()
                     .iter()
-                    .any(|stage3d| stage3d.has_context3d_state())
+                    .any(|stage3d| {
+                        stage3d
+                            .context3d()
+                            .is_some_and(|context3d| context3d.has_renderer_state())
+                    })
             {
                 Some("Save states are unavailable while this SWF has active connection, graphics, stream, or host state.")
             } else {
@@ -3210,6 +3244,37 @@ impl Player {
             )? {
                 graph.add_root(global_id);
             }
+            let stage3ds = context.stage.stage3ds().iter().copied().collect::<Vec<_>>();
+            let stage3d_objects = stage3ds
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, stage3d)| {
+                    let context3d_node = stage3d
+                        .context3d()
+                        .map(|context3d| {
+                            let node = snapshot_object_root(
+                                crate::avm2::Object::Context3DObject(context3d),
+                                context,
+                                &mut graph,
+                            )?;
+                            graph.add_root(node);
+                            Ok::<_, PlayerStateOperationError>(node.get())
+                        })
+                        .transpose()?;
+                    Ok(crate::player_state::Stage3DObjectArchiveRecord {
+                        stage3d_index: u8::try_from(index)
+                            .expect("Stage3D count fits the archive index"),
+                        visible: stage3d.visible(),
+                        x_bits: stage3d.x().to_bits(),
+                        y_bits: stage3d.y().to_bits(),
+                        requested_profile: stage3d.requested_context3d_profile_id(),
+                        ready_profile: stage3d.context3d().map(|context3d| context3d.profile_id()),
+                        context3d_node,
+                    })
+                })
+                .collect::<Result<Vec<_>, PlayerStateOperationError>>()?;
+            graph.set_stage3d_objects(stage3d_objects);
             let mut archive = graph.finish()?;
             archive.avm2_domains = context.avm2.snapshot_domain_registry(context.gc_context);
             archive.avm2_translation_units = context
@@ -3292,6 +3357,77 @@ impl Player {
                         restore_shells,
                         &codec_refs,
                     )?;
+                    let restored_context3ds = archive
+                        .nodes
+                        .iter()
+                        .filter(|node| node.type_tag == "ruffle.avm2.context3d_object.v1")
+                        .map(|node| {
+                            let node_id = NodeId::from_u32(node.id.get())
+                                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                            let crate::avm2::Object::Context3DObject(context3d) =
+                                restore_object_root(&graph, node_id)?
+                            else {
+                                return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                            };
+                            let stage3d_index = node.payload["stage3d_index"]
+                                .as_u64()
+                                .and_then(|index| usize::try_from(index).ok())
+                                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                            let stage3d = context
+                                .stage
+                                .stage3ds()
+                                .get(stage3d_index)
+                                .copied()
+                                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                            let profile = node.payload["profile"]
+                                .as_u64()
+                                .and_then(|profile| u8::try_from(profile).ok())
+                                .and_then(
+                                    crate::avm2::object::Stage3DObject::context3d_profile_from_id,
+                                )
+                                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                            let renderer_context = context
+                                .renderer
+                                .create_context3d(profile)
+                                .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                            Ok::<_, PlayerStateOperationError>((
+                                stage3d,
+                                context3d,
+                                renderer_context,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for (stage3d, context3d, renderer_context) in restored_context3ds {
+                        context3d.attach_renderer_context(renderer_context);
+                        stage3d.set_ready_context3d(context.gc_context, context3d);
+                    }
+                    for node in archive
+                        .nodes
+                        .iter()
+                        .filter(|node| node.type_tag == "ruffle.avm2.texture3d_object.v1")
+                    {
+                        let node_id = NodeId::from_u32(node.id.get())
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                        let crate::avm2::Object::TextureObject(texture) =
+                            restore_object_root(&graph, node_id)?
+                        else {
+                            return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                        };
+                        let texture_handle = texture
+                            .context3d()
+                            .create_texture_for_restore(texture.descriptor())
+                            .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                        texture.attach_handle(texture_handle);
+                        for upload in texture.upload_history() {
+                            texture.context3d().replay_pixels_to_texture(
+                                &upload.data,
+                                upload.width,
+                                upload.height,
+                                texture.handle(),
+                                upload.side,
+                            );
+                        }
+                    }
                     let root = restore_object_root(&graph, archive.root_nodes[0])?;
                     Ok::<_, PlayerStateOperationError>(Avm2ObjectHandle::stash_in_root_set(
                         context.gc_context,
@@ -4251,6 +4387,11 @@ impl Player {
                 || context.orphan_manager.has_orphans()
                 || context.audio_manager.has_active_sounds()
                 || context.current_context_menu.is_some()
+                || context
+                    .stage
+                    .stage3ds()
+                    .iter()
+                    .any(|stage3d| stage3d.has_context3d_state())
         });
         if has_existing_unsupported_runtime {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
@@ -5941,6 +6082,75 @@ impl Player {
                 {
                     return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
                 }
+                let mut restored_context3ds = Vec::new();
+                for saved in &archive_for_restore.stage3d_objects {
+                    let (Some(profile_id), Some(node_id)) =
+                        (saved.ready_profile, saved.context3d_node)
+                    else {
+                        continue;
+                    };
+                    let stage3d = context
+                        .stage
+                        .stage3ds()
+                        .get(usize::from(saved.stage3d_index))
+                        .copied()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                    let profile =
+                        crate::avm2::object::Stage3DObject::context3d_profile_from_id(profile_id)
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                    let node_id = NodeId::from_u32(node_id)
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                    let crate::avm2::Object::Context3DObject(context3d) =
+                        crate::avm2::player_state::restore_object_root(&graph, node_id)?
+                    else {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    };
+                    if !crate::avm2::Object::ptr_eq(
+                        crate::avm2::Object::Stage3DObject(stage3d),
+                        crate::avm2::Object::Stage3DObject(context3d.stage3d()),
+                    ) || context3d.profile_id() != profile_id
+                    {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    }
+                    let renderer_context = context
+                        .renderer
+                        .create_context3d(profile)
+                        .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                    restored_context3ds.push((stage3d, context3d, renderer_context));
+                }
+                for (stage3d, context3d, renderer_context) in restored_context3ds {
+                    context3d.attach_renderer_context(renderer_context);
+                    stage3d.set_ready_context3d(context.gc_context, context3d);
+                }
+                for node in archive_for_restore
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        node.type_tag == "ruffle.avm2.texture3d_object.v1"
+                    })
+                {
+                    let node_id = NodeId::from_u32(node.id.get())
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                    let crate::avm2::Object::TextureObject(texture) =
+                        crate::avm2::player_state::restore_object_root(&graph, node_id)?
+                    else {
+                        return Err(PlayerStateRestoreError::InvalidNodeData.into());
+                    };
+                    let texture_handle = texture
+                        .context3d()
+                        .create_texture_for_restore(texture.descriptor())
+                        .map_err(|_| PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                    texture.attach_handle(texture_handle);
+                    for upload in texture.upload_history() {
+                        texture.context3d().replay_pixels_to_texture(
+                            &upload.data,
+                            upload.width,
+                            upload.height,
+                            texture.handle(),
+                            upload.side,
+                        );
+                    }
+                }
                 Ok::<_, PlayerStateOperationError>(())
             })();
             restore_shells.clear();
@@ -5993,6 +6203,25 @@ impl Player {
             && !input.restore_into(&mut self.input)
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
+        if archive.version >= 79 {
+            self.mutate_with_update_context(|context| {
+                let stage3ds = context.stage.stage3ds();
+                for saved in &archive.stage3d_objects {
+                    let stage3d = stage3ds
+                        .get(usize::from(saved.stage3d_index))
+                        .expect("validated Stage3D index fits the target list");
+                    stage3d.set_visible(saved.visible);
+                    stage3d.set_x(f64::from_bits(saved.x_bits));
+                    stage3d.set_y(f64::from_bits(saved.y_bits));
+                    if let Some(profile) = saved.requested_profile {
+                        let profile =
+                            crate::avm2::object::Stage3DObject::context3d_profile_from_id(profile)
+                                .expect("validated Stage3D profile");
+                        stage3d.set_requesting_context3d(context.gc_context, profile);
+                    }
+                }
+            });
         }
         Ok(())
     }
@@ -6632,6 +6861,294 @@ mod player_state_tests {
     use crate::display_object::{DisplayObjectBase, TDisplayObjectContainer};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[derive(Debug)]
+    struct TestContext3DBitmap;
+
+    impl ruffle_render::bitmap::BitmapHandleImpl for TestContext3DBitmap {}
+
+    struct TestContext3D {
+        profile: ruffle_render::backend::Context3DProfile,
+        texture_uploads: std::rc::Rc<std::cell::RefCell<Vec<(u32, u32, u32, Vec<u8>)>>>,
+    }
+
+    impl ruffle_render::backend::Context3D for TestContext3D {
+        fn profile(&self) -> ruffle_render::backend::Context3DProfile {
+            self.profile
+        }
+
+        fn bitmap_handle(&self) -> ruffle_render::bitmap::BitmapHandle {
+            ruffle_render::bitmap::BitmapHandle(std::sync::Arc::new(TestContext3DBitmap))
+        }
+
+        fn back_buffer_handle(&self) -> Option<ruffle_render::bitmap::BitmapHandle> {
+            None
+        }
+
+        fn back_buffer_size(&self) -> Option<(u32, u32)> {
+            None
+        }
+
+        fn buffers_cleared(&self) -> bool {
+            true
+        }
+
+        fn should_render(&self) -> bool {
+            false
+        }
+
+        fn disposed_index_buffer_handle(
+            &self,
+        ) -> std::rc::Rc<dyn ruffle_render::backend::IndexBuffer> {
+            std::rc::Rc::new(TestContext3DIndexBuffer)
+        }
+
+        fn disposed_vertex_buffer_handle(
+            &self,
+        ) -> std::rc::Rc<dyn ruffle_render::backend::VertexBuffer> {
+            std::rc::Rc::new(TestContext3DVertexBuffer)
+        }
+
+        fn create_index_buffer(
+            &mut self,
+            _usage: ruffle_render::backend::BufferUsage,
+            _num_indices: u32,
+        ) -> Box<dyn ruffle_render::backend::IndexBuffer> {
+            Box::new(TestContext3DIndexBuffer)
+        }
+
+        fn create_vertex_buffer(
+            &mut self,
+            _usage: ruffle_render::backend::BufferUsage,
+            _num_vertices: u32,
+            _data_32_per_vertex: u8,
+        ) -> std::rc::Rc<dyn ruffle_render::backend::VertexBuffer> {
+            std::rc::Rc::new(TestContext3DVertexBuffer)
+        }
+
+        fn create_texture(
+            &mut self,
+            _width: u32,
+            _height: u32,
+            _format: ruffle_render::backend::Context3DTextureFormat,
+            _optimize_for_render_to_texture: bool,
+            _streaming_levels: u32,
+        ) -> Result<std::rc::Rc<dyn ruffle_render::backend::Texture>, ruffle_render::error::Error>
+        {
+            Ok(std::rc::Rc::new(TestContext3DTexture))
+        }
+
+        fn create_cube_texture(
+            &mut self,
+            _size: u32,
+            _format: ruffle_render::backend::Context3DTextureFormat,
+            _optimize_for_render_to_texture: bool,
+            _streaming_levels: u32,
+        ) -> Result<std::rc::Rc<dyn ruffle_render::backend::Texture>, ruffle_render::error::Error>
+        {
+            Ok(std::rc::Rc::new(TestContext3DTexture))
+        }
+
+        fn upload_shaders(
+            &mut self,
+            module: &std::cell::RefCell<
+                Option<std::rc::Rc<dyn ruffle_render::backend::ShaderModule>>,
+            >,
+            _vertex_shader_agal: Vec<u8>,
+            _fragment_shader_agal: Vec<u8>,
+        ) -> Result<(), naga_agal::AgalError> {
+            *module.borrow_mut() = Some(std::rc::Rc::new(TestContext3DShader));
+            Ok(())
+        }
+
+        fn process_command(&mut self, command: ruffle_render::backend::Context3DCommand<'_>) {
+            if let ruffle_render::backend::Context3DCommand::CopyBitmapToTexture {
+                source,
+                source_width,
+                source_height,
+                layer,
+                ..
+            } = command
+            {
+                self.texture_uploads.borrow_mut().push((
+                    source_width,
+                    source_height,
+                    layer,
+                    source.to_vec(),
+                ));
+            }
+        }
+
+        fn present(&mut self) {}
+    }
+
+    #[derive(Debug)]
+    struct TestContext3DIndexBuffer;
+
+    impl ruffle_render::backend::IndexBuffer for TestContext3DIndexBuffer {}
+
+    struct TestContext3DVertexBuffer;
+
+    impl ruffle_render::backend::VertexBuffer for TestContext3DVertexBuffer {}
+
+    #[derive(Debug)]
+    struct TestContext3DTexture;
+
+    impl ruffle_render::backend::Texture for TestContext3DTexture {
+        fn width(&self) -> u32 {
+            1
+        }
+
+        fn height(&self) -> u32 {
+            1
+        }
+    }
+
+    struct TestContext3DShader;
+
+    impl ruffle_render::backend::ShaderModule for TestContext3DShader {}
+
+    struct Context3DTestRenderer {
+        inner: NullRenderer,
+        texture_uploads: std::rc::Rc<std::cell::RefCell<Vec<(u32, u32, u32, Vec<u8>)>>>,
+    }
+
+    impl Context3DTestRenderer {
+        fn new() -> Self {
+            Self {
+                inner: NullRenderer::new(ViewportDimensions {
+                    width: 550,
+                    height: 400,
+                    scale_factor: 1.0,
+                }),
+                texture_uploads: std::rc::Rc::default(),
+            }
+        }
+
+        fn with_uploads(
+            texture_uploads: std::rc::Rc<std::cell::RefCell<Vec<(u32, u32, u32, Vec<u8>)>>>,
+        ) -> Self {
+            Self {
+                inner: NullRenderer::new(ViewportDimensions {
+                    width: 550,
+                    height: 400,
+                    scale_factor: 1.0,
+                }),
+                texture_uploads,
+            }
+        }
+    }
+
+    impl RenderBackend for Context3DTestRenderer {
+        fn viewport_dimensions(&self) -> ViewportDimensions {
+            self.inner.viewport_dimensions()
+        }
+
+        fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+            self.inner.set_viewport_dimensions(dimensions);
+        }
+
+        fn register_shape(
+            &mut self,
+            shape: ruffle_render::shape_utils::DistilledShape,
+            bitmap_source: &dyn ruffle_render::bitmap::BitmapSource,
+        ) -> ruffle_render::backend::ShapeHandle {
+            self.inner.register_shape(shape, bitmap_source)
+        }
+
+        fn render_offscreen(
+            &mut self,
+            handle: ruffle_render::bitmap::BitmapHandle,
+            commands: CommandList,
+            quality: StageQuality,
+            bounds: ruffle_render::bitmap::PixelRegion,
+        ) -> Option<Box<dyn ruffle_render::bitmap::SyncHandle>> {
+            self.inner
+                .render_offscreen(handle, commands, quality, bounds)
+        }
+
+        fn submit_frame(
+            &mut self,
+            clear: swf::Color,
+            commands: CommandList,
+            cache_entries: Vec<ruffle_render::backend::BitmapCacheEntry>,
+        ) {
+            self.inner.submit_frame(clear, commands, cache_entries);
+        }
+
+        fn create_empty_texture(
+            &mut self,
+            width: std::num::NonZeroU32,
+            height: std::num::NonZeroU32,
+        ) -> Result<ruffle_render::bitmap::BitmapHandle, ruffle_render::error::Error> {
+            self.inner.create_empty_texture(width, height)
+        }
+
+        fn register_bitmap(
+            &mut self,
+            bitmap: ruffle_render::bitmap::Bitmap<'_>,
+        ) -> Result<ruffle_render::bitmap::BitmapHandle, ruffle_render::error::Error> {
+            self.inner.register_bitmap(bitmap)
+        }
+
+        fn update_texture(
+            &mut self,
+            handle: &ruffle_render::bitmap::BitmapHandle,
+            bitmap: ruffle_render::bitmap::Bitmap<'_>,
+            region: ruffle_render::bitmap::PixelRegion,
+        ) -> Result<(), ruffle_render::error::Error> {
+            self.inner.update_texture(handle, bitmap, region)
+        }
+
+        fn create_context3d(
+            &mut self,
+            profile: ruffle_render::backend::Context3DProfile,
+        ) -> Result<Box<dyn ruffle_render::backend::Context3D>, ruffle_render::error::Error>
+        {
+            Ok(Box::new(TestContext3D {
+                profile,
+                texture_uploads: self.texture_uploads.clone(),
+            }))
+        }
+
+        fn debug_info(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("Test Context3D renderer")
+        }
+
+        fn name(&self) -> &'static str {
+            "test-context3d"
+        }
+
+        fn set_quality(&mut self, quality: StageQuality) {
+            self.inner.set_quality(quality);
+        }
+
+        fn compile_pixelbender_shader(
+            &mut self,
+            shader: ruffle_render::pixel_bender::PixelBenderShader,
+        ) -> Result<ruffle_render::pixel_bender::PixelBenderShaderHandle, ruffle_render::error::Error>
+        {
+            self.inner.compile_pixelbender_shader(shader)
+        }
+
+        fn run_pixelbender_shader(
+            &mut self,
+            handle: ruffle_render::pixel_bender::PixelBenderShaderHandle,
+            arguments: &[ruffle_render::pixel_bender_support::PixelBenderShaderArgument],
+            target: &ruffle_render::backend::PixelBenderTarget,
+        ) -> Result<ruffle_render::backend::PixelBenderOutput, ruffle_render::error::Error>
+        {
+            self.inner.run_pixelbender_shader(handle, arguments, target)
+        }
+
+        fn resolve_sync_handle(
+            &mut self,
+            handle: Box<dyn ruffle_render::bitmap::SyncHandle>,
+            with_rgba: ruffle_render::bitmap::RgbaBufRead,
+        ) -> Result<(), ruffle_render::error::Error> {
+            self.inner.resolve_sync_handle(handle, with_rgba)
+        }
+    }
+
     struct CheckpointVideoBackend {
         streams: slotmap::SlotMap<ruffle_video::VideoStreamHandle, Option<u8>>,
         decode_count: std::sync::Arc<AtomicUsize>,
@@ -7231,6 +7748,16 @@ mod player_state_tests {
                 && node.payload["native_value"]["has_source"] == true
                 && node.payload["native_value"]["has_instance"] == true
         }));
+        eprintln!("stage3d objects: {:?}", archive.stage3d_objects);
+        eprintln!(
+            "context nodes: {:?}",
+            archive
+                .nodes
+                .iter()
+                .filter(|node| node.type_tag == "ruffle.avm2.context3d_object.v1")
+                .map(|node| (node.id.get(), node.payload.clone()))
+                .collect::<Vec<_>>()
+        );
         let mut schema50_compatible = serde_json::to_value(&archive).unwrap();
         schema50_compatible["version"] = serde_json::json!(50);
         schema50_compatible["audio_manager"]
@@ -7456,6 +7983,148 @@ mod player_state_tests {
                     })
         });
         assert!(restored_source_state);
+    }
+
+    #[cfg(all(feature = "audio", feature = "serde"))]
+    #[test]
+    fn full_runtime_archive_cold_restores_completed_external_avm1_sound() {
+        let movie = crate::tag_utils::SwfMovieData::empty(10, None);
+        let source_player = PlayerBuilder::new()
+            .with_movie(movie.clone())
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.mutate_with_update_context(|context| {
+            assert!(
+                crate::avm1::globals::sound::ExternalSound::empty(context.gc_context, true, 1)
+                    .snapshot_state()
+                    .is_none()
+            );
+            assert!(
+                crate::avm1::globals::sound::ExternalSound::empty(context.gc_context, false, 2)
+                    .snapshot_state()
+                    .is_none()
+            );
+            let data = vec![0_u8; 44_100 * 4];
+            let sound_handle = context
+                .audio
+                .register_sound(&crate::backend::audio::swf::Sound {
+                    id: 3,
+                    format: crate::backend::audio::swf::SoundFormat {
+                        compression: crate::backend::audio::swf::AudioCompression::Uncompressed,
+                        sample_rate: 44_100,
+                        is_stereo: true,
+                        is_16_bit: true,
+                    },
+                    num_samples: 44_100,
+                    data: &data,
+                })
+                .unwrap();
+            let sound = crate::avm1::globals::sound::Sound::empty(context.gc_context, None);
+            let object = crate::avm1::Object::new_without_proto(context.gc_context);
+            assert!(
+                object.set_native(context.gc_context, crate::avm1::NativeObject::Sound(sound),)
+            );
+            object.set_snapshot_property(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "position"),
+                Value::Number(0.0),
+                Attribute::empty(),
+            );
+            object.set_snapshot_property(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "duration"),
+                Value::Number(1000.0),
+                Attribute::empty(),
+            );
+            let external =
+                crate::avm1::globals::sound::ExternalSound::empty(context.gc_context, false, 7);
+            external.set_will_autoplay(false);
+            external.set_is_loading(false);
+            let external_transform = crate::display_object::SoundTransform {
+                volume: 63,
+                left_to_left: 80,
+                left_to_right: 3,
+                right_to_left: 4,
+                right_to_right: 72,
+            };
+            external.set_transform(context, Some(sound_handle), external_transform);
+            sound.set_external(context.gc_context, external);
+            let mut activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("[ExternalSoundCheckpoint]"),
+                DisplayObject::Stage(context.stage),
+            );
+            sound.set_sound(&mut activation, object, Some(sound_handle));
+            sound.set_duration(Some(1000));
+            activation
+                .context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    activation.gc(),
+                    AvmString::new_utf8(activation.gc(), "checkpointExternalSound"),
+                    Value::Object(object),
+                    Attribute::empty(),
+                );
+        });
+
+        let archive = source.snapshot_runtime_archive(&"e".repeat(64)).unwrap();
+        let archive =
+            crate::player_state::PlayerStateArchive::from_json(&archive.to_json().unwrap())
+                .unwrap();
+        drop(source);
+
+        let restored_player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_audio(CheckpointAudioBackend::default())
+            .build();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored
+            .restore_runtime_archive(&archive, &"e".repeat(64))
+            .unwrap();
+        let state = restored.mutate_with_update_context(|context| {
+            let globals = context.avm1.global_scope(10).locals_cell();
+            let Value::Object(object) = globals.get_snapshot_property(AvmString::new_utf8(
+                context.gc_context,
+                "checkpointExternalSound",
+            ))?
+            else {
+                return None;
+            };
+            let crate::avm1::NativeObject::Sound(sound) = object.native() else {
+                return None;
+            };
+            let external = sound.external()?;
+            Some((
+                sound.sound().is_some(),
+                external.is_streaming(),
+                external.is_loading(),
+                external.will_autoplay(),
+                external.load_id(),
+                external.transform(),
+            ))
+        });
+        assert_eq!(
+            state,
+            Some((
+                true,
+                false,
+                false,
+                false,
+                7,
+                crate::display_object::SoundTransform {
+                    volume: 63,
+                    left_to_left: 80,
+                    left_to_right: 3,
+                    right_to_left: 4,
+                    right_to_right: 72,
+                },
+            ))
+        );
     }
 
     #[cfg(all(feature = "audio", feature = "serde"))]
@@ -16882,6 +17551,13 @@ mod player_state_tests {
                         crate::avm2::Value::Object(date),
                         context.gc_context,
                     );
+                    global.set_dynamic_property(
+                        AvmString::new_utf8(context.gc_context, "stage3dMarker"),
+                        crate::avm2::Value::Object(crate::avm2::Object::Stage3DObject(
+                            context.stage.stage3ds()[0],
+                        )),
+                        context.gc_context,
+                    );
                     let regexp = crate::avm2::object::RegExpObject::new_for_snapshot(
                         context.gc_context,
                         context.avm2.classes().regexp,
@@ -17451,6 +18127,18 @@ mod player_state_tests {
                         ),
                         Some(crate::avm2::Value::Integer(731))
                     );
+                    let stage3d_matches =
+                        match script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "stage3dMarker"),
+                        ) {
+                            Some(crate::avm2::Value::Object(
+                                crate::avm2::Object::Stage3DObject(stage3d),
+                            )) => crate::avm2::Object::ptr_eq(
+                                crate::avm2::Object::Stage3DObject(stage3d),
+                                crate::avm2::Object::Stage3DObject(context.stage.stage3ds()[0]),
+                            ),
+                            _ => false,
+                        };
                     let date_matches = matches!(
                         script.global_object_for_snapshot().get_dynamic_property(
                             AvmString::new_utf8(context.gc_context, "dateMarker"),
@@ -17617,6 +18305,7 @@ mod player_state_tests {
                         _ => false,
                     };
                     marker_matches
+                        && stage3d_matches
                         && date_matches
                         && regexp_matches
                         && dictionary_matches
@@ -18991,24 +19680,246 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn full_runtime_archive_blocks_requested_stage3d_contexts() {
+    fn full_runtime_archive_cold_restores_pending_stage3d_requests() {
+        let swf_hash = "f".repeat(64);
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");
-        let player = PlayerBuilder::new()
-            .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
-            .with_autoplay(false)
-            .build();
-        let mut player = player.lock().unwrap();
-        player.mutate_with_update_context(|context| {
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.mutate_with_update_context(|context| {
             let stage3d = context.stage.stage3ds()[0];
             stage3d.set_requesting_context3d(
                 context.gc_context,
                 ruffle_render::backend::Context3DProfile::Baseline,
             );
+            stage3d.set_visible(false);
+            stage3d.set_x(13.5);
+            stage3d.set_y(-27.25);
         });
 
-        assert!(player.save_state_block_reason().is_some());
-        assert!(player.snapshot_runtime_archive(&"f".repeat(64)).is_err());
+        assert!(source.save_state_block_reason().is_none());
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.stage3d_objects.len(), 4);
+        assert_eq!(archive.stage3d_objects[0].requested_profile, Some(0));
+        assert!(!archive.stage3d_objects[0].visible);
+        assert_eq!(f64::from_bits(archive.stage3d_objects[0].x_bits), 13.5);
+        assert_eq!(f64::from_bits(archive.stage3d_objects[0].y_bits), -27.25);
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        let restored = target.mutate_with_update_context(|context| {
+            let stage3d = context.stage.stage3ds()[0];
+            (
+                stage3d
+                    .requested_context3d_profile()
+                    .is_some_and(|profile| {
+                        matches!(profile, ruffle_render::backend::Context3DProfile::Baseline)
+                    }),
+                stage3d.visible(),
+                stage3d.x(),
+                stage3d.y(),
+            )
+        });
+        assert!(restored.0);
+        assert!(!restored.1);
+        assert_eq!(restored.2, 13.5);
+        assert_eq!(restored.3, -27.25);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_cold_restores_untouched_context3d_identity() {
+        let swf_hash = "e".repeat(64);
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .with_renderer(Context3DTestRenderer::new())
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.mutate_with_update_context(|context| {
+            let stage3d = context.stage.stage3ds()[0];
+            stage3d.set_requesting_context3d(
+                context.gc_context,
+                ruffle_render::backend::Context3DProfile::BaselineExtended,
+            );
+            stage3d.update_context3d_status(context);
+        });
+        assert!(source.save_state_block_reason().is_none());
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.stage3d_objects[0].ready_profile, Some(2));
+        let context3d_node = archive.stage3d_objects[0].context3d_node.unwrap();
+        assert!(archive.nodes.iter().any(|node| {
+            node.id.get() == context3d_node && node.type_tag == "ruffle.avm2.context3d_object.v1"
+        }));
+        let mut malformed = serde_json::to_value(&archive).unwrap();
+        malformed["stage3d_objects"][0]["context3d_node"] = serde_json::Value::Null;
+        assert!(PlayerStateArchive::from_json(&serde_json::to_vec(&malformed).unwrap()).is_err());
+        drop(source);
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        let restored_profile = target.mutate_with_update_context(|context| {
+            context.stage.stage3ds()[0].context3d().map(|context3d| {
+                (
+                    context3d.profile_id(),
+                    context3d.has_renderer_state(),
+                    context3d.stage3d().visible(),
+                )
+            })
+        });
+        assert_eq!(restored_profile, Some((2, false, true)));
+
+        target.mutate_with_update_context(|context| {
+            context.stage.stage3ds()[0].context3d().unwrap().present();
+        });
+        assert!(target.save_state_block_reason().is_some());
+        assert!(target.snapshot_runtime_archive(&swf_hash).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn avm2_object_archive_cold_replays_texture3d_upload_history() {
+        let swf_hash = "c".repeat(64);
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let make_player = |renderer| {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .with_renderer(renderer)
+                .build()
+        };
+
+        let source_player = make_player(Context3DTestRenderer::new());
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        let upload_data = (0..128).map(|byte| byte as u8).collect::<Vec<_>>();
+        let texture_root = source.mutate_with_update_context(|context| {
+            let stage3d = context.stage.stage3ds()[0];
+            stage3d.set_requesting_context3d(
+                context.gc_context,
+                ruffle_render::backend::Context3DProfile::Baseline,
+            );
+            stage3d.update_context3d_status(context);
+            let class = context.avm2.classes().texture;
+            let texture = {
+                let context3d = stage3d.context3d().expect("Context3D allocation");
+                let mut activation = crate::avm2::Activation::from_nothing(context);
+                let value = context3d
+                    .create_texture(
+                        8,
+                        4,
+                        ruffle_render::backend::Context3DTextureFormat::Bgra,
+                        false,
+                        0,
+                        class,
+                        &mut activation,
+                    )
+                    .expect("Texture3D allocation");
+                let crate::avm2::Value::Object(texture) = value else {
+                    panic!("createTexture returned a non-object");
+                };
+                let Some(texture) = texture.as_texture() else {
+                    panic!("createTexture returned a non-Texture3D object");
+                };
+                context3d.copy_pixels_to_texture(&upload_data, 8, 4, texture, 0);
+                Avm2Object::TextureObject(texture)
+            };
+            let Avm2Object::ScriptObject(root) = ScriptObject::new_object(context) else {
+                panic!("new Object returned a non-ScriptObject");
+            };
+            let key = crate::avm2::dynamic_map::DynamicKey::String(
+                crate::string::AvmString::new_utf8(context.gc_context, "texture"),
+            );
+            ScriptObjectWrapper(root.0)
+                .values_mut(context.gc_context)
+                .insert(key, crate::avm2::Value::Object(texture));
+            Avm2ObjectHandle::stash_in_root_set(
+                context.gc_context,
+                &context.dynamic_root,
+                Avm2Object::ScriptObject(root),
+            )
+        });
+        let archive = source
+            .snapshot_avm2_object_archive(&texture_root, &swf_hash)
+            .unwrap();
+        assert!(archive.nodes.iter().any(|node| {
+            node.type_tag == "ruffle.avm2.texture3d_object.v1"
+                && node.payload["descriptor"]["width"] == 8
+                && node.payload["descriptor"]["height"] == 4
+                && node.payload["uploads"][0]["data"]
+                    .as_array()
+                    .is_some_and(|data| {
+                        data.iter()
+                            .filter_map(serde_json::Value::as_u64)
+                            .map(|byte| byte as u8)
+                            .collect::<Vec<_>>()
+                            == upload_data
+                    })
+        }));
+        drop(source);
+
+        let replayed_uploads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let target_player = make_player(Context3DTestRenderer::with_uploads(
+            replayed_uploads.clone(),
+        ));
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        let restored = target
+            .restore_avm2_object_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_texture = target.mutate_with_update_context(|context| {
+            let crate::avm2::Object::ScriptObject(root) = restored.fetch(context) else {
+                panic!("root did not restore as ScriptObject");
+            };
+            let key = crate::avm2::dynamic_map::DynamicKey::String(
+                crate::string::AvmString::new_utf8(context.gc_context, "texture"),
+            );
+            let Some(crate::avm2::Value::Object(crate::avm2::Object::TextureObject(texture))) =
+                ScriptObjectWrapper(root.0)
+                    .values()
+                    .get(&key)
+                    .map(|property| property.value)
+            else {
+                panic!("Texture3D property was not restored");
+            };
+            (
+                texture.descriptor().width,
+                texture.descriptor().height,
+                texture.handle().width() > 0,
+                texture.context3d().has_renderer_state(),
+                texture
+                    .context3d()
+                    .stage3d()
+                    .context3d()
+                    .is_some_and(|context3d| {
+                        crate::avm2::Object::ptr_eq(
+                            crate::avm2::Object::Context3DObject(context3d),
+                            crate::avm2::Object::Context3DObject(texture.context3d()),
+                        )
+                    }),
+            )
+        });
+        assert_eq!(restored_texture, (8, 4, true, false, true));
+        assert_eq!(*replayed_uploads.borrow(), vec![(8, 4, 0, upload_data)]);
     }
 
     #[cfg(feature = "serde")]

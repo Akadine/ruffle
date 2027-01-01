@@ -8,12 +8,12 @@ use crate::avm2::value::Value;
 use crate::avm2_stub_method;
 use crate::bitmap::bitmap_data::BitmapRawData;
 use crate::context::{RenderContext, UpdateContext};
-use gc_arena::{Collect, Gc, GcWeak};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use naga_agal::AgalError;
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::{
     BufferUsage, Context3D, Context3DBlendFactor, Context3DCommand, Context3DCompareMode,
-    Context3DStencilAction, Context3DTextureFormat, Context3DTriangleFace,
+    Context3DProfile, Context3DStencilAction, Context3DTextureFormat, Context3DTriangleFace,
     Context3DVertexBufferFormat, ProgramType, Texture,
 };
 use ruffle_render::commands::CommandHandler;
@@ -24,7 +24,7 @@ use std::rc::Rc;
 use swf::{Rectangle, Twips};
 
 use super::program_3d_object::Program3DObject;
-use super::texture_object::TextureObject;
+use super::texture_object::{TextureObject, TextureObjectDescriptor};
 use super::{ClassObject, IndexBuffer3DObject, Stage3DObject, VertexBuffer3DObject};
 
 #[derive(Clone, Collect, Copy)]
@@ -42,12 +42,33 @@ impl<'gc> Context3DObject<'gc> {
         stage3d: Stage3DObject<'gc>,
     ) -> Self {
         let class = context.avm2.classes().context3d;
+        let profile = context3d.profile();
 
         Context3DObject(Gc::new(
             context.gc(),
             Context3DData {
                 base: ScriptObjectData::new(class),
                 render_context: Cell::new(Some(context3d)),
+                profile,
+                renderer_state_touched: Cell::new(false),
+                stage3d,
+            },
+        ))
+    }
+
+    pub fn new_for_restore(
+        mc: &Mutation<'gc>,
+        class: ClassObject<'gc>,
+        stage3d: Stage3DObject<'gc>,
+        profile: Context3DProfile,
+    ) -> Self {
+        Context3DObject(Gc::new(
+            mc,
+            Context3DData {
+                base: ScriptObjectData::new(class),
+                render_context: Cell::new(None),
+                profile,
+                renderer_state_touched: Cell::new(false),
                 stage3d,
             },
         ))
@@ -57,7 +78,31 @@ impl<'gc> Context3DObject<'gc> {
         self.0.stage3d
     }
 
+    pub fn profile_id(self) -> u8 {
+        match self.0.profile {
+            Context3DProfile::Baseline => 0,
+            Context3DProfile::BaselineConstrained => 1,
+            Context3DProfile::BaselineExtended => 2,
+            Context3DProfile::Standard => 3,
+            Context3DProfile::StandardConstrained => 4,
+            Context3DProfile::StandardExtended => 5,
+        }
+    }
+
+    pub fn has_renderer_state(self) -> bool {
+        self.0.renderer_state_touched.get()
+    }
+
+    pub fn attach_renderer_context(self, context3d: Box<dyn Context3D>) {
+        self.0.render_context.set(Some(context3d));
+    }
+
     pub fn with_context_3d<R>(self, f: impl FnOnce(&mut dyn Context3D) -> R) -> R {
+        self.0.renderer_state_touched.set(true);
+        self.with_context_3d_resource(f)
+    }
+
+    fn with_context_3d_resource<R>(self, f: impl FnOnce(&mut dyn Context3D) -> R) -> R {
         // Temporarily take ownership of the Context3D instance.
         let cell = &self.0.render_context;
         let mut guard = DropGuard::new(cell.take(), |stolen| cell.set(stolen));
@@ -114,7 +159,7 @@ impl<'gc> Context3DObject<'gc> {
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
         check_texture_stub(activation, format);
-        let texture = self.with_context_3d(|ctx| {
+        let texture = self.with_context_3d_resource(|ctx| {
             ctx.create_texture(
                 width,
                 height,
@@ -125,7 +170,19 @@ impl<'gc> Context3DObject<'gc> {
         })?;
 
         Ok(Value::Object(TextureObject::from_handle(
-            activation, self, texture, format, class,
+            activation,
+            self,
+            texture,
+            format,
+            TextureObjectDescriptor::new(
+                width,
+                height,
+                format,
+                false,
+                optimize_for_render_to_texture,
+                streaming_levels,
+            ),
+            class,
         )))
     }
 
@@ -345,43 +402,64 @@ impl<'gc> Context3DObject<'gc> {
     pub(crate) fn copy_bitmapdata_to_texture(
         self,
         source: &BitmapRawData<'gc>,
-        dest: Rc<dyn Texture>,
+        dest: TextureObject<'gc>,
         layer: u32,
     ) {
+        let handle = dest.handle();
         // Note - Flash appears to allow a source that's larger than the destination.
         // Let's leave in this assertion to see if there any real SWFS relying on this
         // behavior.
         assert!(
-            source.width() <= dest.width(),
+            source.width() <= handle.width(),
             "Source width {:?} larger than dest width {:?}",
             source.width(),
-            dest.width()
+            handle.width()
         );
         assert!(
-            source.height() <= dest.height(),
+            source.height() <= handle.height(),
             "Source height {:?} larger than dest height {:?}",
             source.height(),
-            dest.height()
+            handle.height()
         );
 
-        self.with_context_3d(|ctx| {
+        self.with_context_3d_resource(|ctx| {
             ctx.process_command(Context3DCommand::CopyBitmapToTexture {
                 source: source.pixels_rgba(),
                 source_width: source.width(),
                 source_height: source.height(),
-                dest,
+                dest: handle,
                 layer,
             })
         });
+        dest.record_upload(layer, source.width(), source.height(), source.pixels_rgba());
     }
 
     #[cfg_attr(not(feature = "jpegxr"), allow(unused))]
-    pub(crate) fn copy_pixels_to_texture(self, source: &[u8], dest: Rc<dyn Texture>, layer: u32) {
-        self.with_context_3d(|ctx| {
+    pub(crate) fn copy_pixels_to_texture(
+        self,
+        source: &[u8],
+        source_width: u32,
+        source_height: u32,
+        dest: TextureObject<'gc>,
+        layer: u32,
+    ) {
+        dest.record_upload(layer, source_width, source_height, source);
+        self.replay_pixels_to_texture(source, source_width, source_height, dest.handle(), layer);
+    }
+
+    pub(crate) fn replay_pixels_to_texture(
+        self,
+        source: &[u8],
+        source_width: u32,
+        source_height: u32,
+        dest: Rc<dyn Texture>,
+        layer: u32,
+    ) {
+        self.with_context_3d_resource(|ctx| {
             ctx.process_command(Context3DCommand::CopyBitmapToTexture {
                 source,
-                source_width: dest.width(),
-                source_height: dest.height(),
+                source_width,
+                source_height,
                 dest,
                 layer,
             })
@@ -427,7 +505,7 @@ impl<'gc> Context3DObject<'gc> {
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
         check_texture_stub(activation, format);
-        let texture = self.with_context_3d(|ctx| {
+        let texture = self.with_context_3d_resource(|ctx| {
             ctx.create_cube_texture(
                 size,
                 format,
@@ -439,8 +517,47 @@ impl<'gc> Context3DObject<'gc> {
         let class = activation.avm2().classes().cubetexture;
 
         Ok(Value::Object(TextureObject::from_handle(
-            activation, self, texture, format, class,
+            activation,
+            self,
+            texture,
+            format,
+            TextureObjectDescriptor::new(
+                size,
+                size,
+                format,
+                true,
+                optimize_for_render_to_texture,
+                streaming_levels,
+            ),
+            class,
         )))
+    }
+
+    pub(crate) fn create_texture_for_restore(
+        self,
+        descriptor: TextureObjectDescriptor,
+    ) -> Result<Rc<dyn Texture>, ruffle_render::error::Error> {
+        let format = descriptor
+            .parsed_format()
+            .expect("restored Texture3D descriptor was validated");
+        self.with_context_3d_resource(|ctx| {
+            if descriptor.is_cube {
+                ctx.create_cube_texture(
+                    descriptor.width,
+                    format,
+                    descriptor.optimize_for_render_to_texture,
+                    descriptor.streaming_levels,
+                )
+            } else {
+                ctx.create_texture(
+                    descriptor.width,
+                    descriptor.height,
+                    format,
+                    descriptor.optimize_for_render_to_texture,
+                    descriptor.streaming_levels,
+                )
+            }
+        })
     }
 
     pub(crate) fn set_sampler_state_at(
@@ -508,6 +625,11 @@ pub struct Context3DData<'gc> {
 
     #[collect(require_static)]
     render_context: Cell<Option<Box<dyn Context3D>>>,
+
+    #[collect(require_static)]
+    profile: Context3DProfile,
+
+    renderer_state_touched: Cell<bool>,
 
     stage3d: Stage3DObject<'gc>,
 }

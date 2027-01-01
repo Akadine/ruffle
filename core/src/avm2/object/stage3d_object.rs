@@ -54,12 +54,51 @@ impl<'gc> Stage3DObject<'gc> {
         !matches!(self.0.context3d_status.get(), Context3DStatus::None)
     }
 
+    pub fn requested_context3d_profile(self) -> Option<Context3DProfile> {
+        match self.0.context3d_status.get() {
+            Context3DStatus::Requested { profile } => Some(profile),
+            _ => None,
+        }
+    }
+
+    pub fn requested_context3d_profile_id(self) -> Option<u8> {
+        self.requested_context3d_profile()
+            .map(|profile| match profile {
+                Context3DProfile::Baseline => 0,
+                Context3DProfile::BaselineConstrained => 1,
+                Context3DProfile::BaselineExtended => 2,
+                Context3DProfile::Standard => 3,
+                Context3DProfile::StandardConstrained => 4,
+                Context3DProfile::StandardExtended => 5,
+            })
+    }
+
+    pub fn context3d_profile_from_id(id: u8) -> Option<Context3DProfile> {
+        match id {
+            0 => Some(Context3DProfile::Baseline),
+            1 => Some(Context3DProfile::BaselineConstrained),
+            2 => Some(Context3DProfile::BaselineExtended),
+            3 => Some(Context3DProfile::Standard),
+            4 => Some(Context3DProfile::StandardConstrained),
+            5 => Some(Context3DProfile::StandardExtended),
+            _ => None,
+        }
+    }
+
+    pub fn has_ready_context3d(self) -> bool {
+        matches!(self.0.context3d_status.get(), Context3DStatus::Ready(_))
+    }
+
     pub fn set_requesting_context3d(self, mc: &Mutation<'gc>, profile: Context3DProfile) {
         self.set_status(mc, Context3DStatus::Requested { profile });
     }
 
     pub fn clear_context3d(self, mc: &Mutation<'gc>) {
         self.set_status(mc, Context3DStatus::None);
+    }
+
+    pub fn set_ready_context3d(self, mc: &Mutation<'gc>, context3d: Context3DObject<'gc>) {
+        self.set_status(mc, Context3DStatus::Ready(context3d));
     }
 
     pub fn update_context3d_status(self, context: &mut UpdateContext<'gc>) {

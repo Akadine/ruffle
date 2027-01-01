@@ -60,10 +60,9 @@ pub fn do_copy<'gc>(
             return Ok(());
         }
     };
-    texture.clear_atf_upload(side);
     texture.context3d().copy_bitmapdata_to_texture(
         &bitmap_data.sync(activation.context.renderer).borrow(),
-        texture.handle(),
+        texture,
         side,
     );
     Ok(())
@@ -127,10 +126,9 @@ pub fn upload_from_bitmap_data<'gc>(
         if let Some(source) = source_obj.as_bitmap_data() {
             let mip_level = args.get_u32(1);
             if mip_level == 0 {
-                texture.clear_atf_upload(0);
                 texture.context3d().copy_bitmapdata_to_texture(
                     &source.sync(activation.context.renderer).borrow(),
-                    texture.handle(),
+                    texture,
                     0,
                 );
             } else {

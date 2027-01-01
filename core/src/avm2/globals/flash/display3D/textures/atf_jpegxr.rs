@@ -151,10 +151,13 @@ pub fn do_compressed_upload<'gc>(
         }
     };
 
-    texture
-        .context3d()
-        .copy_pixels_to_texture(&bitmap, texture.handle(), 0);
-    texture.record_atf_upload(0, raw_atf);
+    texture.context3d().copy_pixels_to_texture(
+        &bitmap,
+        atf_texture.width,
+        atf_texture.height,
+        texture,
+        0,
+    );
 
     Ok(())
 }
