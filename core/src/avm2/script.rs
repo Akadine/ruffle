@@ -109,7 +109,7 @@ struct ObjectBaseStateRestoreBackup<'gc> {
 enum ObjectIntrinsicStateRestoreBackup<'gc> {
     Array(crate::avm2::array::ArrayStorage<'gc>),
     Vector(crate::avm2::vector::VectorStorage<'gc>),
-    Date(Option<(i64, u32)>),
+    Date(#[collect(require_static)] crate::avm2::date::Date),
     RegExp(crate::avm2::regexp::RegExp<'gc>),
     ByteArray(#[collect(require_static)] crate::avm2::bytearray::ByteArrayStorage),
     Xml(crate::avm2::object::XmlObjectRestoreBackup<'gc>),
@@ -178,11 +178,9 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
                         vector.storage().clone(),
                     ))
                 }
-                Object::DateObject(date) => Some(ObjectIntrinsicStateRestoreBackup::Date(
-                    date.date_time().map(|date_time| {
-                        (date_time.timestamp(), date_time.timestamp_subsec_nanos())
-                    }),
-                )),
+                Object::DateObject(date) => {
+                    Some(ObjectIntrinsicStateRestoreBackup::Date(date.date()))
+                }
                 Object::RegExpObject(regexp) => Some(ObjectIntrinsicStateRestoreBackup::RegExp(
                     regexp.regexp().clone(),
                 )),
@@ -258,13 +256,8 @@ impl<'gc> ObjectBaseStateRestoreBackup<'gc> {
             ) => {
                 *vector.storage_mut(mc) = storage;
             }
-            (
-                Object::DateObject(date),
-                Some(ObjectIntrinsicStateRestoreBackup::Date(date_time)),
-            ) => {
-                date.set_date_time(date_time.and_then(|(seconds, nanoseconds)| {
-                    chrono::DateTime::from_timestamp(seconds, nanoseconds)
-                }));
+            (Object::DateObject(date), Some(ObjectIntrinsicStateRestoreBackup::Date(state))) => {
+                date.set_date(state);
             }
             (
                 Object::RegExpObject(regexp),

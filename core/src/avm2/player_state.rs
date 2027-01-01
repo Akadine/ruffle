@@ -960,7 +960,7 @@ fn snapshot_date_object<'gc>(
         id,
         serde_json::json!({
             "kind":"date_object",
-            "timestamp_ms":date.date_time().map(|value| value.timestamp_millis()),
+            "timestamp_bits":date.date().time().to_bits(),
             "properties":properties,
             "base_prototype_is_default":base_prototype_is_default,
             "base_prototype":base_prototype.map(|prototype| prototype.get()),
@@ -6269,6 +6269,7 @@ fn restore_script_properties<'gc>(
 
 struct Avm2DateObjectNodeCodec<'gc> {
     date_class: ClassObject<'gc>,
+    schema_version: u16,
 }
 
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm2DateObjectNodeCodec<'gc> {
@@ -6303,18 +6304,21 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm2DateObjectNodeCodec<'gc> {
         if date.base().instance_class() != self.date_class.inner_class_definition() {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
-        let timestamp = if record.payload["timestamp_ms"].is_null() {
-            None
+        let timestamp = if self.schema_version >= 78 {
+            f64::from_bits(
+                record.payload["timestamp_bits"]
+                    .as_u64()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )
+        } else if record.payload["timestamp_ms"].is_null() {
+            f64::NAN
         } else {
             let millis = record.payload["timestamp_ms"]
                 .as_i64()
                 .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-            Some(
-                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)
-                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
-            )
+            millis as f64
         };
-        date.set_date_time(timestamp);
+        date.set_date(crate::avm2::date::Date::from_millis_unclipped(timestamp));
 
         let mut expected_refs = Vec::new();
         restore_script_properties(
@@ -9290,6 +9294,7 @@ pub(crate) fn player_state_node_codecs<'gc>(
         }),
         Box::new(Avm2DateObjectNodeCodec {
             date_class: context.avm2.classes().date,
+            schema_version: archive.version,
         }),
         Box::new(SharedObjectObjectNodeCodec {
             shared_object_class: context.avm2.classes().sharedobject,

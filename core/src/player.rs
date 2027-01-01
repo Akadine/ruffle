@@ -15860,7 +15860,7 @@ mod player_state_tests {
             array
                 .storage_mut(mc)
                 .set(0, crate::avm2::Value::Integer(99));
-            date.set_date_time(None);
+            date.set_date(crate::avm2::date::Date::INVALID);
             regexp.regexp_mut(mc).set_last_index(9);
             byte_array.storage_mut().set_position(2);
             let replacement_root = crate::avm2::E4XNode::element(
@@ -15974,9 +15974,7 @@ mod player_state_tests {
                     restored_array.storage().get(0),
                     Some(crate::avm2::Value::Integer(23))
                 )
-                && restored_date
-                    .date_time()
-                    .is_some_and(|date_time| date_time.timestamp_millis() == 123_456)
+                && restored_date.date().time() == 123_456.0
                 && restored_regexp.regexp().last_index() == 5
                 && restored_byte_array.storage().position() == 0
                 && crate::avm2::E4XNode::ptr_eq(restored_xml.node(), xml_root)
@@ -16868,10 +16866,12 @@ mod player_state_tests {
                         crate::avm2::Value::Integer(731),
                         context.gc_context,
                     );
-                    let date = crate::avm2::object::DateObject::from_date_time(
-                        context,
-                        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(123_456).unwrap(),
+                    let date = crate::avm2::object::DateObject::new_for_snapshot(
+                        context.gc_context,
+                        context.avm2.classes().date,
                     );
+                    date.set_date(crate::avm2::date::Date::from_millis_unclipped(123_456.75));
+                    let date = crate::avm2::Object::DateObject(date);
                     date.set_dynamic_property(
                         AvmString::new_utf8(context.gc_context, "checkpointNote"),
                         crate::avm2::Value::Integer(842),
@@ -17138,6 +17138,32 @@ mod player_state_tests {
             2
         );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let mut legacy_archive_json = serde_json::to_value(&archive).unwrap();
+        legacy_archive_json["version"] = serde_json::Value::from(77);
+        for legacy_date_node in legacy_archive_json["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter(|node| node["type_tag"] == "ruffle.avm2.date_object.v1")
+        {
+            let timestamp = f64::from_bits(
+                legacy_date_node["payload"]["timestamp_bits"]
+                    .as_u64()
+                    .expect("schema-78 Date stores timestamp bits"),
+            );
+            legacy_date_node["payload"]["timestamp_ms"] = if timestamp.is_finite() {
+                serde_json::json!(timestamp as i64)
+            } else {
+                serde_json::Value::Null
+            };
+            legacy_date_node["payload"]
+                .as_object_mut()
+                .unwrap()
+                .remove("timestamp_bits");
+        }
+        let legacy_archive =
+            PlayerStateArchive::from_json(&serde_json::to_vec(&legacy_archive_json).unwrap())
+                .unwrap();
 
         let date_node_id = archive
             .nodes
@@ -17431,7 +17457,7 @@ mod player_state_tests {
                         ),
                         Some(crate::avm2::Value::Object(
                             crate::avm2::Object::DateObject(date)
-                        )) if date.date_time().is_some_and(|time| time.timestamp_millis() == 123_456)
+                        )) if date.date().time() == 123_456.75
                             && matches!(
                                 date.get_dynamic_property(AvmString::new_utf8(
                                     context.gc_context,
@@ -17460,35 +17486,33 @@ mod player_state_tests {
                                 Some(crate::avm2::Value::Integer(943))
                             )
                     );
-                    let dictionary_matches = match script
-                        .global_object_for_snapshot()
-                        .get_dynamic_property(AvmString::new_utf8(
-                            context.gc_context,
-                            "dictionaryMarker",
-                        ))
-                    {
-                        Some(crate::avm2::Value::Object(
-                            crate::avm2::Object::DictionaryObject(dictionary),
-                        )) => {
-                            let dictionary_key = crate::avm2::Object::DictionaryObject(dictionary);
-                            match dictionary.get_property_by_object(dictionary_key) {
-                                crate::avm2::Value::Object(object_key) => {
-                                    matches!(
-                                        dictionary.get_property_by_object(object_key),
-                                        crate::avm2::Value::Integer(1054)
-                                    ) && matches!(
-                                        dictionary.get_dynamic_property(AvmString::new_utf8(
-                                            context.gc_context,
-                                            "checkpointNote",
-                                        )),
-                                        Some(crate::avm2::Value::Integer(1155))
-                                    )
+                    let dictionary_matches =
+                        match script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "dictionaryMarker"),
+                        ) {
+                            Some(crate::avm2::Value::Object(
+                                crate::avm2::Object::DictionaryObject(dictionary),
+                            )) => {
+                                let dictionary_key =
+                                    crate::avm2::Object::DictionaryObject(dictionary);
+                                match dictionary.get_property_by_object(dictionary_key) {
+                                    crate::avm2::Value::Object(object_key) => {
+                                        matches!(
+                                            dictionary.get_property_by_object(object_key),
+                                            crate::avm2::Value::Integer(1054)
+                                        ) && matches!(
+                                            dictionary.get_dynamic_property(AvmString::new_utf8(
+                                                context.gc_context,
+                                                "checkpointNote",
+                                            )),
+                                            Some(crate::avm2::Value::Integer(1155))
+                                        )
+                                    }
+                                    _ => false,
                                 }
-                                _ => false,
                             }
-                        }
-                        _ => false,
-                    };
+                            _ => false,
+                        };
                     let bytearray_matches = matches!(
                         script.global_object_for_snapshot().get_dynamic_property(
                             AvmString::new_utf8(context.gc_context, "byteArrayMarker"),
@@ -17502,99 +17526,89 @@ mod player_state_tests {
                             && bytearray.storage().object_encoding()
                                 == crate::avm2::bytearray::ObjectEncoding::Amf3
                     );
-                    let namespace_matches = match script
-                        .global_object_for_snapshot()
-                        .get_dynamic_property(AvmString::new_utf8(
-                            context.gc_context,
-                            "namespaceMarker",
-                        ))
-                    {
-                        Some(crate::avm2::Value::Object(
-                            crate::avm2::Object::NamespaceObject(namespace_object),
-                        )) => {
-                            namespace_object
-                                .namespace()
-                                .snapshot_parts(&mut context.strings)
-                                .is_some_and(|(kind, version, uri)| {
-                                    kind == 1
-                                        && version
-                                            == crate::avm2::api_version::ApiVersion::SWF_13 as u8
-                                        && uri.as_wstr() == b"org.nsr.checkpoint"
-                                })
-                                && namespace_object
-                                    .prefix()
-                                    .is_some_and(|prefix| prefix.as_wstr() == b"ckpt")
-                        }
-                        _ => false,
-                    };
-                    let int_vector_matches = match script
-                        .global_object_for_snapshot()
-                        .get_dynamic_property(AvmString::new_utf8(
-                            context.gc_context,
-                            "intVectorMarker",
-                        ))
-                    {
-                        Some(crate::avm2::Value::Object(
-                            crate::avm2::Object::VectorObject(vector),
-                        )) => {
-                            let storage = vector.storage();
-                            storage.is_fixed()
-                                && storage.value_type() == Some(context.avm2.class_defs().int)
-                                && storage.length() == 2
-                                && matches!(storage.get_optional(0),
-                                    Some(crate::avm2::Value::Integer(73)))
-                                && matches!(storage.get_optional(1),
-                                    Some(crate::avm2::Value::Integer(84)))
-                        }
-                        _ => false,
-                    };
-                    let wildcard_vector_matches = match script
-                        .global_object_for_snapshot()
-                        .get_dynamic_property(AvmString::new_utf8(
-                            context.gc_context,
-                            "wildcardVectorMarker",
-                        ))
-                    {
-                        Some(crate::avm2::Value::Object(
-                            crate::avm2::Object::VectorObject(vector),
-                        )) => {
-                            let storage = vector.storage();
-                            storage.value_type().is_none()
-                                && !storage.is_fixed()
-                                && storage.length() == 1
-                                && matches!(
-                                    storage.get_optional(0),
-                                    Some(crate::avm2::Value::Object(object))
-                                        if matches!(object,
-                                            crate::avm2::Object::DateObject(_))
-                                )
-                        }
-                        _ => false,
-                    };
+                    let namespace_matches =
+                        match script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "namespaceMarker"),
+                        ) {
+                            Some(crate::avm2::Value::Object(
+                                crate::avm2::Object::NamespaceObject(namespace_object),
+                            )) => {
+                                namespace_object
+                                    .namespace()
+                                    .snapshot_parts(&mut context.strings)
+                                    .is_some_and(|(kind, version, uri)| {
+                                        kind == 1
+                                            && version
+                                                == crate::avm2::api_version::ApiVersion::SWF_13
+                                                    as u8
+                                            && uri.as_wstr() == b"org.nsr.checkpoint"
+                                    })
+                                    && namespace_object
+                                        .prefix()
+                                        .is_some_and(|prefix| prefix.as_wstr() == b"ckpt")
+                            }
+                            _ => false,
+                        };
+                    let int_vector_matches =
+                        match script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "intVectorMarker"),
+                        ) {
+                            Some(crate::avm2::Value::Object(
+                                crate::avm2::Object::VectorObject(vector),
+                            )) => {
+                                let storage = vector.storage();
+                                storage.is_fixed()
+                                    && storage.value_type() == Some(context.avm2.class_defs().int)
+                                    && storage.length() == 2
+                                    && matches!(
+                                        storage.get_optional(0),
+                                        Some(crate::avm2::Value::Integer(73))
+                                    )
+                                    && matches!(
+                                        storage.get_optional(1),
+                                        Some(crate::avm2::Value::Integer(84))
+                                    )
+                            }
+                            _ => false,
+                        };
+                    let wildcard_vector_matches =
+                        match script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "wildcardVectorMarker"),
+                        ) {
+                            Some(crate::avm2::Value::Object(
+                                crate::avm2::Object::VectorObject(vector),
+                            )) => {
+                                let storage = vector.storage();
+                                storage.value_type().is_none()
+                                    && !storage.is_fixed()
+                                    && storage.length() == 1
+                                    && matches!(
+                                        storage.get_optional(0),
+                                        Some(crate::avm2::Value::Object(object))
+                                            if matches!(object,
+                                                crate::avm2::Object::DateObject(_))
+                                    )
+                            }
+                            _ => false,
+                        };
                     let date_object = match script
                         .global_object_for_snapshot()
-                        .get_dynamic_property(AvmString::new_utf8(
-                            context.gc_context,
-                            "dateMarker",
-                        ))
+                        .get_dynamic_property(AvmString::new_utf8(context.gc_context, "dateMarker"))
                     {
                         Some(crate::avm2::Value::Object(object)) => Some(object),
                         _ => None,
                     };
                     let wildcard_vector_aliases_date = match (
                         date_object,
-                        script
-                            .global_object_for_snapshot()
-                            .get_dynamic_property(AvmString::new_utf8(
-                                context.gc_context,
-                                "wildcardVectorMarker",
-                            )),
+                        script.global_object_for_snapshot().get_dynamic_property(
+                            AvmString::new_utf8(context.gc_context, "wildcardVectorMarker"),
+                        ),
                     ) {
                         (
                             Some(date_object),
-                            Some(crate::avm2::Value::Object(
-                                crate::avm2::Object::VectorObject(vector),
-                            )),
+                            Some(crate::avm2::Value::Object(crate::avm2::Object::VectorObject(
+                                vector,
+                            ))),
                         ) => matches!(
                             vector.storage().get_optional(0),
                             Some(crate::avm2::Value::Object(object))
@@ -17614,6 +17628,28 @@ mod player_state_tests {
                 })
         });
         assert!(global_matches);
+
+        restored
+            .restore_runtime_archive(&legacy_archive, &swf_hash)
+            .unwrap();
+        let legacy_date_time = restored.mutate_with_update_context(|context| {
+            context
+                .avm2
+                .translation_unit_by_id(context.gc_context, global_key.0)
+                .and_then(|unit| unit.get_script(global_key.1 as usize))
+                .and_then(|script| {
+                    match script
+                        .global_object_for_snapshot()
+                        .get_dynamic_property(AvmString::new_utf8(context.gc_context, "dateMarker"))
+                    {
+                        Some(crate::avm2::Value::Object(crate::avm2::Object::DateObject(date))) => {
+                            Some(date.date().time())
+                        }
+                        _ => None,
+                    }
+                })
+        });
+        assert_eq!(legacy_date_time, Some(123_456.0));
     }
 
     #[test]
