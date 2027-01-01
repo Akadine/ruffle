@@ -205,6 +205,8 @@ the existing fail-closed rules.
 Schema 83 archives AVM1 BlurFilter blur-axis bit patterns and quality, restoring
 the native wrapper's state directly. Non-finite axes or quality outside 0..15
 fail closed.
+Schema 84 archives all 20 AVM1 ColorMatrixFilter float bit patterns, preserving
+NaNs, infinities, and signed zero exactly.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface

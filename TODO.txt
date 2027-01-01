@@ -2,8 +2,9 @@
 
 Continue the AVM1-native graph audit across the remaining filter and display
 wrappers, distinguishing portable values from renderer/media/host activity that
-must remain fail-closed. Schemas 81-83 now cover completed external Sound,
-native StyleSheet rules, and BlurFilter state. Choose the next bounded payload
-and add a full-runtime cold-restore regression.
+must remain fail-closed. Schemas 81-84 cover completed external Sound,
+StyleSheet rules, BlurFilter, and all ColorMatrixFilter bits. Add the next
+bounded full-runtime cold-restore regression; rerun the broad Ruffle suite and
+resolve the four known audio fixture failures before closure.
 Before closing the goal, rerun runtime and dual-engine fixtures, verify the
 scalars-off Release build in `NativeSwfRunner/build/`, finalize docs, and commit.
