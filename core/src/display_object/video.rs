@@ -216,6 +216,7 @@ impl<'gc> Video<'gc> {
 
     /// Return the fixed-size state supported by the runtime archive, or `None`
     /// when this Video has an external or decoded stream attached.
+    #[cfg(test)]
     pub(crate) fn snapshot_unconnected_state(self) -> Option<(i32, i32)> {
         self.snapshot_archive_state()
             .filter(|state| matches!(&state.source, VideoArchiveSource::Unconnected))

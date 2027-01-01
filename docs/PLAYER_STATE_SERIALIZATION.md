@@ -125,7 +125,9 @@ decoded NetStream video frames, and external media remain fail-closed. Schema
 63 preserves embedded SWF Video frame cursors and reconstructs the decoded
 frame by seeking in the restored SWF movie. Schema 64 records consumed FLV
 NetStream video decoder registration, configuration, and encoded frame history
-for replay on backends that explicitly support decoder reconstruction.
+for replay on backends that explicitly support decoder reconstruction. Its cold
+restore test covers an AVM2 Video wrapper reconnecting to the identity-shared
+NetStream and receiving the replayed frame.
 
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host

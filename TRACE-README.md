@@ -186,7 +186,9 @@ external video decoder state remain fail-closed at that point. Schema 64
 records FLV NetStream video registration, codec configuration, and successfully
 decoded encoded frames, then rebuilds the decoder on cold restore for
 checkpoint-capable software codecs. Unsupported video backends remain
-fail-closed.
+fail-closed. A cold-Player integration test also verifies that an attached AVM2
+Video reconnects to the identity-shared NetStream and receives its replayed
+frame.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear

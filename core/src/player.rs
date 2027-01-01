@@ -17747,14 +17747,16 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn full_runtime_archive_cold_restores_parsed_flv_header_with_attached_avm2_net_stream() {
+    fn full_runtime_archive_cold_restores_consumed_attached_avm2_net_stream_video_state() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");
         let swf_hash = "f".repeat(64);
+        let decode_count = std::sync::Arc::new(AtomicUsize::new(0));
         let make_player = || {
             PlayerBuilder::new()
                 .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
                 .with_autoplay(false)
+                .with_video(CheckpointVideoBackend::new(decode_count.clone()))
                 .build()
         };
         let source_player = make_player();
@@ -17793,9 +17795,13 @@ mod player_state_tests {
             let mut bytes = vec![
                 0x46, 0x4c, 0x56, 1, 5, 0, 0, 0, 9, // FLV header
                 0, 0, 0, 0, // PreviousTagSize0
+                9, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, // video tag header
+                0x12, 0xaa, // keyframe, H.263, one byte of frame data
+                0, 0, 0, 13, // PreviousTagSize
             ];
+            net_stream.set_expected_length(bytes.len() + 1);
             net_stream.load_buffer(activation.context, &mut bytes);
-            assert_eq!(net_stream.bytes_loaded(), 13);
+            assert_eq!(net_stream.bytes_loaded(), 30);
             assert!(net_stream.sniff_stream_type(activation.context));
             crate::streams::StreamManager::activate(activation.context, net_stream);
             let root = activation.context.stage.root_clip().expect("root clip");
@@ -17817,11 +17823,21 @@ mod player_state_tests {
             root.as_movie_clip()
                 .expect("root is a MovieClip")
                 .replace_at_depth(activation.context, video.into(), 1001);
+            net_stream.resume(activation.context);
+            net_stream.tick(activation.context, FloatDuration::from_millis(100.0));
+            assert!(net_stream.last_decoded_bitmap().is_some());
         });
 
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         assert_eq!(archive.active_net_stream_roots.len(), 1);
         assert_eq!(source.save_state_block_reason(), None);
+        let saved_video_events = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["kind"] == "net_stream")
+            .map(|node| &node.payload["stream_state"]["video_stream"]["events"])
+            .expect("archive stores the attached NetStream video decoder history");
+        assert_eq!(saved_video_events.as_array().unwrap().len(), 1);
         assert!(archive.nodes.iter().any(|node| {
             node.type_tag == "ruffle.avm2.character_stage_object.v1"
                 && node.payload["display_kind"] == "video"
@@ -17838,6 +17854,15 @@ mod player_state_tests {
         target.run_frame();
         target.set_is_playing(false);
         target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        assert_eq!(decode_count.load(Ordering::SeqCst), 1);
+        target.mutate_with_update_context(|context| {
+            let roots = context.stream_manager.archive_roots().unwrap();
+            let crate::streams::NetStreamArchiveRoot::Avm2(object) = roots[0] else {
+                panic!("archived stream is AVM2");
+            };
+            object.netstream().tick(context, FloatDuration::ZERO);
+        });
+        assert_eq!(decode_count.load(Ordering::SeqCst), 2);
         let restored_state = target.mutate_with_update_context(|context| {
             let root = context.stage.root_clip()?;
             root.as_movie_clip()?
@@ -17855,10 +17880,11 @@ mod player_state_tests {
                         stream.bytes_loaded(),
                         stream.buffer_time(),
                         !stream.sniff_stream_type(context),
+                        stream.last_decoded_bitmap().is_some(),
                     ))
                 })
         });
-        assert_eq!(restored_state, Some((192, 108, 13, 1.75, true)));
+        assert_eq!(restored_state, Some((192, 108, 30, 1.75, true, true)));
         assert_eq!(target.save_state_block_reason(), None);
         let restored_archive = target.snapshot_runtime_archive(&swf_hash).unwrap();
         assert_eq!(restored_archive.active_net_stream_roots.len(), 1);
