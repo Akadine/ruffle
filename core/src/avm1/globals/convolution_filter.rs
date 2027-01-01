@@ -25,6 +25,19 @@ struct ConvolutionFilterData {
 #[collect(no_drop)]
 pub(crate) struct ConvolutionFilterRestoreState(ConvolutionFilterData);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ConvolutionFilterArchiveState {
+    pub(crate) matrix_x: u8,
+    pub(crate) matrix_y: u8,
+    pub(crate) matrix_bits: Vec<u32>,
+    pub(crate) divisor_bits: u32,
+    pub(crate) bias_bits: u32,
+    pub(crate) preserve_alpha: bool,
+    pub(crate) clamp: bool,
+    pub(crate) color: u32,
+    pub(crate) alpha: u8,
+}
+
 impl ConvolutionFilterData {
     fn resize_matrix(&self) {
         let new_len = (self.matrix_x.get() * self.matrix_y.get()) as usize;
@@ -141,6 +154,46 @@ impl<'gc> ConvolutionFilter<'gc> {
 
     pub(crate) fn snapshot_state(self) -> ConvolutionFilterRestoreState {
         ConvolutionFilterRestoreState(self.0.as_ref().clone())
+    }
+
+    pub(crate) fn snapshot_archive_state(self) -> ConvolutionFilterArchiveState {
+        let color = self.0.color.get();
+        ConvolutionFilterArchiveState {
+            matrix_x: self.0.matrix_x.get(),
+            matrix_y: self.0.matrix_y.get(),
+            matrix_bits: self
+                .0
+                .matrix
+                .borrow()
+                .iter()
+                .map(|value| value.to_bits())
+                .collect(),
+            divisor_bits: self.0.divisor.get().to_bits(),
+            bias_bits: self.0.bias.get().to_bits(),
+            preserve_alpha: self.0.preserve_alpha.get(),
+            clamp: self.0.clamp.get(),
+            color: color.to_rgb(),
+            alpha: color.a,
+        }
+    }
+
+    pub(crate) fn from_snapshot_archive_state(
+        mc: &Mutation<'gc>,
+        state: ConvolutionFilterArchiveState,
+    ) -> Self {
+        let filter = Self(Gc::new(mc, Default::default()));
+        filter.0.matrix_x.set(state.matrix_x);
+        filter.0.matrix_y.set(state.matrix_y);
+        *filter.0.matrix.borrow_mut() = state.matrix_bits.into_iter().map(f32::from_bits).collect();
+        filter.0.divisor.set(f32::from_bits(state.divisor_bits));
+        filter.0.bias.set(f32::from_bits(state.bias_bits));
+        filter.0.preserve_alpha.set(state.preserve_alpha);
+        filter.0.clamp.set(state.clamp);
+        filter
+            .0
+            .color
+            .set(Color::from_rgb(state.color, state.alpha));
+        filter
     }
 
     pub(crate) fn restore_state(self, state: ConvolutionFilterRestoreState) {
