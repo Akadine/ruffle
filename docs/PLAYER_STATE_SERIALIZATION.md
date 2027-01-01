@@ -207,6 +207,8 @@ the native wrapper's state directly. Non-finite axes or quality outside 0..15
 fail closed.
 Schema 84 archives all 20 AVM1 ColorMatrixFilter float bit patterns, preserving
 NaNs, infinities, and signed zero exactly.
+Schema 85 archives AVM1 GlowFilter color, alpha, quality, flags, blur axes, and
+fixed-point strength, preserving finite blur-axis bit patterns exactly.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
