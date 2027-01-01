@@ -15,7 +15,9 @@ use crate::avm1::globals::file_reference::{
     FileReferenceArchiveState, FileReferenceObject, FileReferenceRestoreState,
 };
 use crate::avm1::globals::glow_filter::GlowFilter;
-use crate::avm1::globals::gradient_filter::{GradientFilter, GradientFilterRestoreState};
+use crate::avm1::globals::gradient_filter::{
+    GradientFilter, GradientFilterArchiveState, GradientFilterRestoreState,
+};
 use crate::avm1::globals::local_connection::{LocalConnection, LocalConnectionRestoreState};
 use crate::avm1::globals::netconnection::{NetConnection, NetConnectionRestoreState};
 use crate::avm1::globals::shared_object::SharedObject;
@@ -864,6 +866,49 @@ impl<'gc> Object<'gc> {
                             BevelFilterType::Outer => 1,
                             BevelFilterType::Full => 2,
                         },
+                    }),
+                )
+            }
+            native @ (NativeObject::GradientBevelFilter(filter)
+            | NativeObject::GradientGlowFilter(filter)) => {
+                let state = filter.snapshot_archive_state();
+                if !f64::from_bits(state.distance_bits).is_finite()
+                    || !f64::from_bits(state.angle_bits).is_finite()
+                    || !f64::from_bits(state.blur_x_bits).is_finite()
+                    || !f64::from_bits(state.blur_y_bits).is_finite()
+                    || state.colors.len() > 16
+                    || !(0..=15).contains(&state.quality)
+                    || state.strength > 0xFF00
+                {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    if matches!(native, NativeObject::GradientBevelFilter(_)) {
+                        "gradient_bevel_filter"
+                    } else {
+                        "gradient_glow_filter"
+                    },
+                    true,
+                    None,
+                    json!({
+                        "distance_bits": state.distance_bits,
+                        "angle_bits": state.angle_bits,
+                        "colors": state.colors.iter().map(|(color, alpha, ratio)| json!({
+                            "color": color,
+                            "alpha": alpha,
+                            "ratio": ratio,
+                        })).collect::<Vec<_>>(),
+                        "blur_x_bits": state.blur_x_bits,
+                        "blur_y_bits": state.blur_y_bits,
+                        "strength": state.strength,
+                        "quality": state.quality,
+                        "type": match state.type_ {
+                            BevelFilterType::Inner => 0,
+                            BevelFilterType::Outer => 1,
+                            BevelFilterType::Full => 2,
+                        },
+                        "knockout": state.knockout,
                     }),
                 )
             }
@@ -2687,6 +2732,54 @@ fn bevel_filter_state_from_json(
         ))
 }
 
+fn gradient_filter_state_from_json(
+    value: &serde_json::Value,
+) -> Option<GradientFilterArchiveState> {
+    let distance_bits = value.get("distance_bits")?.as_u64()?;
+    let angle_bits = value.get("angle_bits")?.as_u64()?;
+    let colors = value.get("colors")?.as_array()?;
+    if colors.len() > 16 {
+        return None;
+    }
+    let colors = colors
+        .iter()
+        .map(|record| {
+            let color = u32::try_from(record.get("color")?.as_u64()?).ok()?;
+            let alpha = u8::try_from(record.get("alpha")?.as_u64()?).ok()?;
+            let ratio = u8::try_from(record.get("ratio")?.as_u64()?).ok()?;
+            (color <= 0xFF_FFFF).then_some((color, alpha, ratio))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let blur_x_bits = value.get("blur_x_bits")?.as_u64()?;
+    let blur_y_bits = value.get("blur_y_bits")?.as_u64()?;
+    let strength = u16::try_from(value.get("strength")?.as_u64()?).ok()?;
+    let quality = i32::try_from(value.get("quality")?.as_i64()?).ok()?;
+    let type_ = match value.get("type")?.as_u64()? {
+        0 => BevelFilterType::Inner,
+        1 => BevelFilterType::Outer,
+        2 => BevelFilterType::Full,
+        _ => return None,
+    };
+    let knockout = value.get("knockout")?.as_bool()?;
+    (f64::from_bits(distance_bits).is_finite()
+        && f64::from_bits(angle_bits).is_finite()
+        && f64::from_bits(blur_x_bits).is_finite()
+        && f64::from_bits(blur_y_bits).is_finite()
+        && (0..=15).contains(&quality)
+        && strength <= 0xFF00)
+        .then_some(GradientFilterArchiveState {
+            distance_bits,
+            angle_bits,
+            colors,
+            blur_x_bits,
+            blur_y_bits,
+            strength,
+            quality,
+            type_,
+            knockout,
+        })
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2762,6 +2855,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             Some("bevel_filter")
                 if bevel_filter_state_from_json(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("gradient_bevel_filter" | "gradient_glow_filter")
+                if gradient_filter_state_from_json(&payload["native_value"]).is_some() =>
             {
                 NativeObject::None
             }
@@ -3061,6 +3159,20 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 bevel_filter_state_from_json(&record.payload["native_value"])
                     .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
             ))),
+            Some("gradient_bevel_filter") => Some(NativeObject::GradientBevelFilter(
+                GradientFilter::from_snapshot_archive_state(
+                    mc,
+                    gradient_filter_state_from_json(&record.payload["native_value"])
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+            )),
+            Some("gradient_glow_filter") => Some(NativeObject::GradientGlowFilter(
+                GradientFilter::from_snapshot_archive_state(
+                    mc,
+                    gradient_filter_state_from_json(&record.payload["native_value"])
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+            )),
             Some("xml") => {
                 let id_map_id =
                     snapshot_node_id_from_json(&record.payload["native_value"]["id_map"])?;

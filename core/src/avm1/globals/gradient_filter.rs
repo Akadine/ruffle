@@ -33,6 +33,19 @@ struct GradientFilterData {
 #[collect(no_drop)]
 pub(crate) struct GradientFilterRestoreState(GradientFilterData);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GradientFilterArchiveState {
+    pub(crate) distance_bits: u64,
+    pub(crate) angle_bits: u64,
+    pub(crate) colors: Vec<(u32, u8, u8)>,
+    pub(crate) blur_x_bits: u64,
+    pub(crate) blur_y_bits: u64,
+    pub(crate) strength: u16,
+    pub(crate) quality: i32,
+    pub(crate) type_: BevelFilterType,
+    pub(crate) knockout: bool,
+}
+
 impl From<&GradientFilterData> for swf::GradientFilter {
     fn from(filter: &GradientFilterData) -> swf::GradientFilter {
         let mut flags = GradientFilterFlags::COMPOSITE_SOURCE;
@@ -142,6 +155,52 @@ impl<'gc> GradientFilter<'gc> {
 
     pub(crate) fn snapshot_state(self) -> GradientFilterRestoreState {
         GradientFilterRestoreState(self.0.as_ref().clone())
+    }
+
+    pub(crate) fn snapshot_archive_state(self) -> GradientFilterArchiveState {
+        GradientFilterArchiveState {
+            distance_bits: self.0.distance.get().to_bits(),
+            angle_bits: self.0.angle.get().to_bits(),
+            colors: self
+                .0
+                .colors
+                .borrow()
+                .iter()
+                .take(self.0.num_colors.get())
+                .map(|record| (record.color.to_rgb(), record.color.a, record.ratio))
+                .collect(),
+            blur_x_bits: self.0.blur_x.get().to_bits(),
+            blur_y_bits: self.0.blur_y.get().to_bits(),
+            strength: self.0.strength.get(),
+            quality: self.0.quality.get(),
+            type_: self.0.type_.get(),
+            knockout: self.0.knockout.get(),
+        }
+    }
+
+    pub(crate) fn from_snapshot_archive_state(
+        mc: &Mutation<'gc>,
+        state: GradientFilterArchiveState,
+    ) -> Self {
+        let mut colors = [GradientRecord::default(); MAX_COLORS];
+        for (record, (color, alpha, ratio)) in colors.iter_mut().zip(&state.colors) {
+            *record = GradientRecord {
+                color: Color::from_rgb(*color, *alpha),
+                ratio: *ratio,
+            };
+        }
+        let filter = Self(Gc::new(mc, Default::default()));
+        filter.0.distance.set(f64::from_bits(state.distance_bits));
+        filter.0.angle.set(f64::from_bits(state.angle_bits));
+        *filter.0.colors.borrow_mut() = colors;
+        filter.0.num_colors.set(state.colors.len());
+        filter.0.blur_x.set(f64::from_bits(state.blur_x_bits));
+        filter.0.blur_y.set(f64::from_bits(state.blur_y_bits));
+        filter.0.strength.set(state.strength);
+        filter.0.quality.set(state.quality);
+        filter.0.type_.set(state.type_);
+        filter.0.knockout.set(state.knockout);
+        filter
     }
 
     pub(crate) fn restore_state(self, state: GradientFilterRestoreState) {
