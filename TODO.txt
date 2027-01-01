@@ -9,6 +9,9 @@ no audio failures: the full conformance suite passed 4559 tests (382 ignored).
 The former failures were fixed by updating the completed-position baseline,
 retaining SoundChannel transforms after playback ends, and enabling the test
 audio backend for the sound-completion and Gnash fixtures. The clean Release
-rebuild with diagnostics disabled is running in `NativeSwfRunner/build/`. After
-it completes, continue the AVM1 wrapper/display audit and verify runtime and
-dual-engine fixtures before considering closure.
+rebuild completed in `NativeSwfRunner/build/` with `CMAKE_BUILD_TYPE=Release`,
+`NSR_ENABLE_DIAGNOSTICS=OFF`, and `NSR_ENABLE_TIMING=OFF`; do not run fixture
+tests against that scalar-free build. Archive schemas 83-85 are documented in
+`docs/PLAYER_STATE_SERIALIZATION.md`. Continue the AVM1 wrapper/display audit,
+add the next bounded cold-restore regression, and verify runtime and dual-engine
+fixtures before considering closure.
