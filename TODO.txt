@@ -2,8 +2,8 @@
 
 Continue the AVM1-native graph audit across the remaining filter and display
 wrappers, distinguishing portable values from renderer/media/host activity that
-must remain fail-closed. Schemas 81-84 cover completed external Sound,
-StyleSheet rules, BlurFilter, and all ColorMatrixFilter bits. Add the next
+must remain fail-closed. Schemas 81-85 cover completed external Sound,
+StyleSheet rules, BlurFilter, ColorMatrixFilter, and GlowFilter. Add the next
 bounded full-runtime cold-restore regression. The broad `tests` run reported
 4555 passed and four audio failures: `avm2/soundchannel_position` and
 `avm2/soundchannel_soundcomplete` mismatch their `output.ruffle.txt` comparisons,

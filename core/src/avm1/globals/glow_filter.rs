@@ -251,6 +251,15 @@ impl<'gc> GlowFilter<'gc> {
         )
     }
 
+    pub(crate) fn from_snapshot_state(
+        mc: &Mutation<'gc>,
+        state: (u32, u8, i32, bool, bool, u64, u64, u16),
+    ) -> Self {
+        let filter = Self(Gc::new(mc, Default::default()));
+        filter.restore_state(state);
+        filter
+    }
+
     pub(crate) fn restore_state(self, state: (u32, u8, i32, bool, bool, u64, u64, u16)) {
         let (color, alpha, quality, inner, knockout, blur_x, blur_y, strength) = state;
         self.0.color.set(Color::from_rgb(color, alpha));

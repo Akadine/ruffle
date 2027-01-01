@@ -748,6 +748,33 @@ impl<'gc> Object<'gc> {
                 None,
                 json!({"matrix_bits": filter.snapshot_state()}),
             ),
+            NativeObject::GlowFilter(filter) => {
+                let (color, alpha, quality, inner, knockout, blur_x_bits, blur_y_bits, strength) =
+                    filter.snapshot_state();
+                if !f64::from_bits(blur_x_bits).is_finite()
+                    || !f64::from_bits(blur_y_bits).is_finite()
+                    || !(0..=15).contains(&quality)
+                    || strength > 0xFF00
+                {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "glow_filter",
+                    true,
+                    None,
+                    json!({
+                        "color": color,
+                        "alpha": alpha,
+                        "quality": quality,
+                        "inner": inner,
+                        "knockout": knockout,
+                        "blur_x_bits": blur_x_bits,
+                        "blur_y_bits": blur_y_bits,
+                        "strength": strength,
+                    }),
+                )
+            }
             NativeObject::StyleSheet(style_sheet) => {
                 let mut styles = style_sheet
                     .style_sheet()
@@ -2447,6 +2474,34 @@ fn color_matrix_filter_state_from_json(value: &serde_json::Value) -> Option<[u32
         .ok()
 }
 
+fn glow_filter_state_from_json(
+    value: &serde_json::Value,
+) -> Option<(u32, u8, i32, bool, bool, u64, u64, u16)> {
+    let color = u32::try_from(value.get("color")?.as_u64()?).ok()?;
+    let alpha = u8::try_from(value.get("alpha")?.as_u64()?).ok()?;
+    let quality = i32::try_from(value.get("quality")?.as_i64()?).ok()?;
+    let inner = value.get("inner")?.as_bool()?;
+    let knockout = value.get("knockout")?.as_bool()?;
+    let blur_x_bits = value.get("blur_x_bits")?.as_u64()?;
+    let blur_y_bits = value.get("blur_y_bits")?.as_u64()?;
+    let strength = u16::try_from(value.get("strength")?.as_u64()?).ok()?;
+    (color <= 0xFF_FFFF
+        && (0..=15).contains(&quality)
+        && f64::from_bits(blur_x_bits).is_finite()
+        && f64::from_bits(blur_y_bits).is_finite()
+        && strength <= 0xFF00)
+        .then_some((
+            color,
+            alpha,
+            quality,
+            inner,
+            knockout,
+            blur_x_bits,
+            blur_y_bits,
+            strength,
+        ))
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2507,6 +2562,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             Some("color_matrix_filter")
                 if color_matrix_filter_state_from_json(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("glow_filter")
+                if glow_filter_state_from_json(&payload["native_value"]).is_some() =>
             {
                 NativeObject::None
             }
@@ -2785,6 +2845,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?
                         .map(f32::from_bits),
                     },
+                ),
+            )),
+            Some("glow_filter") => Some(NativeObject::GlowFilter(
+                crate::avm1::globals::glow_filter::GlowFilter::from_snapshot_state(
+                    mc,
+                    glow_filter_state_from_json(&record.payload["native_value"])
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
                 ),
             )),
             Some("xml") => {
