@@ -199,8 +199,12 @@ recreated decoder to that frame on cold restore. Consumed NetStream video and
 external video decoder state remain fail-closed at that point. Schema 64
 records FLV NetStream video registration, codec configuration, and successfully
 decoded encoded frames, then rebuilds the decoder on cold restore for
-checkpoint-capable software codecs. Unsupported video backends remain
-fail-closed. A cold-Player integration test also verifies that an attached AVM2
+checkpoint-capable software codecs. Transaction rollback restores the saved
+NetStream cursor and bitmap, then rebuilds the backend decoder from saved
+history before consuming another frame; replaced decoder registrations are
+released. `ExternalVideoBackend` advertises checkpoints only for its
+software-proxied codecs. Opaque or asynchronous H.264 remains fail-closed. A
+cold-Player integration test also verifies that an attached AVM2
 Video reconnects to the identity-shared NetStream and receives its replayed
 frame. Schema 65 stores the effective PlayerVersion in full, including major,
 minor, build, and internal-build components. Desktop initializes a fresh Player

@@ -121,13 +121,18 @@ state. Schema 61 also preserves an already-parsed FLV header and its source
 cursor before any media tag is consumed. Schema 62 preserves active FLV audio
 substream chunk ranges, format, and decoder position for NetStreams when the
 audio backend can replay compressed substreams. Unsupported audio backends,
-decoded NetStream video frames, and external media remain fail-closed. Schema
+opaque/asynchronous external video, and other unsupported media remain
+fail-closed. Schema
 63 preserves embedded SWF Video frame cursors and reconstructs the decoded
 frame by seeking in the restored SWF movie. Schema 64 records consumed FLV
 NetStream video decoder registration, configuration, and encoded frame history
 for replay on backends that explicitly support decoder reconstruction. Its cold
 restore test covers an AVM2 Video wrapper reconnecting to the identity-shared
-NetStream and receiving the replayed frame.
+NetStream and receiving the replayed frame. Transaction rollback restores the
+prior NetStream cursor and visible bitmap, then reconstructs the prior decoder
+history before the next frame is consumed; replaced decoder registrations are
+released. `ExternalVideoBackend` opts in only for software-proxied codecs, not
+opaque or asynchronous H.264.
 
 Schema 65 adds scalar-header version 4 and records the effective emulated
 PlayerVersion (major, minor, build, and internal-build components). Restore

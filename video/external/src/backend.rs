@@ -108,7 +108,15 @@ impl ExternalVideoBackend {
 // conflated with the ones stored in `streams` as `Proxied`.
 impl VideoBackend for ExternalVideoBackend {
     fn supports_stream_checkpoints(&self, codec: VideoCodec) -> bool {
+        // Only software-proxied codecs can promise deterministic replay.
+        // External H.264 decoders may be asynchronous or opaque.
         self.software.supports_stream_checkpoints(codec)
+    }
+
+    fn unregister_video_stream(&mut self, stream: VideoStreamHandle) {
+        if let Some(ProxyOrStream::Proxied(inner)) = self.streams.remove(stream) {
+            self.software.unregister_video_stream(inner);
+        }
     }
 
     fn register_video_stream(
@@ -206,6 +214,31 @@ impl VideoBackend for ExternalVideoBackend {
                     height,
                 })
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_backend_only_checkpoints_software_decoders() {
+        let backend = ExternalVideoBackend::new();
+        for codec in [
+            VideoCodec::H263,
+            VideoCodec::Vp6,
+            VideoCodec::Vp6WithAlpha,
+            VideoCodec::ScreenVideo,
+        ] {
+            assert!(backend.supports_stream_checkpoints(codec), "{codec:?}");
+        }
+        for codec in [
+            VideoCodec::None,
+            VideoCodec::H264,
+            VideoCodec::ScreenVideoV2,
+        ] {
+            assert!(!backend.supports_stream_checkpoints(codec), "{codec:?}");
         }
     }
 }

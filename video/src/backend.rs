@@ -12,11 +12,19 @@ use swf::{VideoCodec, VideoDeblocking};
 /// one `RenderBackend` so that renderable video frames may be passed from the
 /// decoder to the renderer.
 pub trait VideoBackend {
-    /// Whether this backend can reconstruct a stream by replaying its encoded
-    /// configuration and frames into a fresh decoder.
+    /// Whether this backend can deterministically reconstruct a stream by
+    /// replaying its encoded configuration and frames into a fresh decoder.
+    ///
+    /// Asynchronous decoders must return `false` unless they can complete and
+    /// order the entire replay before the next stream frame is consumed.
     fn supports_stream_checkpoints(&self, _codec: VideoCodec) -> bool {
         false
     }
+
+    /// Release a previously registered stream. Backends that own decoder
+    /// resources should override this so replaced checkpoint decoders can be
+    /// reclaimed after a successful replay.
+    fn unregister_video_stream(&mut self, _stream: VideoStreamHandle) {}
 
     /// Register a new video stream.
     ///

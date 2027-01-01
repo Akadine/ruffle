@@ -39,6 +39,10 @@ impl VideoBackend for SoftwareVideoBackend {
         }
     }
 
+    fn unregister_video_stream(&mut self, stream: VideoStreamHandle) {
+        self.streams.remove(stream);
+    }
+
     #[allow(unreachable_code, unused_variables)]
     fn register_video_stream(
         &mut self,

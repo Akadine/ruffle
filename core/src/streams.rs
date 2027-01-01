@@ -900,7 +900,15 @@ impl<'gc> NetStream<'gc> {
         gc_context: &Mutation<'gc>,
         state: NetStreamRestoreState<'gc>,
     ) {
-        let source = Gc::new(gc_context, state.source);
+        let mut restored_source = state.source;
+        if restored_source.video_checkpoint_supported.get() {
+            // The encoded source cursor and visible bitmap roll back in
+            // memory, but the backend decoder may already have consumed newer
+            // frames. Rebuild it from the saved history before the next tick.
+            let checkpoint = restored_source.video_checkpoint.borrow().clone();
+            restored_source.restore_video_checkpoint = RefCell::new(checkpoint);
+        }
+        let source = Gc::new(gc_context, restored_source);
         let write = Gc::write(gc_context, self.0);
         unlock!(write, NetStreamData, source).set(source);
         self.0.buffer_time.set(state.data.buffer_time.get());
@@ -1802,45 +1810,67 @@ impl<'gc> NetStream<'gc> {
         if !context.video.supports_stream_checkpoints(codec) {
             return Err(ruffle_video::error::Error::UnsupportedCodec(codec));
         }
+        let previous_stream = match &*self.source().stream_type.borrow() {
+            Some(NetStreamType::Flv { video_stream, .. }) => *video_stream,
+            None => return Err(ruffle_video::error::Error::VideoStreamIsNotRegistered),
+        };
         let stream = context.video.register_video_stream(
             checkpoint.num_frames,
             (checkpoint.width, checkpoint.height),
             codec,
             deblocking,
         )?;
-        let mut last_decoded_bitmap = None;
-        for event in &checkpoint.events {
-            match event {
-                NetStreamVideoEventSnapshot::Configuration(data) => {
-                    context.video.configure_video_stream_decoder(stream, data)?;
-                }
-                NetStreamVideoEventSnapshot::Frame {
-                    codec,
-                    frame_id,
-                    data,
-                } => {
-                    let codec = VideoCodec::from_u8(*codec)
-                        .expect("validated video checkpoint frame codec");
-                    context.video.preload_video_stream_frame(
-                        stream,
-                        EncodedFrame {
-                            codec,
-                            data,
-                            frame_id: *frame_id,
-                        },
-                    )?;
-                    last_decoded_bitmap = Some(context.video.decode_video_stream_frame(
-                        stream,
-                        EncodedFrame {
-                            codec,
-                            data,
-                            frame_id: *frame_id,
-                        },
-                        context.renderer,
-                    )?);
+        let replay_result = (|| {
+            let mut last_decoded_bitmap = None;
+            for event in &checkpoint.events {
+                match event {
+                    NetStreamVideoEventSnapshot::Configuration(data) => {
+                        context.video.configure_video_stream_decoder(stream, data)?;
+                    }
+                    NetStreamVideoEventSnapshot::Frame {
+                        codec,
+                        frame_id,
+                        data,
+                    } => {
+                        let codec = VideoCodec::from_u8(*codec)
+                            .expect("validated video checkpoint frame codec");
+                        context.video.preload_video_stream_frame(
+                            stream,
+                            EncodedFrame {
+                                codec,
+                                data,
+                                frame_id: *frame_id,
+                            },
+                        )?;
+                        last_decoded_bitmap = Some(context.video.decode_video_stream_frame(
+                            stream,
+                            EncodedFrame {
+                                codec,
+                                data,
+                                frame_id: *frame_id,
+                            },
+                            context.renderer,
+                        )?);
+                    }
                 }
             }
-        }
+            Ok::<_, ruffle_video::error::Error>(last_decoded_bitmap)
+        })();
+        let last_decoded_bitmap = match replay_result {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                context.video.unregister_video_stream(stream);
+                if let Some(previous_stream) = previous_stream {
+                    context.video.unregister_video_stream(previous_stream);
+                }
+                if let Some(NetStreamType::Flv { video_stream, .. }) =
+                    &mut *self.source().stream_type.borrow_mut()
+                {
+                    *video_stream = None;
+                }
+                return Err(error);
+            }
+        };
         let source = self.source();
         match &mut *source.stream_type.borrow_mut() {
             Some(NetStreamType::Flv {
@@ -1852,6 +1882,11 @@ impl<'gc> NetStream<'gc> {
                 *frame_id = checkpoint.frame_id;
             }
             None => return Err(ruffle_video::error::Error::VideoStreamIsNotRegistered),
+        }
+        if let Some(previous_stream) = previous_stream
+            && previous_stream != stream
+        {
+            context.video.unregister_video_stream(previous_stream);
         }
         self.0.last_decoded_bitmap.replace(last_decoded_bitmap);
         if self.0.last_decoded_bitmap.borrow().is_some()

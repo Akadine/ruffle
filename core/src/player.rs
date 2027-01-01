@@ -6421,7 +6421,7 @@ mod player_state_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CheckpointVideoBackend {
-        streams: slotmap::SlotMap<ruffle_video::VideoStreamHandle, ()>,
+        streams: slotmap::SlotMap<ruffle_video::VideoStreamHandle, Option<u8>>,
         decode_count: std::sync::Arc<AtomicUsize>,
     }
 
@@ -6439,6 +6439,10 @@ mod player_state_tests {
             codec == VideoCodec::H263
         }
 
+        fn unregister_video_stream(&mut self, stream: ruffle_video::VideoStreamHandle) {
+            self.streams.remove(stream);
+        }
+
         fn register_video_stream(
             &mut self,
             _num_frames: u32,
@@ -6449,7 +6453,7 @@ mod player_state_tests {
             if codec != VideoCodec::H263 {
                 return Err(ruffle_video::error::Error::UnsupportedCodec(codec));
             }
-            Ok(self.streams.insert(()))
+            Ok(self.streams.insert(None))
         }
 
         fn configure_video_stream_decoder(
@@ -6477,12 +6481,18 @@ mod player_state_tests {
         fn decode_video_stream_frame(
             &mut self,
             stream: ruffle_video::VideoStreamHandle,
-            _encoded_frame: ruffle_video::frame::EncodedFrame<'_>,
+            encoded_frame: ruffle_video::frame::EncodedFrame<'_>,
             renderer: &mut dyn ruffle_render::backend::RenderBackend,
         ) -> Result<ruffle_render::bitmap::BitmapInfo, ruffle_video::error::Error> {
-            if !self.streams.contains_key(stream) {
-                return Err(ruffle_video::error::Error::VideoStreamIsNotRegistered);
+            let last_frame = self
+                .streams
+                .get_mut(stream)
+                .ok_or(ruffle_video::error::Error::VideoStreamIsNotRegistered)?;
+            let marker = encoded_frame.data.last().copied().unwrap_or_default();
+            if last_frame.is_some_and(|last_marker| marker != last_marker.wrapping_add(0x11)) {
+                return Err(ruffle_video::error::Error::DecoderNoOutputFrame);
             }
+            *last_frame = Some(marker);
             self.decode_count.fetch_add(1, Ordering::SeqCst);
             let handle = renderer.register_bitmap(ruffle_render::bitmap::Bitmap::new(
                 1,
@@ -6492,7 +6502,9 @@ mod player_state_tests {
             ))?;
             Ok(ruffle_render::bitmap::BitmapInfo {
                 handle,
-                width: 1,
+                // Use the encoded marker as observable output for deterministic
+                // checkpoint/rollback tests with the null renderer.
+                width: u32::from(marker),
                 height: 1,
             })
         }
@@ -15742,13 +15754,15 @@ mod player_state_tests {
     }
 
     #[test]
-    fn runtime_restore_backups_reinstate_avm1_net_stream_source_and_manager() {
+    fn runtime_restore_backups_reinstate_avm1_net_stream_decoder_and_manager() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm2/array_holes/test.swf");
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let decode_count = std::sync::Arc::new(AtomicUsize::new(0));
         let player = PlayerBuilder::new()
             .with_movie(movie)
             .with_autoplay(false)
+            .with_video(CheckpointVideoBackend::new(decode_count.clone()))
             .build();
         let mut player = player.lock().unwrap();
         while !player.preload(&mut ExecutionLimit::none()) {}
@@ -15774,24 +15788,79 @@ mod player_state_tests {
                 crate::avm1::NativeObject::NetStream(net_stream),
             ));
 
+            let mut flv = vec![
+                0x46, 0x4c, 0x56, 1, 4, 0, 0, 0, 9, // FLV header
+                0, 0, 0, 0, // PreviousTagSize0
+                9, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, // video tag header
+                0x12, 0xaa, // keyframe, H.263, one byte of frame data
+                0, 0, 0, 13, // PreviousTagSize
+            ];
+            net_stream.load_buffer(activation.context, &mut flv);
+            net_stream.play(activation.context, None);
+            for _ in 0..3 {
+                net_stream.tick(activation.context, FloatDuration::from_millis(100.0));
+            }
+            let original_bitmap = net_stream
+                .last_decoded_bitmap()
+                .expect("the initial FLV frame was decoded");
+            assert_eq!(decode_count.load(Ordering::SeqCst), 1);
+
+            let manager_active_at_checkpoint =
+                activation.context.stream_manager.has_active_streams();
             let mut object_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable(
                 [object],
                 activation.context.renderer,
             );
             let runtime_backup = RuntimeStateRestoreBackup::capture(activation.context);
             net_stream.set_buffer_time(2.5);
-            let mut stream_bytes = vec![0x46, 0x4C, 0x56, 1];
-            net_stream.load_buffer(activation.context, &mut stream_bytes);
-            assert_eq!(net_stream.bytes_loaded(), 4);
+            let mut changed_state_json = net_stream.cold_archive_state().unwrap().to_json_value();
+            changed_state_json["video_stream"]["frame_id"] = serde_json::json!(2);
+            changed_state_json["video_stream"]["events"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "kind": "frame",
+                    "codec": VideoCodec::H263 as u8,
+                    "frame_id": 1,
+                    "data": [0x12, 0xbb],
+                }));
+            let changed_state =
+                crate::streams::NetStreamArchiveState::from_json_value(&changed_state_json)
+                    .expect("the appended frame is a valid decoder checkpoint");
+            net_stream.restore_cold_archive_state(activation.gc(), changed_state);
+            net_stream.tick(activation.context, FloatDuration::ZERO);
+            let changed_bitmap = net_stream
+                .last_decoded_bitmap()
+                .expect("the changed decoder checkpoint was replayed");
+            assert_ne!(changed_bitmap.width, original_bitmap.width);
+            assert_eq!(decode_count.load(Ordering::SeqCst), 3);
             assert!(activation.context.stream_manager.has_active_streams());
 
             runtime_backup.restore(activation.context);
             object_backup.remove(0).restore(activation.gc());
             assert_eq!(net_stream.buffer_time(), 0.1, "buffer time rollback");
-            assert_eq!(net_stream.bytes_loaded(), 0, "buffer source rollback");
-            assert!(
-                !activation.context.stream_manager.has_active_streams(),
+            assert_eq!(net_stream.bytes_loaded(), 30, "buffer source rollback");
+            assert_eq!(
+                net_stream.last_decoded_bitmap().unwrap().width,
+                original_bitmap.width,
+                "decoded bitmap rollback"
+            );
+            assert_eq!(
+                activation.context.stream_manager.has_active_streams(),
+                manager_active_at_checkpoint,
                 "stream-manager membership rollback"
+            );
+
+            net_stream.tick(activation.context, FloatDuration::ZERO);
+            assert_eq!(
+                decode_count.load(Ordering::SeqCst),
+                4,
+                "rollback rebuilds the decoder from the saved frame history"
+            );
+            assert_eq!(
+                net_stream.last_decoded_bitmap().unwrap().width,
+                original_bitmap.width,
+                "the original decoded frame is active after decoder replay"
             );
             true
         });
