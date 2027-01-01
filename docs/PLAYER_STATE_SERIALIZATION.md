@@ -155,6 +155,8 @@ connected XMLNode values, attributes, child ordering, wrapper identity, and
 cached `childNodes` array references. XML children whose AVM1 wrapper has not
 been instantiated remain fail-closed rather than being silently reconstructed
 with a different script-object identity.
+Schema 70 preserves parent and sibling links when an XMLNode wrapper is itself
+the saved root, including cyclic references back to its owning XML document.
 
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host

@@ -19890,6 +19890,83 @@ mod player_state_tests {
     }
 
     #[test]
+    fn avm1_xml_node_archive_cold_restores_detached_root_links() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let detached = player.enter_arena_mut(|mc, root, _| {
+            let strings = crate::string::StringContext::from_parts(mc, &mut root.interner);
+            let document = Object::new_without_proto(mc);
+            let xml = crate::avm1::globals::xml::Xml::empty_for_restore_test(&strings, document);
+            let first = crate::avm1::XmlNode::new(
+                mc,
+                crate::avm1::TEXT_NODE,
+                Some(AvmString::new_utf8(mc, "first")),
+            );
+            let first_object = Object::new_without_proto(mc);
+            first.introduce_script_object(mc, first_object);
+            first_object.set_native(mc, crate::avm1::NativeObject::XmlNode(first));
+            xml.root().append_child(mc, first);
+            let second = crate::avm1::XmlNode::new(
+                mc,
+                crate::avm1::TEXT_NODE,
+                Some(AvmString::new_utf8(mc, "second")),
+            );
+            let second_object = Object::new_without_proto(mc);
+            second.introduce_script_object(mc, second_object);
+            second_object.set_native(mc, crate::avm1::NativeObject::XmlNode(second));
+            xml.root().append_child(mc, second);
+            ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, first_object)
+        });
+        let swf_hash = "c".repeat(64);
+        let archive = player
+            .snapshot_avm1_object_archive(&detached, &swf_hash)
+            .expect("detached XMLNode graph should be archivable");
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let restored_player = PlayerBuilder::new().build();
+        let mut restored_player = restored_player.lock().unwrap();
+        let handles = restored_player
+            .restore_avm1_object_archive(&archive, &swf_hash)
+            .expect("detached XMLNode graph should cold-restore");
+        let restored_links = restored_player.enter_arena(|mc, root, _| {
+            let object = handles[0].fetch_from_root_set(&root.dynamic_root);
+            let crate::avm1::NativeObject::XmlNode(node) = object.native() else {
+                return false;
+            };
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            let Some(next) = node.next_sibling() else {
+                return false;
+            };
+            node.node_value()
+                .is_some_and(|value| value.to_utf8_lossy() == "first")
+                && next
+                    .node_value()
+                    .is_some_and(|value| value.to_utf8_lossy() == "second")
+                && parent
+                    .get_child_by_index(0)
+                    .is_some_and(|child| child.has_same_identity(node))
+                && parent
+                    .get_child_by_index(1)
+                    .is_some_and(|child| child.has_same_identity(next))
+                && next
+                    .prev_sibling()
+                    .is_some_and(|sibling| sibling.has_same_identity(node))
+                && parent.snapshot_script_object().is_some_and(|document| {
+                    matches!(document.native(), crate::avm1::NativeObject::Xml(xml)
+                        if xml.root().has_child(node))
+                })
+                && object.snapshot_identity()
+                    == node.snapshot_script_object().unwrap().snapshot_identity()
+                && node
+                    .attributes()
+                    .get_own_stored_property(AvmString::new_utf8(mc, "absent"))
+                    .is_none()
+        });
+        assert!(restored_links);
+    }
+
+    #[test]
     fn player_round_trips_rooted_avm1_object_subgraph() {
         let player = PlayerBuilder::new().build();
         let mut player = player.lock().unwrap();

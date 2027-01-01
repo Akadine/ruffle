@@ -155,7 +155,7 @@ struct XmlNodeData<'gc> {
     node_value: Lock<Option<AvmString<'gc>>>,
 
     /// Attributes of the element.
-    attributes: Object<'gc>,
+    attributes: Lock<Object<'gc>>,
 
     /// The array object used for AS2 `.childNodes`
     cached_child_nodes: Lock<Option<Object<'gc>>>,
@@ -170,6 +170,7 @@ struct XmlNodeData<'gc> {
 pub(crate) struct XmlNodeRestoreBackup<'gc> {
     node: XmlNode<'gc>,
     script_object: Option<Object<'gc>>,
+    attributes: Object<'gc>,
     parent: Option<XmlNode<'gc>>,
     prev_sibling: Option<XmlNode<'gc>>,
     next_sibling: Option<XmlNode<'gc>>,
@@ -202,6 +203,7 @@ impl<'gc> XmlNodeRestoreBackup<'gc> {
             backups.push(Self {
                 node,
                 script_object: node.0.script_object.get(),
+                attributes: node.attributes(),
                 parent,
                 prev_sibling,
                 next_sibling,
@@ -225,6 +227,7 @@ impl<'gc> XmlNodeRestoreBackup<'gc> {
     /// Restore the original node links and contents without replacing node identities.
     pub(crate) fn restore(self, mc: &Mutation<'gc>) {
         unlock!(Gc::write(mc, self.node.0), XmlNodeData, script_object).set(self.script_object);
+        unlock!(Gc::write(mc, self.node.0), XmlNodeData, attributes).set(self.attributes);
         unlock!(Gc::write(mc, self.node.0), XmlNodeData, parent).set(self.parent);
         unlock!(Gc::write(mc, self.node.0), XmlNodeData, prev_sibling).set(self.prev_sibling);
         unlock!(Gc::write(mc, self.node.0), XmlNodeData, next_sibling).set(self.next_sibling);
@@ -252,7 +255,7 @@ impl<'gc> XmlNode<'gc> {
                 next_sibling: Lock::new(None),
                 node_type,
                 node_value: Lock::new(node_value),
-                attributes,
+                attributes: Lock::new(attributes),
                 cached_child_nodes: Lock::new(None),
                 children: RefLock::new(Vec::new()),
             },
@@ -290,11 +293,13 @@ impl<'gc> XmlNode<'gc> {
         prev_sibling: Option<Self>,
         next_sibling: Option<Self>,
         children: Vec<Self>,
+        attributes: Object<'gc>,
         cached_child_nodes: Option<Object<'gc>>,
     ) {
         unlock!(Gc::write(mc, self.0), XmlNodeData, parent).set(parent);
         unlock!(Gc::write(mc, self.0), XmlNodeData, prev_sibling).set(prev_sibling);
         unlock!(Gc::write(mc, self.0), XmlNodeData, next_sibling).set(next_sibling);
+        unlock!(Gc::write(mc, self.0), XmlNodeData, attributes).set(attributes);
         unlock!(Gc::write(mc, self.0), XmlNodeData, cached_child_nodes).set(cached_child_nodes);
         for (index, child) in children.iter().copied().enumerate() {
             unlock!(Gc::write(mc, child.0), XmlNodeData, parent).set(Some(self));
@@ -325,7 +330,7 @@ impl<'gc> XmlNode<'gc> {
                 next_sibling: Lock::new(None),
                 node_type,
                 node_value: Lock::new(node_value),
-                attributes: Object::new_without_proto(mc),
+                attributes: Lock::new(Object::new_without_proto(mc)),
                 cached_child_nodes: Lock::new(None),
                 children: RefLock::new(Vec::new()),
             },
@@ -638,7 +643,7 @@ impl<'gc> XmlNode<'gc> {
 
     /// Obtain the script object for a given XML tree node's attributes.
     pub fn attributes(self) -> Object<'gc> {
-        self.0.attributes
+        self.0.attributes.get()
     }
 
     /// Gets a lazy-created .childNodes array
@@ -696,7 +701,7 @@ impl<'gc> XmlNode<'gc> {
                 next_sibling: Lock::new(None),
                 node_type: self.node_type(),
                 node_value: Lock::new(self.0.node_value.get()),
-                attributes,
+                attributes: Lock::new(attributes),
                 cached_child_nodes: Lock::new(None),
                 children: RefLock::new(Vec::new()),
             },
@@ -853,7 +858,7 @@ impl fmt::Debug for XmlNode<'_> {
                     .unwrap_or_else(|| "None".to_string()),
             )
             .field("node_value", &self.0.node_value.get())
-            .field("attributes", &self.0.attributes)
+            .field("attributes", &self.0.attributes.get())
             .field("children", &self.0.children.borrow())
             .finish()
     }

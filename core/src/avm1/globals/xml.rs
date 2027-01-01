@@ -76,7 +76,7 @@ pub struct XmlData<'gc> {
     /// When nodes are parsed into the document by way of `parseXML` or the
     /// document constructor, they get put into this object, which is accessible
     /// through the document's `idMap`.
-    id_map: Object<'gc>,
+    id_map: Lock<Object<'gc>>,
 
     /// The last parse error encountered, if any.
     status: Cell<XmlStatus>,
@@ -112,6 +112,7 @@ impl<'gc> XmlRestoreBackup<'gc> {
     pub(crate) fn restore(self, mc: &Mutation<'gc>) {
         unlock!(Gc::write(mc, self.xml.0), XmlData, xml_decl).set(self.xml_decl);
         unlock!(Gc::write(mc, self.xml.0), XmlData, doctype).set(self.doctype);
+        unlock!(Gc::write(mc, self.xml.0), XmlData, id_map).set(self.id_map);
         self.xml.0.status.set(self.status);
         self.xml.0.loaded.set(self.loaded);
         for node in self.nodes {
@@ -135,7 +136,7 @@ impl<'gc> Xml<'gc> {
             self.0.root,
             self.0.xml_decl.get(),
             self.0.doctype.get(),
-            self.0.id_map,
+            self.0.id_map.get(),
             self.0.status.get(),
             self.0.loaded.get(),
         )
@@ -158,13 +159,29 @@ impl<'gc> Xml<'gc> {
                 root,
                 xml_decl: Lock::new(xml_decl),
                 doctype: Lock::new(doctype),
-                id_map,
+                id_map: Lock::new(id_map),
                 status: Cell::new(status),
                 loaded: Cell::new(loaded),
             },
         ));
         object.set_native(mc, NativeObject::Xml(xml));
         xml
+    }
+
+    pub(crate) fn restore_archive_state(
+        self,
+        mc: &Mutation<'gc>,
+        xml_decl: Option<AvmString<'gc>>,
+        doctype: Option<AvmString<'gc>>,
+        id_map: Object<'gc>,
+        status: XmlStatus,
+        loaded: Option<bool>,
+    ) {
+        unlock!(Gc::write(mc, self.0), XmlData, xml_decl).set(xml_decl);
+        unlock!(Gc::write(mc, self.0), XmlData, doctype).set(doctype);
+        unlock!(Gc::write(mc, self.0), XmlData, id_map).set(id_map);
+        self.0.status.set(status);
+        self.0.loaded.set(loaded);
     }
 
     /// Associate an object with a new XML document.
@@ -180,7 +197,7 @@ impl<'gc> Xml<'gc> {
                 root,
                 xml_decl: Lock::new(None),
                 doctype: Lock::new(None),
-                id_map: Object::new_without_proto(context.gc()),
+                id_map: Lock::new(Object::new_without_proto(context.gc())),
                 status: Cell::new(XmlStatus::NoError),
                 loaded: Cell::new(None),
             },
@@ -256,7 +273,7 @@ impl<'gc> Xml<'gc> {
 
     /// Obtain the script object for the document's `idMap` property.
     fn id_map(self) -> Object<'gc> {
-        self.0.id_map
+        self.0.id_map.get()
     }
 
     fn status(self) -> XmlStatus {

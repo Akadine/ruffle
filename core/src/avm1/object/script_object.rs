@@ -631,6 +631,7 @@ impl<'gc> Object<'gc> {
         let mut avm1_sound_source = None;
         let mut transform_reference = None;
         let mut native_refs = Vec::new();
+        let mut early_node_id = None;
         let (type_tag, native_kind, case_sensitive, native_function_code, native_value) = match data
             .native
         {
@@ -766,6 +767,11 @@ impl<'gc> Object<'gc> {
                     .to_json_value(),
             ),
             NativeObject::Xml(xml) => {
+                let (id, is_new) = graph.begin_node(self.0, OBJECT_SNAPSHOT_TYPE_TAG)?;
+                if !is_new {
+                    return Ok(id);
+                }
+                early_node_id = Some(id);
                 let (root, xml_decl, doctype, id_map, status, loaded) =
                     xml.snapshot_archive_state();
                 if root.snapshot_script_object().map(Object::snapshot_identity)
@@ -802,6 +808,11 @@ impl<'gc> Object<'gc> {
                 )
             }
             NativeObject::XmlNode(node) => {
+                let (id, is_new) = graph.begin_node(self.0, OBJECT_SNAPSHOT_TYPE_TAG)?;
+                if !is_new {
+                    return Ok(id);
+                }
+                early_node_id = Some(id);
                 let Some(script_object) = node.snapshot_script_object() else {
                     return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
                 };
@@ -816,6 +827,33 @@ impl<'gc> Object<'gc> {
                     .map(|object| object.snapshot_node(mc, graph))
                     .transpose()?;
                 native_refs.extend(cached_child_nodes);
+                let parent = node
+                    .parent()
+                    .map(|node| {
+                        node.snapshot_script_object()
+                            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                            .snapshot_node(mc, graph)
+                    })
+                    .transpose()?;
+                native_refs.extend(parent);
+                let previous = node
+                    .prev_sibling()
+                    .map(|node| {
+                        node.snapshot_script_object()
+                            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                            .snapshot_node(mc, graph)
+                    })
+                    .transpose()?;
+                native_refs.extend(previous);
+                let next = node
+                    .next_sibling()
+                    .map(|node| {
+                        node.snapshot_script_object()
+                            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                            .snapshot_node(mc, graph)
+                    })
+                    .transpose()?;
+                native_refs.extend(next);
                 let children = children
                     .into_iter()
                     .map(|child| {
@@ -836,6 +874,9 @@ impl<'gc> Object<'gc> {
                         "node_value": node_value.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value()),
                         "attributes": attributes.get(),
                         "cached_child_nodes": cached_child_nodes.map(NodeId::get),
+                        "parent": parent.map(NodeId::get),
+                        "previous": previous.map(NodeId::get),
+                        "next": next.map(NodeId::get),
                         "children": children.iter().map(|id| id.get()).collect::<Vec<_>>(),
                     }),
                 )
@@ -888,7 +929,10 @@ impl<'gc> Object<'gc> {
             }
             _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
-        let (id, is_new) = graph.begin_node(self.0, type_tag)?;
+        let (id, is_new) = match early_node_id {
+            Some(id) => (id, true),
+            None => graph.begin_node(self.0, type_tag)?,
+        };
         if let Some(sound) = avm1_sound_source {
             graph.register_avm1_sound_source(id, sound)?;
         }
@@ -2368,7 +2412,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
-        Ok(Gc::erase(Gc::new(
+        let shell = Gc::new(
             mc,
             RefLock::new(ObjectData {
                 native,
@@ -2376,7 +2420,49 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 interfaces: None,
                 watchers: PropertyMap::new(),
             }),
-        )))
+        );
+        if payload["native"].as_str() == Some("xml") {
+            // SAFETY: this codec's shell is an AVM1 ObjectData allocation.
+            let object = Object(unsafe { Gc::cast(Gc::erase(shell)) });
+            let root = crate::avm1::XmlNode::new(mc, crate::avm1::ELEMENT_NODE, None);
+            Xml::from_archive(
+                mc,
+                object,
+                root,
+                None,
+                None,
+                Object::new_without_proto(mc),
+                XmlStatus::NoError,
+                None,
+            );
+        }
+        if payload["native"].as_str() == Some("xml_node") {
+            // SAFETY: this codec's shell is an AVM1 ObjectData allocation.
+            let object = Object(unsafe { Gc::cast(Gc::erase(shell)) });
+            let node_value = if payload["native_value"]["node_value"].is_null() {
+                None
+            } else {
+                Some(snapshot_string_from_json(
+                    mc,
+                    &payload["native_value"]["node_value"],
+                )?)
+            };
+            let node_type = u8::try_from(
+                payload["native_value"]["node_type"]
+                    .as_u64()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+            )
+            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+            let node = crate::avm1::XmlNode::from_archive(
+                mc,
+                object,
+                node_type,
+                node_value,
+                Object::new_without_proto(mc),
+            );
+            object.set_native(mc, NativeObject::XmlNode(node));
+        }
+        Ok(Gc::erase(shell))
     }
 
     fn restore_edges(
@@ -2492,35 +2578,22 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     _ => return Err(PlayerStateRestoreError::InvalidNodeData),
                 };
                 let object = Object::from_snapshot_node(graph, record.id)?;
-                let root = crate::avm1::XmlNode::new(mc, crate::avm1::ELEMENT_NODE, None);
-                let xml = Xml::from_archive(
+                let NativeObject::Xml(xml) = object.native() else {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                };
+                xml.restore_archive_state(
                     mc,
-                    object,
-                    root,
                     xml_decl,
                     doctype,
                     id_map,
                     status,
                     record.payload["native_value"]["loaded"].as_bool(),
                 );
-                root.restore_archive_links(mc, None, None, None, children, None);
-                Some(NativeObject::Xml(xml))
+                let root = xml.root();
+                root.restore_archive_links(mc, None, None, None, children, root.attributes(), None);
+                None
             }
             Some("xml_node") => {
-                let node_type = u8::try_from(
-                    record.payload["native_value"]["node_type"]
-                        .as_u64()
-                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
-                )
-                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
-                let node_value = if record.payload["native_value"]["node_value"].is_null() {
-                    None
-                } else {
-                    Some(snapshot_string_from_json(
-                        mc,
-                        &record.payload["native_value"]["node_value"],
-                    )?)
-                };
                 let attributes_id =
                     snapshot_node_id_from_json(&record.payload["native_value"]["attributes"])?;
                 let attributes = Object::from_snapshot_node(graph, attributes_id)?;
@@ -2546,12 +2619,36 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                         )?;
                         Some(Object::from_snapshot_node(graph, id)?)
                     };
+                let restore_optional_node = |key: &str| {
+                    if record.payload["native_value"][key].is_null() {
+                        Ok(None)
+                    } else {
+                        let id = snapshot_node_id_from_json(&record.payload["native_value"][key])?;
+                        let object = Object::from_snapshot_node(graph, id)?;
+                        match object.native() {
+                            NativeObject::XmlNode(node) => Ok(Some(node)),
+                            NativeObject::Xml(xml) if key == "parent" => Ok(Some(xml.root())),
+                            _ => Err(PlayerStateRestoreError::InvalidNodeData),
+                        }
+                    }
+                };
+                let parent = restore_optional_node("parent")?;
+                let previous = restore_optional_node("previous")?;
+                let next = restore_optional_node("next")?;
                 let object = Object::from_snapshot_node(graph, record.id)?;
-                let node = crate::avm1::XmlNode::from_archive(
-                    mc, object, node_type, node_value, attributes,
+                let NativeObject::XmlNode(node) = object.native() else {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                };
+                node.restore_archive_links(
+                    mc,
+                    parent,
+                    previous,
+                    next,
+                    children,
+                    attributes,
+                    cached_child_nodes,
                 );
-                node.restore_archive_links(mc, None, None, None, children, cached_child_nodes);
-                Some(NativeObject::XmlNode(node))
+                None
             }
             Some("string") => Some(NativeObject::String(snapshot_string_from_json(
                 mc,
@@ -2651,6 +2748,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     expected_refs.push(snapshot_node_id_from_json(
                         &record.payload["native_value"]["cached_child_nodes"],
                     )?);
+                }
+                for key in ["parent", "previous", "next"] {
+                    if !record.payload["native_value"][key].is_null() {
+                        expected_refs.push(snapshot_node_id_from_json(
+                            &record.payload["native_value"][key],
+                        )?);
+                    }
                 }
                 expected_refs.extend(
                     record.payload["native_value"]["children"]
