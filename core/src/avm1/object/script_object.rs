@@ -20,7 +20,7 @@ use crate::avm1::globals::shared_object::SharedObject;
 use crate::avm1::globals::sound::Sound;
 use crate::avm1::globals::text_snapshot::TextSnapshotObject;
 use crate::avm1::globals::transform::TransformObject;
-use crate::avm1::globals::xml::XmlRestoreBackup;
+use crate::avm1::globals::xml::{Xml, XmlRestoreBackup, XmlStatus};
 use crate::avm1::globals::xml_socket::{XmlSocket, XmlSocketRestoreState};
 use crate::avm1::object::{BoxedF64, NativeObject, stage_object};
 use crate::avm1::object_reference::MovieClipReference;
@@ -630,187 +630,264 @@ impl<'gc> Object<'gc> {
         }
         let mut avm1_sound_source = None;
         let mut transform_reference = None;
-        let (type_tag, native_kind, case_sensitive, native_function_code, native_value) =
-            match data.native {
-                NativeObject::None => (
+        let mut native_refs = Vec::new();
+        let (type_tag, native_kind, case_sensitive, native_function_code, native_value) = match data
+            .native
+        {
+            NativeObject::None => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "none",
+                true,
+                None,
+                serde_json::Value::Null,
+            ),
+            NativeObject::Array(_) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "array",
+                true,
+                None,
+                serde_json::Value::Null,
+            ),
+            NativeObject::Bool(value) => {
+                (OBJECT_SNAPSHOT_TYPE_TAG, "bool", true, None, json!(value))
+            }
+            NativeObject::Number(value) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "number",
+                true,
+                None,
+                json!({"bits":value.value().to_bits()}),
+            ),
+            NativeObject::String(value) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "string",
+                true,
+                None,
+                SnapshotString::from_wstr(value.as_wstr()).to_json_value(),
+            ),
+            NativeObject::Date(value) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "date",
+                true,
+                None,
+                json!({"bits":value.get().time().to_bits()}),
+            ),
+            NativeObject::ColorTransform(value) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "color_transform",
+                true,
+                None,
+                json!({"bits":value.snapshot_bits()}),
+            ),
+            NativeObject::Transform(transform) => {
+                transform_reference = transform
+                    .snapshot_reference()
+                    .map(|reference| reference.snapshot_node(mc, graph))
+                    .transpose()?;
+                (
                     OBJECT_SNAPSHOT_TYPE_TAG,
-                    "none",
+                    "transform",
                     true,
                     None,
-                    serde_json::Value::Null,
-                ),
-                NativeObject::Array(_) => (
+                    transform_reference
+                        .map(|reference| json!({"clip_reference": reference.get()}))
+                        .unwrap_or(serde_json::Value::Null),
+                )
+            }
+            NativeObject::TextSnapshot(snapshot) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "text_snapshot",
+                true,
+                None,
+                json!({
+                    "chunks": snapshot
+                        .snapshot_chunks()
+                        .iter()
+                        .map(|(text, global_index)| json!({
+                            "text": SnapshotString::from_wstr(text.as_wstr()).to_json_value(),
+                            "global_index": global_index,
+                        }))
+                        .collect::<Vec<_>>(),
+                }),
+            ),
+            NativeObject::TextFormat(format) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "text_format",
+                true,
+                None,
+                TextFormatSnapshot::from_format(&format.borrow()).to_json_value(),
+            ),
+            NativeObject::SharedObject(shared_object) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "shared_object",
+                true,
+                None,
+                json!({"name":shared_object.borrow().name()}),
+            ),
+            NativeObject::Sound(sound) => {
+                let (target, position, duration, source, has_instance) = sound
+                    .snapshot_wrapper_state()
+                    .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                avm1_sound_source = source;
+                (
                     OBJECT_SNAPSHOT_TYPE_TAG,
-                    "array",
-                    true,
-                    None,
-                    serde_json::Value::Null,
-                ),
-                NativeObject::Bool(value) => {
-                    (OBJECT_SNAPSHOT_TYPE_TAG, "bool", true, None, json!(value))
-                }
-                NativeObject::Number(value) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "number",
-                    true,
-                    None,
-                    json!({"bits":value.value().to_bits()}),
-                ),
-                NativeObject::String(value) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "string",
-                    true,
-                    None,
-                    SnapshotString::from_wstr(value.as_wstr()).to_json_value(),
-                ),
-                NativeObject::Date(value) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "date",
-                    true,
-                    None,
-                    json!({"bits":value.get().time().to_bits()}),
-                ),
-                NativeObject::ColorTransform(value) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "color_transform",
-                    true,
-                    None,
-                    json!({"bits":value.snapshot_bits()}),
-                ),
-                NativeObject::Transform(transform) => {
-                    transform_reference = transform
-                        .snapshot_reference()
-                        .map(|reference| reference.snapshot_node(mc, graph))
-                        .transpose()?;
-                    (
-                        OBJECT_SNAPSHOT_TYPE_TAG,
-                        "transform",
-                        true,
-                        None,
-                        transform_reference
-                            .map(|reference| json!({"clip_reference": reference.get()}))
-                            .unwrap_or(serde_json::Value::Null),
-                    )
-                }
-                NativeObject::TextSnapshot(snapshot) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "text_snapshot",
+                    "sound",
                     true,
                     None,
                     json!({
-                        "chunks": snapshot
-                            .snapshot_chunks()
-                            .iter()
-                            .map(|(text, global_index)| json!({
-                                "text": SnapshotString::from_wstr(text.as_wstr()).to_json_value(),
-                                "global_index": global_index,
-                            }))
-                            .collect::<Vec<_>>(),
-                    }),
-                ),
-                NativeObject::TextFormat(format) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "text_format",
-                    true,
-                    None,
-                    TextFormatSnapshot::from_format(&format.borrow()).to_json_value(),
-                ),
-                NativeObject::SharedObject(shared_object) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "shared_object",
-                    true,
-                    None,
-                    json!({"name":shared_object.borrow().name()}),
-                ),
-                NativeObject::Sound(sound) => {
-                    let (target, position, duration, source, has_instance) = sound
-                        .snapshot_wrapper_state()
-                        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
-                    avm1_sound_source = source;
-                    (
-                        OBJECT_SNAPSHOT_TYPE_TAG,
-                        "sound",
-                        true,
-                        None,
-                        json!({
-                            "target": target.map(|target| {
-                                SnapshotString::from_wstr(target.as_wstr()).to_json_value()
-                            }),
-                            "position": position,
-                            "duration": duration,
-                            "has_source": source.is_some(),
-                            "has_instance": has_instance,
+                        "target": target.map(|target| {
+                            SnapshotString::from_wstr(target.as_wstr()).to_json_value()
                         }),
+                        "position": position,
+                        "duration": duration,
+                        "has_source": source.is_some(),
+                        "has_instance": has_instance,
+                    }),
+                )
+            }
+            NativeObject::LocalConnection(local_connection) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "local_connection",
+                true,
+                None,
+                local_connection
+                    .connection_name()
+                    .map(|name| SnapshotString::from_wstr(name.as_wstr()).to_json_value())
+                    .unwrap_or(serde_json::Value::Null),
+            ),
+            NativeObject::NetStream(net_stream) => (
+                OBJECT_SNAPSHOT_TYPE_TAG,
+                "net_stream",
+                true,
+                None,
+                net_stream
+                    .cold_archive_state()
+                    .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                    .to_json_value(),
+            ),
+            NativeObject::Xml(xml) => {
+                let (root, xml_decl, doctype, id_map, status, loaded) =
+                    xml.snapshot_archive_state();
+                if root.snapshot_script_object().map(Object::snapshot_identity)
+                    != Some(self.snapshot_identity())
+                {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                let id_map = id_map.snapshot_node(mc, graph)?;
+                native_refs.push(id_map);
+                let (_, _, _, _, root_children) = root.snapshot_archive_state();
+                let children = root_children
+                    .into_iter()
+                    .map(|child| {
+                        child
+                            .snapshot_script_object()
+                            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                            .snapshot_node(mc, graph)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                native_refs.extend(children.iter().copied());
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "xml",
+                    true,
+                    None,
+                    json!({
+                        "xml_decl": xml_decl.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value()),
+                        "doctype": doctype.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value()),
+                        "id_map": id_map.get(),
+                        "children": children.iter().map(|id| id.get()).collect::<Vec<_>>(),
+                        "status": status as i8,
+                        "loaded": loaded,
+                    }),
+                )
+            }
+            NativeObject::XmlNode(node) => {
+                let Some(script_object) = node.snapshot_script_object() else {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                };
+                if script_object.snapshot_identity() != self.snapshot_identity() {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                let (node_type, node_value, attributes, cached_child_nodes, children) =
+                    node.snapshot_archive_state();
+                let attributes = attributes.snapshot_node(mc, graph)?;
+                native_refs.push(attributes);
+                let cached_child_nodes = cached_child_nodes
+                    .map(|object| object.snapshot_node(mc, graph))
+                    .transpose()?;
+                native_refs.extend(cached_child_nodes);
+                let children = children
+                    .into_iter()
+                    .map(|child| {
+                        child
+                            .snapshot_script_object()
+                            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                            .snapshot_node(mc, graph)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                native_refs.extend(children.iter().copied());
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "xml_node",
+                    true,
+                    None,
+                    json!({
+                        "node_type": node_type,
+                        "node_value": node_value.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value()),
+                        "attributes": attributes.get(),
+                        "cached_child_nodes": cached_child_nodes.map(NodeId::get),
+                        "children": children.iter().map(|id| id.get()).collect::<Vec<_>>(),
+                    }),
+                )
+            }
+            NativeObject::MovieClip(clip) => (
+                DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
+                "movie_clip",
+                clip.swf_version() >= 7,
+                None,
+                serde_json::Value::Null,
+            ),
+            NativeObject::Button(button) => (
+                BUTTON_SNAPSHOT_TYPE_TAG,
+                "button",
+                button.swf_version() >= 7,
+                None,
+                serde_json::Value::Null,
+            ),
+            NativeObject::EditText(edit_text) => (
+                EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+                "edit_text",
+                edit_text.swf_version() >= 7,
+                None,
+                serde_json::Value::Null,
+            ),
+            NativeObject::Function(function) => {
+                if let Some(swf_version) = function.snapshot_swf_version() {
+                    (
+                        FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG,
+                        "function_action",
+                        swf_version >= 7,
+                        None,
+                        serde_json::Value::Null,
+                    )
+                } else {
+                    let identity = function
+                        .native_identity()
+                        .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
+                    let code_node = graph
+                        .native_callable_node(&identity)
+                        .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
+                    (
+                        NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG,
+                        "function_alias",
+                        true,
+                        Some(code_node),
+                        serde_json::Value::Null,
                     )
                 }
-                NativeObject::LocalConnection(local_connection) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "local_connection",
-                    true,
-                    None,
-                    local_connection
-                        .connection_name()
-                        .map(|name| SnapshotString::from_wstr(name.as_wstr()).to_json_value())
-                        .unwrap_or(serde_json::Value::Null),
-                ),
-                NativeObject::NetStream(net_stream) => (
-                    OBJECT_SNAPSHOT_TYPE_TAG,
-                    "net_stream",
-                    true,
-                    None,
-                    net_stream
-                        .cold_archive_state()
-                        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
-                        .to_json_value(),
-                ),
-                NativeObject::MovieClip(clip) => (
-                    DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
-                    "movie_clip",
-                    clip.swf_version() >= 7,
-                    None,
-                    serde_json::Value::Null,
-                ),
-                NativeObject::Button(button) => (
-                    BUTTON_SNAPSHOT_TYPE_TAG,
-                    "button",
-                    button.swf_version() >= 7,
-                    None,
-                    serde_json::Value::Null,
-                ),
-                NativeObject::EditText(edit_text) => (
-                    EDIT_TEXT_SNAPSHOT_TYPE_TAG,
-                    "edit_text",
-                    edit_text.swf_version() >= 7,
-                    None,
-                    serde_json::Value::Null,
-                ),
-                NativeObject::Function(function) => {
-                    if let Some(swf_version) = function.snapshot_swf_version() {
-                        (
-                            FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG,
-                            "function_action",
-                            swf_version >= 7,
-                            None,
-                            serde_json::Value::Null,
-                        )
-                    } else {
-                        let identity = function
-                            .native_identity()
-                            .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
-                        let code_node = graph
-                            .native_callable_node(&identity)
-                            .ok_or(PlayerStateGraphError::UnsupportedNativeCallable)?;
-                        (
-                            NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG,
-                            "function_alias",
-                            true,
-                            Some(code_node),
-                            serde_json::Value::Null,
-                        )
-                    }
-                }
-                _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
-            };
+            }
+            _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
         let (id, is_new) = graph.begin_node(self.0, type_tag)?;
         if let Some(sound) = avm1_sound_source {
             graph.register_avm1_sound_source(id, sound)?;
@@ -849,6 +926,7 @@ impl<'gc> Object<'gc> {
             (serde_json::Value::Null, Vec::<NodeId>::new());
 
         let mut strong_refs = Vec::new();
+        strong_refs.extend(native_refs);
         strong_refs.extend(detached_display_refs);
         strong_refs.extend(transform_reference);
         if let Some(code_node) = native_function_code {
@@ -2209,6 +2287,34 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("xml")
+                if payload["native_value"]["id_map"].as_u64().is_some()
+                    && payload["native_value"]["children"].as_array().is_some()
+                    && payload["native_value"]["status"].as_i64().is_some()
+                    && (payload["native_value"]["loaded"].is_null()
+                        || payload["native_value"]["loaded"].as_bool().is_some()) =>
+            {
+                NativeObject::None
+            }
+            Some("xml_node")
+                if payload["native_value"]["node_type"]
+                    .as_u64()
+                    .is_some_and(|value| u8::try_from(value).is_ok())
+                    && payload["native_value"]["attributes"].as_u64().is_some()
+                    && payload["native_value"]["children"].as_array().is_some()
+                    && (payload["native_value"]["node_value"].is_null()
+                        || SnapshotString::from_json_value(
+                            &payload["native_value"]["node_value"],
+                        )
+                        .and_then(|value| value.to_wstring())
+                        .is_some())
+                    && (payload["native_value"]["cached_child_nodes"].is_null()
+                        || payload["native_value"]["cached_child_nodes"]
+                            .as_u64()
+                            .is_some()) =>
+            {
+                NativeObject::None
+            }
             Some("shared_object") if payload["native_value"]["name"].as_str().is_some() => {
                 NativeObject::None
             }
@@ -2345,6 +2451,108 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                     .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
                 Some(NativeObject::TextFormat(Gc::new(mc, RefCell::new(format))))
             }
+            Some("xml") => {
+                let id_map_id =
+                    snapshot_node_id_from_json(&record.payload["native_value"]["id_map"])?;
+                let id_map = Object::from_snapshot_node(graph, id_map_id)?;
+                let children = record.payload["native_value"]["children"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|id| {
+                        let id = snapshot_node_id_from_json(id)?;
+                        let object = Object::from_snapshot_node(graph, id)?;
+                        match object.native() {
+                            NativeObject::XmlNode(node) => Ok(node),
+                            _ => Err(PlayerStateRestoreError::InvalidNodeData),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let parse_optional_string = |key: &str| {
+                    if record.payload["native_value"][key].is_null() {
+                        Ok(None)
+                    } else {
+                        snapshot_string_from_json(mc, &record.payload["native_value"][key])
+                            .map(Some)
+                    }
+                };
+                let xml_decl = parse_optional_string("xml_decl")?;
+                let doctype = parse_optional_string("doctype")?;
+                let status = match record.payload["native_value"]["status"].as_i64() {
+                    Some(0) => XmlStatus::NoError,
+                    Some(-2) => XmlStatus::CdataNotTerminated,
+                    Some(-3) => XmlStatus::DeclNotTerminated,
+                    Some(-4) => XmlStatus::DoctypeNotTerminated,
+                    Some(-5) => XmlStatus::CommentNotTerminated,
+                    Some(-6) => XmlStatus::ElementMalformed,
+                    Some(-7) => XmlStatus::OutOfMemory,
+                    Some(-8) => XmlStatus::AttributeNotTerminated,
+                    Some(-9) => XmlStatus::MismatchedStart,
+                    Some(-10) => XmlStatus::MismatchedEnd,
+                    _ => return Err(PlayerStateRestoreError::InvalidNodeData),
+                };
+                let object = Object::from_snapshot_node(graph, record.id)?;
+                let root = crate::avm1::XmlNode::new(mc, crate::avm1::ELEMENT_NODE, None);
+                let xml = Xml::from_archive(
+                    mc,
+                    object,
+                    root,
+                    xml_decl,
+                    doctype,
+                    id_map,
+                    status,
+                    record.payload["native_value"]["loaded"].as_bool(),
+                );
+                root.restore_archive_links(mc, None, None, None, children, None);
+                Some(NativeObject::Xml(xml))
+            }
+            Some("xml_node") => {
+                let node_type = u8::try_from(
+                    record.payload["native_value"]["node_type"]
+                        .as_u64()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                )
+                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+                let node_value = if record.payload["native_value"]["node_value"].is_null() {
+                    None
+                } else {
+                    Some(snapshot_string_from_json(
+                        mc,
+                        &record.payload["native_value"]["node_value"],
+                    )?)
+                };
+                let attributes_id =
+                    snapshot_node_id_from_json(&record.payload["native_value"]["attributes"])?;
+                let attributes = Object::from_snapshot_node(graph, attributes_id)?;
+                let children = record.payload["native_value"]["children"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|id| {
+                        let id = snapshot_node_id_from_json(id)?;
+                        let object = Object::from_snapshot_node(graph, id)?;
+                        match object.native() {
+                            NativeObject::XmlNode(node) => Ok(node),
+                            _ => Err(PlayerStateRestoreError::InvalidNodeData),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let cached_child_nodes =
+                    if record.payload["native_value"]["cached_child_nodes"].is_null() {
+                        None
+                    } else {
+                        let id = snapshot_node_id_from_json(
+                            &record.payload["native_value"]["cached_child_nodes"],
+                        )?;
+                        Some(Object::from_snapshot_node(graph, id)?)
+                    };
+                let object = Object::from_snapshot_node(graph, record.id)?;
+                let node = crate::avm1::XmlNode::from_archive(
+                    mc, object, node_type, node_value, attributes,
+                );
+                node.restore_archive_links(mc, None, None, None, children, cached_child_nodes);
+                Some(NativeObject::XmlNode(node))
+            }
             Some("string") => Some(NativeObject::String(snapshot_string_from_json(
                 mc,
                 &record.payload["native_value"],
@@ -2420,6 +2628,40 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             expected_refs.push(snapshot_node_id_from_json(
                 &record.payload["native_value"]["clip_reference"],
             )?);
+        }
+        match record.payload["native"].as_str() {
+            Some("xml") => {
+                expected_refs.push(snapshot_node_id_from_json(
+                    &record.payload["native_value"]["id_map"],
+                )?);
+                expected_refs.extend(
+                    record.payload["native_value"]["children"]
+                        .as_array()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                        .iter()
+                        .map(snapshot_node_id_from_json)
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            Some("xml_node") => {
+                expected_refs.push(snapshot_node_id_from_json(
+                    &record.payload["native_value"]["attributes"],
+                )?);
+                if !record.payload["native_value"]["cached_child_nodes"].is_null() {
+                    expected_refs.push(snapshot_node_id_from_json(
+                        &record.payload["native_value"]["cached_child_nodes"],
+                    )?);
+                }
+                expected_refs.extend(
+                    record.payload["native_value"]["children"]
+                        .as_array()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                        .iter()
+                        .map(snapshot_node_id_from_json)
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            _ => {}
         }
         if !record.payload["detached_display_tree"].is_null() {
             if !matches!(

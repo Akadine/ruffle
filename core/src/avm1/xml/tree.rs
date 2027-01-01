@@ -236,6 +236,74 @@ impl<'gc> XmlNodeRestoreBackup<'gc> {
 }
 
 impl<'gc> XmlNode<'gc> {
+    pub(crate) fn from_archive(
+        mc: &Mutation<'gc>,
+        object: Object<'gc>,
+        node_type: u8,
+        node_value: Option<AvmString<'gc>>,
+        attributes: Object<'gc>,
+    ) -> Self {
+        let node = Self(Gc::new(
+            mc,
+            XmlNodeData {
+                script_object: Lock::new(Some(object)),
+                parent: Lock::new(None),
+                prev_sibling: Lock::new(None),
+                next_sibling: Lock::new(None),
+                node_type,
+                node_value: Lock::new(node_value),
+                attributes,
+                cached_child_nodes: Lock::new(None),
+                children: RefLock::new(Vec::new()),
+            },
+        ));
+        node
+    }
+
+    pub(crate) fn snapshot_archive_state(
+        self,
+    ) -> (
+        u8,
+        Option<AvmString<'gc>>,
+        Object<'gc>,
+        Option<Object<'gc>>,
+        Vec<Self>,
+    ) {
+        (
+            self.node_type(),
+            self.0.node_value.get(),
+            self.attributes(),
+            self.0.cached_child_nodes.get(),
+            self.0.children.borrow().clone(),
+        )
+    }
+
+    pub(crate) fn restore_archive_links(
+        self,
+        mc: &Mutation<'gc>,
+        parent: Option<Self>,
+        prev_sibling: Option<Self>,
+        next_sibling: Option<Self>,
+        children: Vec<Self>,
+        cached_child_nodes: Option<Object<'gc>>,
+    ) {
+        unlock!(Gc::write(mc, self.0), XmlNodeData, parent).set(parent);
+        unlock!(Gc::write(mc, self.0), XmlNodeData, prev_sibling).set(prev_sibling);
+        unlock!(Gc::write(mc, self.0), XmlNodeData, next_sibling).set(next_sibling);
+        unlock!(Gc::write(mc, self.0), XmlNodeData, cached_child_nodes).set(cached_child_nodes);
+        for (index, child) in children.iter().copied().enumerate() {
+            unlock!(Gc::write(mc, child.0), XmlNodeData, parent).set(Some(self));
+            unlock!(Gc::write(mc, child.0), XmlNodeData, prev_sibling).set(
+                index
+                    .checked_sub(1)
+                    .and_then(|previous| children.get(previous).copied()),
+            );
+            unlock!(Gc::write(mc, child.0), XmlNodeData, next_sibling)
+                .set(children.get(index + 1).copied());
+        }
+        *self.children_mut(mc) = children;
+    }
+
     #[cfg(test)]
     pub(crate) fn has_same_identity(self, other: Self) -> bool {
         Gc::ptr_eq(self.0, other.0)
@@ -542,6 +610,10 @@ impl<'gc> XmlNode<'gc> {
         );
 
         unlock!(Gc::write(gc_context, self.0), XmlNodeData, script_object).set(Some(new_object));
+    }
+
+    pub(crate) fn snapshot_script_object(self) -> Option<Object<'gc>> {
+        self.get_script_object()
     }
 
     /// Obtain the script object for a given XML tree node, constructing a new

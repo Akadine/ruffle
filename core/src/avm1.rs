@@ -49,7 +49,8 @@ pub(crate) use runtime::display_tree_snapshot_object_ids;
 pub use runtime::{Avm1, Avm1RuntimeSnapshot};
 pub use value::{Avm1ValueSnapshot, Value};
 #[cfg(test)]
-pub(crate) use xml::{TEXT_NODE, XmlNode};
+pub(crate) use xml::TEXT_NODE;
+pub(crate) use xml::{ELEMENT_NODE, XmlNode};
 
 /// Return the AVM1 node codecs currently available to the player-state archive.
 ///

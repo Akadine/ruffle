@@ -19770,6 +19770,90 @@ mod player_state_tests {
     }
 
     #[test]
+    fn avm1_xml_archive_cold_restores_node_graph_and_wrapper_identity() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let document = player.enter_arena_mut(|mc, root, _| {
+            let strings = crate::string::StringContext::from_parts(mc, &mut root.interner);
+            let document = Object::new_without_proto(mc);
+            let xml = crate::avm1::globals::xml::Xml::empty_for_restore_test(&strings, document);
+            let child = crate::avm1::XmlNode::new(
+                mc,
+                crate::avm1::TEXT_NODE,
+                Some(AvmString::new_utf8(mc, "saved child")),
+            );
+            let child_object = Object::new_without_proto(mc);
+            child.introduce_script_object(mc, child_object);
+            child_object.set_native(mc, crate::avm1::NativeObject::XmlNode(child));
+            xml.root().append_child(mc, child);
+            let next_child = crate::avm1::XmlNode::new(
+                mc,
+                crate::avm1::TEXT_NODE,
+                Some(AvmString::new_utf8(mc, "next child")),
+            );
+            let next_child_object = Object::new_without_proto(mc);
+            next_child.introduce_script_object(mc, next_child_object);
+            next_child_object.set_native(mc, crate::avm1::NativeObject::XmlNode(next_child));
+            xml.root().append_child(mc, next_child);
+            child.attributes().set_snapshot_property(
+                mc,
+                AvmString::new_utf8(mc, "label"),
+                Value::String(AvmString::new_utf8(mc, "shared")),
+                Attribute::empty(),
+            );
+            ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, document)
+        });
+        let swf_hash = "b".repeat(64);
+        let archive = player
+            .snapshot_avm1_object_archive(&document, &swf_hash)
+            .expect("XML document graph should be archivable");
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let restored_player = PlayerBuilder::new().build();
+        let mut restored_player = restored_player.lock().unwrap();
+        let handles = restored_player
+            .restore_avm1_object_archive(&archive, &swf_hash)
+            .expect("XML document graph should cold-restore");
+        assert_eq!(handles.len(), 1);
+        let xml_graph_restored = restored_player.enter_arena(|mc, root, _| {
+            let restored = handles[0].fetch_from_root_set(&root.dynamic_root);
+            let crate::avm1::NativeObject::Xml(xml) = restored.native() else {
+                return false;
+            };
+            let Some(child) = xml.root().get_child_by_index(0) else {
+                return false;
+            };
+            let Some(next_child) = xml.root().get_child_by_index(1) else {
+                return false;
+            };
+            xml.root()
+                .snapshot_script_object()
+                .is_some_and(|object| object.snapshot_identity() == restored.snapshot_identity())
+                && child
+                    .node_value()
+                    .is_some_and(|value| value.to_utf8_lossy() == "saved child")
+                && child.parent().is_some_and(|parent| parent.has_child(child))
+                && child
+                    .next_sibling()
+                    .is_some_and(|sibling| sibling.has_same_identity(next_child))
+                && next_child
+                    .prev_sibling()
+                    .is_some_and(|sibling| sibling.has_same_identity(child))
+                && next_child
+                    .node_value()
+                    .is_some_and(|value| value.to_utf8_lossy() == "next child")
+                && child.snapshot_script_object().is_some_and(|object| {
+                    matches!(object.native(), crate::avm1::NativeObject::XmlNode(node)
+                        if node.has_same_identity(child))
+                })
+                && matches!(
+                    child.attributes().get_own_stored_property(AvmString::new_utf8(mc, "label")),
+                    Some(Value::String(value)) if value.to_utf8_lossy() == "shared"
+                )
+        });
+        assert!(xml_graph_restored);
+    }
+
+    #[test]
     fn player_round_trips_rooted_avm1_object_subgraph() {
         let player = PlayerBuilder::new().build();
         let mut player = player.lock().unwrap();

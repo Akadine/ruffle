@@ -150,6 +150,11 @@ Schema 67 preserves AVM1 TextSnapshot's captured text chunks and global offsets,
 so its supported `getCount`, `getText`, and `findText` behavior survives restore.
 Schema 68 preserves AVM1 TextFormat's complete supported formatting payload,
 including exact floating-point bit patterns and wide string data.
+Schema 69 preserves AVM1 XML document scalars and `idMap` identity, plus
+connected XMLNode values, attributes, child ordering, wrapper identity, and
+cached `childNodes` array references. XML children whose AVM1 wrapper has not
+been instantiated remain fail-closed rather than being silently reconstructed
+with a different script-object identity.
 
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host

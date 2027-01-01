@@ -28,18 +28,15 @@ pub enum XmlStatus {
     NoError = 0,
 
     /// A CDATA section was not properly terminated.
-    #[expect(dead_code)]
     CdataNotTerminated = -2,
 
     /// The XML declaration was not properly terminated.
     DeclNotTerminated = -3,
 
     /// The DOCTYPE declaration was not properly terminated.
-    #[expect(dead_code)]
     DoctypeNotTerminated = -4,
 
     /// A comment was not properly terminated.
-    #[expect(dead_code)]
     CommentNotTerminated = -5,
 
     /// An XML element was malformed.
@@ -124,6 +121,52 @@ impl<'gc> XmlRestoreBackup<'gc> {
 }
 
 impl<'gc> Xml<'gc> {
+    pub(crate) fn snapshot_archive_state(
+        self,
+    ) -> (
+        XmlNode<'gc>,
+        Option<AvmString<'gc>>,
+        Option<AvmString<'gc>>,
+        Object<'gc>,
+        XmlStatus,
+        Option<bool>,
+    ) {
+        (
+            self.0.root,
+            self.0.xml_decl.get(),
+            self.0.doctype.get(),
+            self.0.id_map,
+            self.0.status.get(),
+            self.0.loaded.get(),
+        )
+    }
+
+    pub(crate) fn from_archive(
+        mc: &Mutation<'gc>,
+        object: Object<'gc>,
+        root: XmlNode<'gc>,
+        xml_decl: Option<AvmString<'gc>>,
+        doctype: Option<AvmString<'gc>>,
+        id_map: Object<'gc>,
+        status: XmlStatus,
+        loaded: Option<bool>,
+    ) -> Self {
+        root.introduce_script_object(mc, object);
+        let xml = Self(Gc::new(
+            mc,
+            XmlData {
+                root,
+                xml_decl: Lock::new(xml_decl),
+                doctype: Lock::new(doctype),
+                id_map,
+                status: Cell::new(status),
+                loaded: Cell::new(loaded),
+            },
+        ));
+        object.set_native(mc, NativeObject::Xml(xml));
+        xml
+    }
+
     /// Associate an object with a new XML document.
     fn empty(context: &StringContext<'gc>, object: Object<'gc>) -> Self {
         let gc_context = context.gc();
