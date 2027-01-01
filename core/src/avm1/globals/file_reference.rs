@@ -51,6 +51,37 @@ impl<'gc> FileReferenceObject<'gc> {
         *self.0.data.borrow_mut() = state.0.data.into_inner();
     }
 
+    pub(crate) fn archive_state(self) -> FileReferenceArchiveState<'gc> {
+        FileReferenceArchiveState {
+            is_initialised: self.0.is_initialised.get(),
+            creation_date: self.0.creation_date.get(),
+            creator: self.0.creator.get(),
+            modification_date: self.0.modification_date.get(),
+            name: self.0.name.get(),
+            post_data: self.0.post_data.get(),
+            size: self.0.size.get(),
+            file_type: self.0.file_type.get(),
+            data: self.0.data.borrow().clone(),
+        }
+    }
+
+    pub(crate) fn restore_archive_state(
+        self,
+        mc: &gc_arena::Mutation<'gc>,
+        state: FileReferenceArchiveState<'gc>,
+    ) {
+        let write = Gc::write(mc, self.0);
+        self.0.is_initialised.set(state.is_initialised);
+        unlock!(write, FileReferenceData, creation_date).set(state.creation_date);
+        unlock!(write, FileReferenceData, creator).set(state.creator);
+        unlock!(write, FileReferenceData, modification_date).set(state.modification_date);
+        unlock!(write, FileReferenceData, name).set(state.name);
+        unlock!(write, FileReferenceData, post_data).set(state.post_data);
+        self.0.size.set(state.size);
+        unlock!(write, FileReferenceData, file_type).set(state.file_type);
+        *self.0.data.borrow_mut() = state.data;
+    }
+
     pub fn init_from_file_selection(
         self,
         activation: &mut Activation<'_, 'gc>,
@@ -112,6 +143,18 @@ pub struct FileReferenceData<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub(crate) struct FileReferenceRestoreState<'gc>(FileReferenceData<'gc>);
+
+pub(crate) struct FileReferenceArchiveState<'gc> {
+    pub(crate) is_initialised: bool,
+    pub(crate) creation_date: Option<Object<'gc>>,
+    pub(crate) creator: Option<AvmString<'gc>>,
+    pub(crate) modification_date: Option<Object<'gc>>,
+    pub(crate) name: Option<AvmString<'gc>>,
+    pub(crate) post_data: Option<AvmString<'gc>>,
+    pub(crate) size: Option<u64>,
+    pub(crate) file_type: Option<AvmString<'gc>>,
+    pub(crate) data: Vec<u8>,
+}
 
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "name" => property(name; DONT_ENUM);

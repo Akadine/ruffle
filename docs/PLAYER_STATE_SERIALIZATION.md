@@ -160,6 +160,8 @@ the saved root, including cyclic references back to its owning XML document.
 Schema 71 archives disconnected AVM1 XMLSocket wrapper timeouts and pending
 read-buffer bytes. XMLSocket objects retaining host transport handles remain
 fail-closed because those handles cannot be rebound safely.
+Schema 72 archives AVM1 FileReference metadata, Date object edges, post data,
+and selected file bytes; restore does not replay host dialogs or transfers.
 
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host

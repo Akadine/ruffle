@@ -20003,6 +20003,90 @@ mod player_state_tests {
     }
 
     #[test]
+    fn avm1_file_reference_archive_cold_restores_metadata_and_file_bytes() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let file_reference = player.enter_arena_mut(|mc, root, _| {
+            let object = Object::new_without_proto(mc);
+            let creation_date = Object::new_without_proto(mc);
+            creation_date.set_native(
+                mc,
+                crate::avm1::NativeObject::Date(Gc::new(
+                    mc,
+                    std::cell::Cell::new(crate::avm1::globals::date::Date::from_raw_time(125.0)),
+                )),
+            );
+            let file_reference = crate::avm1::globals::file_reference::FileReferenceObject::new(mc);
+            file_reference.restore_archive_state(
+                mc,
+                crate::avm1::globals::file_reference::FileReferenceArchiveState {
+                    is_initialised: true,
+                    creation_date: Some(creation_date),
+                    creator: Some(AvmString::new_utf8(mc, "creator")),
+                    modification_date: None,
+                    name: Some(AvmString::new_utf8(mc, "save.bin")),
+                    post_data: Some(AvmString::new_utf8(mc, "post")),
+                    size: Some(4),
+                    file_type: Some(AvmString::new_utf8(mc, "bin")),
+                    data: vec![0, 1, 127, 255],
+                },
+            );
+            object.set_native(mc, crate::avm1::NativeObject::FileReference(file_reference));
+            ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, object)
+        });
+        let swf_hash = "e".repeat(64);
+        let archive = player
+            .snapshot_avm1_object_archive(&file_reference, &swf_hash)
+            .expect("FileReference wrapper state should be archivable");
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let restored_player = PlayerBuilder::new().build();
+        let mut restored_player = restored_player.lock().unwrap();
+        let handles = restored_player
+            .restore_avm1_object_archive(&archive, &swf_hash)
+            .expect("FileReference wrapper state should cold-restore");
+        let restored_state = restored_player.enter_arena(|_, root, _| {
+            let object = handles[0].fetch_from_root_set(&root.dynamic_root);
+            let crate::avm1::NativeObject::FileReference(file_reference) = object.native() else {
+                return None;
+            };
+            let state = file_reference.archive_state();
+            let creation_time = state
+                .creation_date
+                .and_then(|object| match object.native() {
+                    crate::avm1::NativeObject::Date(date) => Some(date.get().time()),
+                    _ => None,
+                });
+            Some((
+                state.is_initialised,
+                creation_time,
+                state.creator.map(|value| value.to_utf8_lossy().to_string()),
+                state.name.map(|value| value.to_utf8_lossy().to_string()),
+                state
+                    .post_data
+                    .map(|value| value.to_utf8_lossy().to_string()),
+                state.size,
+                state
+                    .file_type
+                    .map(|value| value.to_utf8_lossy().to_string()),
+                state.data,
+            ))
+        });
+        assert_eq!(
+            restored_state,
+            Some((
+                true,
+                Some(125.0),
+                Some("creator".to_string()),
+                Some("save.bin".to_string()),
+                Some("post".to_string()),
+                Some(4),
+                Some("bin".to_string()),
+                vec![0, 1, 127, 255],
+            ))
+        );
+    }
+
+    #[test]
     fn player_round_trips_rooted_avm1_object_subgraph() {
         let player = PlayerBuilder::new().build();
         let mut player = player.lock().unwrap();

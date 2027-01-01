@@ -11,7 +11,9 @@ use crate::avm1::globals::displacement_map_filter::{
     DisplacementMapFilter, DisplacementMapFilterRestoreState,
 };
 use crate::avm1::globals::drop_shadow_filter::{DropShadowFilter, DropShadowFilterRestoreState};
-use crate::avm1::globals::file_reference::{FileReferenceObject, FileReferenceRestoreState};
+use crate::avm1::globals::file_reference::{
+    FileReferenceArchiveState, FileReferenceObject, FileReferenceRestoreState,
+};
 use crate::avm1::globals::glow_filter::GlowFilter;
 use crate::avm1::globals::gradient_filter::{GradientFilter, GradientFilterRestoreState};
 use crate::avm1::globals::local_connection::{LocalConnection, LocalConnectionRestoreState};
@@ -766,6 +768,36 @@ impl<'gc> Object<'gc> {
                     true,
                     None,
                     json!({"timeout": timeout, "read_buffer": read_buffer}),
+                )
+            }
+            NativeObject::FileReference(file_reference) => {
+                let state = file_reference.archive_state();
+                let creation_date = state
+                    .creation_date
+                    .map(|object| object.snapshot_node(mc, graph))
+                    .transpose()?;
+                native_refs.extend(creation_date);
+                let modification_date = state
+                    .modification_date
+                    .map(|object| object.snapshot_node(mc, graph))
+                    .transpose()?;
+                native_refs.extend(modification_date);
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "file_reference",
+                    true,
+                    None,
+                    json!({
+                        "is_initialised": state.is_initialised,
+                        "creation_date": creation_date.map(NodeId::get),
+                        "creator": state.creator.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value()),
+                        "modification_date": modification_date.map(NodeId::get),
+                        "name": state.name.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value()),
+                        "post_data": state.post_data.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value()),
+                        "size": state.size,
+                        "file_type": state.file_type.map(|value| SnapshotString::from_wstr(value.as_wstr()).to_json_value()),
+                        "data": state.data,
+                    }),
                 )
             }
             NativeObject::NetStream(net_stream) => (
@@ -2421,6 +2453,34 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("file_reference")
+                if payload["native_value"]["is_initialised"]
+                    .as_bool()
+                    .is_some()
+                    && ["creation_date", "modification_date"].iter().all(|key| {
+                        payload["native_value"][key].is_null()
+                            || payload["native_value"][key].as_u64().is_some()
+                    })
+                    && ["creator", "name", "post_data", "file_type"]
+                        .iter()
+                        .all(|key| {
+                            payload["native_value"][key].is_null()
+                                || SnapshotString::from_json_value(&payload["native_value"][key])
+                                    .and_then(|value| value.to_wstring())
+                                    .is_some()
+                        })
+                    && (payload["native_value"]["size"].is_null()
+                        || payload["native_value"]["size"].as_u64().is_some())
+                    && payload["native_value"]["data"]
+                        .as_array()
+                        .is_some_and(|data| {
+                            data.iter().all(|byte| {
+                                byte.as_u64().is_some_and(|byte| u8::try_from(byte).is_ok())
+                            })
+                        }) =>
+            {
+                NativeObject::None
+            }
             Some("net_stream")
                 if crate::streams::NetStreamArchiveState::from_json_value(
                     &payload["native_value"],
@@ -2752,6 +2812,58 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 socket.restore_cold_archive_state(timeout, read_buffer);
                 Some(NativeObject::XmlSocket(socket))
             }
+            Some("file_reference") => {
+                let restore_date = |key: &str| {
+                    if record.payload["native_value"][key].is_null() {
+                        Ok(None)
+                    } else {
+                        let id = snapshot_node_id_from_json(&record.payload["native_value"][key])?;
+                        let object = Object::from_snapshot_node(graph, id)?;
+                        if !matches!(object.native(), NativeObject::Date(_)) {
+                            return Err(PlayerStateRestoreError::InvalidNodeData);
+                        }
+                        Ok(Some(object))
+                    }
+                };
+                let restore_string = |key: &str| {
+                    if record.payload["native_value"][key].is_null() {
+                        Ok(None)
+                    } else {
+                        snapshot_string_from_json(mc, &record.payload["native_value"][key])
+                            .map(Some)
+                    }
+                };
+                let creation_date = restore_date("creation_date")?;
+                let modification_date = restore_date("modification_date")?;
+                let data = record.payload["native_value"]["data"]
+                    .as_array()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .iter()
+                    .map(|byte| {
+                        byte.as_u64()
+                            .and_then(|byte| u8::try_from(byte).ok())
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let file_reference = FileReferenceObject::new(mc);
+                file_reference.restore_archive_state(
+                    mc,
+                    FileReferenceArchiveState {
+                        is_initialised: record.payload["native_value"]["is_initialised"]
+                            .as_bool()
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                        creation_date,
+                        creator: restore_string("creator")?,
+                        modification_date,
+                        name: restore_string("name")?,
+                        post_data: restore_string("post_data")?,
+                        size: record.payload["native_value"]["size"].as_u64(),
+                        file_type: restore_string("file_type")?,
+                        data,
+                    },
+                );
+                Some(NativeObject::FileReference(file_reference))
+            }
             Some("net_stream") => {
                 let state = crate::streams::NetStreamArchiveState::from_json_value(
                     &record.payload["native_value"],
@@ -2811,6 +2923,15 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                         .map(snapshot_node_id_from_json)
                         .collect::<Result<Vec<_>, _>>()?,
                 );
+            }
+            Some("file_reference") => {
+                for key in ["creation_date", "modification_date"] {
+                    if !record.payload["native_value"][key].is_null() {
+                        expected_refs.push(snapshot_node_id_from_json(
+                            &record.payload["native_value"][key],
+                        )?);
+                    }
+                }
             }
             _ => {}
         }
