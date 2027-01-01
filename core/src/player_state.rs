@@ -437,6 +437,9 @@ pub struct PlayerStateArchive {
     /// AVM1 LocalConnection listener roots retained by the local runtime manager.
     #[cfg_attr(feature = "serde", serde(default))]
     pub local_connection_roots: Vec<NodeId>,
+    /// AVM1 LocalConnection messages waiting for the next connection update.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub local_connection_messages: Vec<LocalConnectionMessageArchiveRecord>,
     /// Active AVM1 NetStreams with source buffers not yet consumed by a decoder.
     #[cfg_attr(feature = "serde", serde(default))]
     pub active_net_stream_roots: Vec<NodeId>,
@@ -453,7 +456,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 73;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 74;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -623,6 +626,33 @@ pub struct Avm2SharedObjectArchiveRecord {
     pub key: String,
     /// Graph node for the SharedObject wrapper and its data object.
     pub node_id: NodeId,
+}
+
+/// One queued AVM1 LocalConnection delivery, preserving send-time resolution.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LocalConnectionMessageArchiveRecord {
+    /// AVM1 LocalConnection object that sent the message or receives its status.
+    pub source: NodeId,
+    /// Failure is fixed at send time; messages retain their target and AMF arguments.
+    pub kind: LocalConnectionMessageArchiveKind,
+}
+
+/// Delivery payload for a queued AVM1 LocalConnection message.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LocalConnectionMessageArchiveKind {
+    /// The requested connection was not registered when send() ran.
+    Failure,
+    /// A connection existed when send() ran; delivery resolves this name again.
+    Message {
+        /// Canonical LocalConnection listener key.
+        connection_name: SnapshotString,
+        /// AVM1 callback method name.
+        method_name: SnapshotString,
+        /// AMF0 argument values encoded together in send-time reference-table order.
+        arguments: Vec<u8>,
+    },
 }
 
 /// AudioManager settings that affect future sound mixing and timeline streams.
@@ -1711,6 +1741,7 @@ impl PlayerStateArchive {
             swf_movies: Vec::new(),
             movie_loaders: Vec::new(),
             local_connection_roots: Vec::new(),
+            local_connection_messages: Vec::new(),
             active_net_stream_roots: Vec::new(),
             loader_infos: Vec::new(),
             loader_callbacks: Vec::new(),
@@ -1791,6 +1822,7 @@ impl PlayerStateArchive {
                     | 70
                     | 71
                     | 72
+                    | 73
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || !match self.header.version {
@@ -2169,6 +2201,28 @@ impl PlayerStateArchive {
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
+        if self.local_connection_messages.iter().any(|message| {
+            !self.root_nodes.contains(&message.source)
+                || self
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == message.source)
+                    .is_none_or(|node| node.payload["native"].as_str() != Some("local_connection"))
+                || match &message.kind {
+                    LocalConnectionMessageArchiveKind::Failure => false,
+                    LocalConnectionMessageArchiveKind::Message {
+                        connection_name,
+                        method_name,
+                        arguments,
+                    } => {
+                        connection_name.to_wstring().is_none()
+                            || method_name.to_wstring().is_none()
+                            || !is_valid_local_connection_arguments(arguments)
+                    }
+                }
+        }) {
+            return Err(PlayerStateArchiveError::InvalidArchive);
+        }
         let mut active_net_stream_roots = std::collections::HashSet::new();
         if self.active_net_stream_roots.iter().any(|root| {
             !active_net_stream_roots.insert(*root)
@@ -2407,6 +2461,12 @@ impl PlayerStateArchive {
         archive.validate()?;
         Ok(archive)
     }
+}
+
+fn is_valid_local_connection_arguments(bytes: &[u8]) -> bool {
+    flash_lso::read::Reader::default()
+        .parse(bytes)
+        .is_ok_and(|lso| lso.header.format_version == flash_lso::types::AMFVersion::AMF0)
 }
 
 /// Cycle-safe writer for typed runtime graph records.

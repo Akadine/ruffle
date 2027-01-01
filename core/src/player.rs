@@ -2749,9 +2749,11 @@ impl Player {
                 );
             }
             let local_connection_objects = context.local_connections.avm1_registration_roots();
+            let local_connection_messages = context.local_connections.avm1_queued_message_states();
             let active_net_stream_objects = context.stream_manager.archive_roots();
             if active_net_stream_objects.is_none()
                 || local_connection_objects.is_none()
+                || local_connection_messages.is_none()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.external_interface.has_runtime_state()
@@ -2851,6 +2853,36 @@ impl Player {
                 let node_id = object.snapshot_node(context.gc_context, &mut graph)?;
                 graph.add_root(node_id);
                 local_connection_roots.push(node_id);
+            }
+            let mut local_connection_message_records = Vec::new();
+            for message in local_connection_messages.unwrap_or_default() {
+                let message = match message {
+                    crate::local_connection::QueuedMessageArchiveState::Failure { source } => {
+                        crate::player_state::LocalConnectionMessageArchiveRecord {
+                            source: source.snapshot_node(context.gc_context, &mut graph)?,
+                            kind: crate::player_state::LocalConnectionMessageArchiveKind::Failure,
+                        }
+                    }
+                    crate::local_connection::QueuedMessageArchiveState::Message {
+                        source,
+                        connection_name,
+                        method_name,
+                        arguments,
+                    } => crate::player_state::LocalConnectionMessageArchiveRecord {
+                        source: source.snapshot_node(context.gc_context, &mut graph)?,
+                        kind: crate::player_state::LocalConnectionMessageArchiveKind::Message {
+                            connection_name: crate::player_state::SnapshotString::from_wstr(
+                                connection_name.as_wstr(),
+                            ),
+                            method_name: crate::player_state::SnapshotString::from_wstr(
+                                method_name.as_wstr(),
+                            ),
+                            arguments: encode_local_connection_arguments(arguments)?,
+                        },
+                    },
+                };
+                graph.add_root(message.source);
+                local_connection_message_records.push(message);
             }
             let mut active_net_stream_roots = Vec::new();
             for stream_root in active_net_stream_objects.unwrap_or_default() {
@@ -3069,6 +3101,7 @@ impl Player {
             }
             let mut archive = graph.finish()?;
             archive.local_connection_roots = local_connection_roots;
+            archive.local_connection_messages = local_connection_message_records;
             archive.active_net_stream_roots = active_net_stream_roots;
             archive.avm1_shared_objects = avm1_shared_objects;
             archive.avm2_shared_objects = avm2_shared_object_records;
@@ -3103,6 +3136,10 @@ impl Player {
     pub fn save_state_block_reason(&mut self) -> Option<&'static str> {
         self.mutate_with_update_context(|context| {
             if context.local_connections.avm1_registration_roots().is_none()
+                || context
+                    .local_connections
+                    .avm1_queued_message_states()
+                    .is_none()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.stream_manager.archive_roots().is_none()
@@ -5272,6 +5309,33 @@ impl Player {
                         );
                     }
                 }
+                for message in &archive_for_restore.local_connection_messages {
+                    let source = crate::avm1::Object::from_snapshot_node(&graph, message.source)?;
+                    let kind = match &message.kind {
+                        crate::player_state::LocalConnectionMessageArchiveKind::Failure => {
+                            crate::local_connection::QueuedMessageKind::Failure
+                        }
+                        crate::player_state::LocalConnectionMessageArchiveKind::Message {
+                            connection_name,
+                            method_name,
+                            arguments,
+                        } => {
+                            let connection_name = connection_name
+                                .to_wstring()
+                                .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                            let method_name = method_name
+                                .to_wstring()
+                                .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                            let arguments = decode_local_connection_arguments(arguments)?;
+                            crate::local_connection::QueuedMessageKind::Message {
+                                connection_name,
+                                method_name: AvmString::new(context.gc_context, method_name),
+                                arguments,
+                            }
+                        }
+                    };
+                    context.local_connections.restore_avm1_queued_message(source, kind);
+                }
                 for node_id in &archive_for_restore.active_net_stream_roots {
                     let net_stream = if graph.type_tag(*node_id)
                         == Some(crate::avm2::player_state::NET_STREAM_OBJECT_TYPE_TAG)
@@ -6394,6 +6458,41 @@ impl Player {
             Ok(response)
         })
     }
+}
+
+fn encode_local_connection_arguments(
+    arguments: Vec<flash_lso::types::Value>,
+) -> Result<Vec<u8>, crate::player_state::PlayerStateGraphError> {
+    let body = arguments
+        .into_iter()
+        .rev()
+        .enumerate()
+        .map(|(index, value)| flash_lso::types::Element::new(index.to_string(), value))
+        .collect();
+    let mut lso = flash_lso::types::Lso::new(
+        body,
+        "RuffleLocalConnection",
+        flash_lso::types::AMFVersion::AMF0,
+    );
+    flash_lso::write::write_to_bytes(&mut lso)
+        .map_err(|_| crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)
+}
+
+fn decode_local_connection_arguments(
+    bytes: &[u8],
+) -> Result<Vec<flash_lso::types::Value>, crate::player_state::PlayerStateRestoreError> {
+    let lso = flash_lso::read::Reader::default()
+        .parse(bytes)
+        .map_err(|_| crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+    if lso.header.format_version != flash_lso::types::AMFVersion::AMF0 {
+        return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData);
+    }
+    Ok(lso
+        .body
+        .into_iter()
+        .rev()
+        .map(|element| element.value)
+        .collect())
 }
 
 impl Drop for Player {
@@ -18557,10 +18656,62 @@ mod player_state_tests {
             ));
             let name = crate::string::AvmString::new_utf8(activation.gc(), "_cold-archive");
             assert!(local_connection.connect(&mut activation, name, object));
+            activation.context.local_connections.send(
+                "example.com",
+                object,
+                name,
+                crate::string::AvmString::new_utf8(activation.gc(), "queuedMethod"),
+                vec![
+                    flash_lso::types::Value::String("queued argument".to_owned()),
+                    flash_lso::types::Value::Object {
+                        id: flash_lso::types::ObjectId::INVALID,
+                        data: flash_lso::types::ObjectValue {
+                            elements: vec![flash_lso::types::Element::new(
+                                "property",
+                                flash_lso::types::Value::Number(17.0),
+                            )],
+                            class_definition: None,
+                        },
+                    },
+                ],
+            );
+            activation.context.local_connections.send(
+                "example.com",
+                object,
+                crate::string::AvmString::new_utf8(activation.gc(), "_missing-listener"),
+                crate::string::AvmString::new_utf8(activation.gc(), "queuedMethod"),
+                Vec::new(),
+            );
         });
 
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         assert_eq!(archive.local_connection_roots.len(), 1);
+        assert_eq!(archive.local_connection_messages.len(), 2);
+        assert!(matches!(
+            &archive.local_connection_messages[1].kind,
+            crate::player_state::LocalConnectionMessageArchiveKind::Failure
+        ));
+        let crate::player_state::LocalConnectionMessageArchiveKind::Message { arguments, .. } =
+            &archive.local_connection_messages[0].kind
+        else {
+            panic!("expected queued LocalConnection message");
+        };
+        assert_eq!(
+            decode_local_connection_arguments(arguments).unwrap(),
+            vec![
+                flash_lso::types::Value::String("queued argument".to_owned()),
+                flash_lso::types::Value::Object {
+                    id: flash_lso::types::ObjectId::INVALID,
+                    data: flash_lso::types::ObjectValue {
+                        elements: vec![flash_lso::types::Element::new(
+                            "property",
+                            flash_lso::types::Value::Number(17.0),
+                        )],
+                        class_definition: None,
+                    },
+                },
+            ]
+        );
         assert_eq!(source.save_state_block_reason(), None);
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
@@ -18576,8 +18727,15 @@ mod player_state_tests {
             context
                 .local_connections
                 .has_listener(ruffle_wstr::WStr::from_units(b"_cold-archive"))
+                && context.local_connections.has_queued_messages()
         });
         assert!(listener_restored);
+        target.mutate_with_update_context(|context| {
+            crate::local_connection::LocalConnections::update_connections(context)
+        });
+        assert!(!target.mutate_with_update_context(|context| {
+            context.local_connections.has_queued_messages()
+        }));
         assert_eq!(target.save_state_block_reason(), None);
     }
 

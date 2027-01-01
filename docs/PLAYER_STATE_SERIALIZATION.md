@@ -164,14 +164,16 @@ Schema 72 archives AVM1 FileReference metadata, Date object edges, post data,
 and selected file bytes; restore does not replay host dialogs or transfers.
 Schema 73 preserves disconnected AVM1 NetConnection wrapper identity. Active
 or server-backed connections remain fail-closed because their native handles
-are process-local.
+are process-local. Schema 74 archives queued AVM1 LocalConnection failures and
+messages, including their send-time connection key, callback name, and AMF
+arguments; AVM2 LocalConnection registrations and messages remain fail-closed.
 
 Media decoder state without a supported replay path, active timeline audio
-streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host
+streams, AVM2 LocalConnections, active NetConnections, sockets, and host
 ExternalInterface callbacks/providers fail closed at capture; these roots are
 never silently dropped. AVM1/AVM2 NetStream source buffers can be saved before
 decoder consumption, and AVM1 LocalConnection listener roots/handles restore
-when no messages are queued. Transaction rollback also checkpoints NetStream
+including queued messages. Transaction rollback also checkpoints NetStream
 source/manager state and LocalConnection registrations, queued messages, and
 wrapper handles. Desktop disables Save State while unsupported active runtime
 roots are present. Completed one-off URL requests, URL buttons, and external

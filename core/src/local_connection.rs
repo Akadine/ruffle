@@ -85,6 +85,18 @@ pub enum QueuedMessageKind<'gc> {
     },
 }
 
+pub(crate) enum QueuedMessageArchiveState<'gc> {
+    Failure {
+        source: Avm1Object<'gc>,
+    },
+    Message {
+        source: Avm1Object<'gc>,
+        connection_name: WString,
+        method_name: AvmString<'gc>,
+        arguments: Vec<AmfValue>,
+    },
+}
+
 impl<'gc> QueuedMessageKind<'gc> {
     pub fn deliver(self, source: LocalConnectionKind<'gc>, context: &mut UpdateContext<'gc>) {
         match self {
@@ -149,9 +161,6 @@ impl<'gc> LocalConnections<'gc> {
     }
 
     pub(crate) fn avm1_registration_roots(&self) -> Option<Vec<Avm1Object<'gc>>> {
-        if !self.messages.is_empty() {
-            return None;
-        }
         self.connections
             .values()
             .map(|connection| match connection {
@@ -159,6 +168,42 @@ impl<'gc> LocalConnections<'gc> {
                 LocalConnectionKind::Avm2(..) => None,
             })
             .collect()
+    }
+
+    pub(crate) fn avm1_queued_message_states(&self) -> Option<Vec<QueuedMessageArchiveState<'gc>>> {
+        self.messages
+            .iter()
+            .map(|message| {
+                let LocalConnectionKind::Avm1(source) = &message.source else {
+                    return None;
+                };
+                let source = *source;
+                Some(match &message.kind {
+                    QueuedMessageKind::Failure => QueuedMessageArchiveState::Failure { source },
+                    QueuedMessageKind::Message {
+                        connection_name,
+                        method_name,
+                        arguments,
+                    } => QueuedMessageArchiveState::Message {
+                        source,
+                        connection_name: connection_name.clone(),
+                        method_name: *method_name,
+                        arguments: arguments.clone(),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_avm1_queued_message(
+        &mut self,
+        source: Avm1Object<'gc>,
+        kind: QueuedMessageKind<'gc>,
+    ) {
+        self.messages.push(QueuedMessage {
+            source: LocalConnectionKind::Avm1(source),
+            kind,
+        });
     }
 
     pub(crate) fn restore_avm1_registration(
