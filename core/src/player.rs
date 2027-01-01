@@ -798,6 +798,33 @@ pub struct Player {
     debug_ui: Rc<RefCell<crate::debug_ui::DebugUi>>,
 }
 
+fn snapshot_attached_video_stage_objects<'gc>(
+    display: DisplayObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+    nodes: &mut HashMap<String, NodeId>,
+) -> Result<(), crate::player_state::PlayerStateGraphError> {
+    if display.as_video().is_some() {
+        let stage_object = display
+            .object2()
+            .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let node_id = snapshot_object_root(
+            crate::avm2::Object::StageObject(stage_object),
+            context,
+            graph,
+        )?;
+        nodes.insert(format!("{:?}", display.id()), node_id);
+    }
+    let children = display
+        .as_container()
+        .map(|container| container.iter_render_list().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for child in children {
+        snapshot_attached_video_stage_objects(child, context, graph, nodes)?;
+    }
+    Ok(())
+}
+
 impl Player {
     // This method will panic if called inside an `enter_arena_mut` call.
     fn enter_arena<F, T>(&self, f: F) -> T
@@ -2704,7 +2731,7 @@ impl Player {
                 );
             }
             let local_connection_objects = context.local_connections.avm1_registration_roots();
-            let active_net_stream_objects = context.stream_manager.avm1_archive_roots();
+            let active_net_stream_objects = context.stream_manager.archive_roots();
             if active_net_stream_objects.is_none()
                 || local_connection_objects.is_none()
                 || context.net_connections.has_runtime_state()
@@ -2787,6 +2814,17 @@ impl Player {
                 context.gc_context,
                 &mut graph,
             )?;
+            let mut avm2_display_roots = HashMap::new();
+            snapshot_attached_video_stage_objects(
+                DisplayObject::Stage(context.stage),
+                context,
+                &mut graph,
+                &mut avm2_display_roots,
+            )?;
+            avm1_runtime.bind_avm2_stage_objects(&avm2_display_roots);
+            for node_id in avm2_display_roots.values().copied() {
+                graph.add_root(node_id);
+            }
             for id in avm1_runtime.root_node_ids() {
                 graph.add_root(id);
             }
@@ -2797,8 +2835,19 @@ impl Player {
                 local_connection_roots.push(node_id);
             }
             let mut active_net_stream_roots = Vec::new();
-            for object in active_net_stream_objects.unwrap_or_default() {
-                let node_id = object.snapshot_node(context.gc_context, &mut graph)?;
+            for stream_root in active_net_stream_objects.unwrap_or_default() {
+                let node_id = match stream_root {
+                    crate::streams::NetStreamArchiveRoot::Avm1(object) => {
+                        object.snapshot_node(context.gc_context, &mut graph)?
+                    }
+                    crate::streams::NetStreamArchiveRoot::Avm2(object) => {
+                        crate::avm2::player_state::snapshot_object_root(
+                            crate::avm2::Object::NetStreamObject(object),
+                            context,
+                            &mut graph,
+                        )?
+                    }
+                };
                 graph.add_root(node_id);
                 active_net_stream_roots.push(node_id);
             }
@@ -3038,7 +3087,7 @@ impl Player {
             if context.local_connections.avm1_registration_roots().is_none()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
-                || context.stream_manager.avm1_archive_roots().is_none()
+                || context.stream_manager.archive_roots().is_none()
                 || context.external_interface.has_runtime_state()
             {
                 Some("Save states are unavailable while this SWF has active connection, stream, or host state.")
@@ -5141,11 +5190,20 @@ impl Player {
                     }
                 }
                 for node_id in &archive_for_restore.active_net_stream_roots {
-                    let object = crate::avm1::Object::from_snapshot_node(&graph, *node_id)?;
-                    let crate::avm1::NativeObject::NetStream(net_stream) = object.native() else {
-                        return Err(
-                            crate::player_state::PlayerStateRestoreError::InvalidNodeData.into(),
-                        );
+                    let net_stream = if graph.type_tag(*node_id)
+                        == Some(crate::avm2::player_state::NET_STREAM_OBJECT_TYPE_TAG)
+                    {
+                        let object = crate::avm2::player_state::restore_object_root(&graph, *node_id)?;
+                        let crate::avm2::Object::NetStreamObject(object) = object else {
+                            return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
+                        };
+                        object.netstream()
+                    } else {
+                        let object = crate::avm1::Object::from_snapshot_node(&graph, *node_id)?;
+                        let crate::avm1::NativeObject::NetStream(net_stream) = object.native() else {
+                            return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
+                        };
+                        net_stream
                     };
                     crate::streams::StreamManager::activate(context, net_stream);
                 }
@@ -9571,7 +9629,8 @@ mod player_state_tests {
             assert!(archive.nodes.iter().any(|node| {
                 node.type_tag == "ruffle.avm2.character_stage_object.v1"
                     && node.payload["display_kind"] == "video"
-                    && node.payload["video_state"] == serde_json::json!({"width":192,"height":108})
+                    && node.payload["video_state"]
+                        == serde_json::json!({"width":192,"height":108,"net_stream_node":null})
             }));
             let codecs =
                 crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
@@ -17416,11 +17475,14 @@ mod player_state_tests {
         target.set_is_playing(false);
         target.restore_runtime_archive(&archive, &swf_hash).unwrap();
         let restored_state = target.mutate_with_update_context(|context| {
-            let objects = context.stream_manager.avm1_archive_roots()?;
-            if objects.len() != 1 {
+            let roots = context.stream_manager.archive_roots()?;
+            if roots.len() != 1 {
                 return None;
             }
-            match objects[0].native() {
+            let crate::streams::NetStreamArchiveRoot::Avm1(object) = roots[0] else {
+                return None;
+            };
+            match object.native() {
                 crate::avm1::NativeObject::NetStream(net_stream) => {
                     Some((net_stream.bytes_loaded(), net_stream.buffer_time()))
                 }
@@ -17429,6 +17491,106 @@ mod player_state_tests {
         });
         assert_eq!(restored_state, Some((6, 2.5)));
         assert_eq!(target.save_state_block_reason(), None);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_cold_restores_unprocessed_active_avm2_net_stream() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "f".repeat(64);
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let mut activation = Avm2Activation::from_nothing(context);
+            let package = activation
+                .strings()
+                .intern_static(ruffle_wstr::WStr::from_units(b"flash.net"));
+            let class_name = activation
+                .strings()
+                .intern_static(ruffle_wstr::WStr::from_units(b"NetStream"));
+            let namespace = crate::avm2::Namespace::package(
+                package,
+                crate::avm2::api_version::ApiVersion::VM_INTERNAL,
+                activation.strings(),
+            );
+            let domain = activation.context.avm2.playerglobals_domain();
+            let class = domain
+                .get_defined_value(
+                    &mut activation,
+                    crate::avm2::QName::new(namespace, class_name),
+                )
+                .unwrap()
+                .as_object()
+                .and_then(crate::avm2::Object::as_class_object)
+                .expect("playerglobal NetStream class");
+            let object =
+                crate::avm2::object::NetStreamObject::from_snapshot_shell(activation.gc(), class);
+            let net_stream = object.netstream();
+            net_stream.set_buffer_time(1.75);
+            let mut bytes = vec![0x46, 0x4c, 0x56, 4, 5, 6, 7];
+            net_stream.load_buffer(activation.context, &mut bytes);
+            assert_eq!(net_stream.bytes_loaded(), 7);
+            crate::streams::StreamManager::activate(activation.context, net_stream);
+            let root = activation.context.stage.root_clip().expect("root clip");
+            let video =
+                crate::display_object::Video::new(activation.gc(), root.movie(), 192, 108, None);
+            let video_object = crate::avm2::object::StageObject::for_display_object(
+                activation.gc(),
+                video.into(),
+                activation.context.avm2.classes().video,
+            );
+            video.restore_avm2_stage_object(video_object, activation.gc());
+            video.attach_netstream(activation.context, net_stream);
+            video.set_depth(1001);
+            video.set_name(
+                activation.gc(),
+                AvmString::new_utf8(activation.gc(), "predecodeVideo"),
+            );
+            video.set_parent(activation.context, Some(root.into()));
+            root.as_movie_clip()
+                .expect("root is a MovieClip")
+                .replace_at_depth(activation.context, video.into(), 1001);
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(archive.active_net_stream_roots.len(), 1);
+        assert_eq!(source.save_state_block_reason(), None);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.set_is_playing(true);
+        target.run_frame();
+        target.set_is_playing(false);
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        let restored_state = target.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip()?;
+            root.as_movie_clip()?
+                .iter_render_list()
+                .find_map(|display| {
+                    let video = display.as_video()?;
+                    let (width, height, stream) = video.snapshot_archive_state()?;
+                    let stream = stream?;
+                    Some((width, height, stream.bytes_loaded(), stream.buffer_time()))
+                })
+        });
+        assert_eq!(restored_state, Some((192, 108, 7, 1.75)));
+        assert_eq!(target.save_state_block_reason(), None);
+        let restored_archive = target.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert_eq!(restored_archive.active_net_stream_roots.len(), 1);
     }
 
     #[test]

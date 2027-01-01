@@ -80,7 +80,7 @@ implicit archive export for remotely hosted SWFs. Do not wire the core archive
 methods into the Web Player; future web support would require a separate product
 decision and must remain disabled by default.
 
-Core's current full-runtime archive is schema version 58, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
+Core's current full-runtime archive is schema version 60, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
 cursor, and wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with typed node
 records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
 Production codecs cover AVM1 `MovieClipReference`, values, plain script objects/Array markers, `SuperObject` (`this`
@@ -116,10 +116,21 @@ native wrappers, and most AVM2 runtime roots remain unsupported.
 `Player` exposes scoped AVM1 object-subgraph APIs and partial `snapshot_avm1_runtime_archive`/`restore_avm1_runtime_archive` APIs. Archives carry AVM1 stack/register/constant-pool values, interpreter scalar flags, and added/modified/deleted bindings in both AVM1 global environments. The active clip list is recorded as child-index paths with a manifest of character, depth, name/visibility, matrix, MovieClip playhead, and AVM1 pending-removal state. The new `pending_removal` node field defaults to false when loading older schema-v3 archives. Restore reconstructs missing library-backed display children after SWF preloading, removes live children absent from the saved tree, reapplies name/visibility/matrix, render order and MovieClip timeline cursors, restores pending negative-depth removals, and restores MovieClip, Button, and EditText wrapper own properties (including supported object/array edges). Some occupied-depth and lifecycle mismatches remain unsupported. Bytecode-backed AVM1 functions and captured scopes are archived; built-in callable code is rebound through global/prototype data and accessor aliases while mutable own properties are restored from the archive. Runtime-created function wrappers whose native code is present in the target alias graph are rebound through that canonical node. Other native AVM1 wrappers, unmatched native executables, and AVM2/runtime roots remain unsupported.
 
 The headless worker now supports `stateSlot`, `saveState`, `restore`, and `--stateFile` through the combined runtime archive. Replies remain `partial:true` while unsupported roots remain. Save is two-phase: pause only for graph capture, restore playback state, then encode JSON and write outside the GC snapshot operation. Startup preloads definitions and restores before executing a frame. The archive can allocate missing display objects, restore supported wrappers and loaded application Script globals without rerunning initializers, reapply saved render order and AVM1 pending-removal flags, and restore timer deadlines plus supported callback/argument graph state. Native executables without aliases, unsupported AVM2 globals, detached clip objects, and other Player roots remain unsupported. The worker also exposes debug-only `callFunction`, `cloneNativeCallable`, `removeDisplayChild`, `swapDisplayChildren`, `getDisplayChildren`, `setOwnProperty`, and `getOwnProperty` commands for cold-restore probes. `tests/ruffle_state_subprocess_tests.py` exercises MovieClip, Button, and nested EditText values, a captured root scope, a distinct runtime-created FunctionObject using Math.sin's native executable, child removal and occupied-depth replacement, reordered duplicate-character siblings, a delayed unload that retires at the next frame, and a SWF v5 Object→Array→Object cycle with prototype and definition-scope edges. The v5 probe also pins its non-closure call semantics. This is still a no-frame restore for a supported subset, not a complete full-runtime checkpoint. Combined Player APIs now cold-test AVM1+AVM2 archive restoration and the worker uses them; unsupported globals, non-timer queue/event roots, and portable detached clips remain next. Route files retain the SWF hash, route frame cursor, both playheads, requested route-time cursor, and the state-changing `frame`/`tick`/`input` command prefix. Loading reconstructs the headless player by replaying that prefix; this avoids hand-replaying the route but is not an instant in-memory snapshot. `wallClockMs` is requested route time, not host elapsed time or an exact AVM1 `GetTimer` snapshot.
-Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects, preserving
-their dimensions, identity, dynamic properties, and slots. Embedded SWF video
-streams, NetStream-backed videos, and decoded/attached stream state remain
-fail-closed. Active timeline audio streams and decoded/attached StreamManager NetStreams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host ExternalInterface callbacks/providers fail closed. AVM1 NetStream source buffers can be saved before decoder consumption. AVM1 LocalConnection listener roots and connection-name handles are cold-restored when no messages are queued. Desktop disables Save State while unsupported active runtime roots are present; completed one-off URL requests, URL buttons, and external child SWFs do not leave a permanent save block. Schema 43 preserves weak AVM2 OrphanManager MovieClip/LoaderDisplay roots. Schema 44 preserves AudioManager global transform/buffer configuration and DisplayObject sound transforms, scale9Grid/scrollRect twip bounds, and the script-transformed flag. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
+Schema 27 adds AVM2 `flash.media.Video` StageObjects, preserving dimensions,
+identity, dynamic properties, and slots. Schema 60 also preserves stage-attached
+AVM2 Video wrappers and their pre-decode AVM2 NetStream identity. Embedded SWF
+video streams, parsed FLV and decoder-consumed media state remain fail-closed.
+Active timeline audio streams and decoded/attached StreamManager NetStreams,
+queued or AVM2 LocalConnections, active NetConnections, sockets, and host
+ExternalInterface callbacks/providers fail closed. AVM1/AVM2 NetStream source
+buffers can be saved before decoder consumption. AVM1 LocalConnection listener
+roots and connection-name handles are cold-restored when no messages are
+queued. Desktop disables Save State while unsupported active runtime roots are
+present; completed one-off URL requests, URL buttons, and external child SWFs
+do not leave a permanent save block. Schema 43 preserves weak AVM2
+OrphanManager MovieClip/LoaderDisplay roots. Schema 44 preserves AudioManager
+global transform/buffer configuration and DisplayObject sound transforms,
+scale9Grid/scrollRect twip bounds, and the script-transformed flag. Schema 28 adds built-in AVM2 `SimpleButton` StageObjects, preserving
 current state, tracking/flags, all four state-child references, and child
 display transforms. Schema 45 adds ABC-backed custom subclasses with class
 identity and a strong class-object graph edge. Schema 46 captures registered non-stream event-sound assets, decoder position,
@@ -159,6 +170,13 @@ including server-backed games, intentionally remain blocked.
 Schema 58 preserves active AVM1 NetStream source bytes, expected length,
 bufferTime, and manager membership before decoder consumption. Parsed FLV,
 video/audio decoder, and attached-video states remain fail-closed.
+Schema 59 extends that pre-decode source-buffer checkpoint to AVM2 NetStream
+objects, preserving their class, script properties/slots, default client
+identity, and active manager membership as well as the shared source bytes.
+Schema 60 links stage-attached AVM2 Video objects through the AVM1 display-tree
+manifest, preserving the Video wrapper and its identity-shared pre-decode
+NetStream on cold restore. Parsed FLV and consumed audio/video decoder state
+remain fail-closed.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear

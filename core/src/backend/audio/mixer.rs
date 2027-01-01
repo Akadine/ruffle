@@ -1147,14 +1147,17 @@ macro_rules! impl_audio_mixer_backend {
         }
 
         #[inline]
-        fn snapshot_sound_asset(&self, sound: SoundHandle) -> Option<SoundAssetSnapshot> {
+        fn snapshot_sound_asset(
+            &self,
+            sound: SoundHandle,
+        ) -> Option<$crate::backend::audio::SoundAssetSnapshot> {
             self.$mixer.snapshot_sound_asset(sound)
         }
 
         #[inline]
         fn restore_sound_asset(
             &mut self,
-            asset: &SoundAssetSnapshot,
+            asset: &$crate::backend::audio::SoundAssetSnapshot,
         ) -> Result<Option<SoundHandle>, RegisterError> {
             self.$mixer.restore_sound_asset(asset).map(Some)
         }

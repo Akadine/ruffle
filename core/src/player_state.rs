@@ -412,7 +412,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 58;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 60;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1735,6 +1735,7 @@ impl PlayerStateArchive {
                     | 55
                     | 56
                     | 57
+                    | 58
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -2081,7 +2082,7 @@ impl PlayerStateArchive {
             return Err(PlayerStateArchiveError::InvalidArchive);
         }
         if self.avm1_runtime.as_ref().is_some_and(|runtime| {
-            !runtime.validate_root_node_types(&node_types)
+            !runtime.validate_root_node_types(&node_types, &self.root_nodes)
                 || !runtime.validate_display_path_dependencies()
         }) {
             return Err(PlayerStateArchiveError::InvalidSwfMovieData);
@@ -2118,11 +2119,17 @@ impl PlayerStateArchive {
                     .iter()
                     .find(|node| node.id == *root)
                     .is_none_or(|node| {
-                        node.payload["native"].as_str() != Some("net_stream")
-                            || crate::streams::NetStreamArchiveState::from_json_value(
-                                &node.payload["native_value"],
-                            )
-                            .is_none()
+                        let state = if node.payload["native"].as_str() == Some("net_stream") {
+                            &node.payload["native_value"]
+                        } else if node.type_tag
+                            == crate::avm2::player_state::NET_STREAM_OBJECT_TYPE_TAG
+                            && node.payload["kind"] == "net_stream"
+                        {
+                            &node.payload["stream_state"]
+                        } else {
+                            return true;
+                        };
+                        crate::streams::NetStreamArchiveState::from_json_value(state).is_none()
                     })
         }) {
             return Err(PlayerStateArchiveError::InvalidArchive);
@@ -2706,7 +2713,12 @@ pub fn restore_player_state_graph<'gc>(
         let codec = codec_by_tag
             .get(record.type_tag.as_str())
             .ok_or(PlayerStateRestoreError::UnknownNodeType)?;
-        codec.restore_edges(mc, graph.get_erased(record.id)?, record, &graph)?;
+        codec
+            .restore_edges(mc, graph.get_erased(record.id)?, record, &graph)
+            .map_err(|error| {
+                eprintln!("restore edges failed for {}: {error:?}", record.type_tag);
+                error
+            })?;
     }
     Ok(graph)
 }

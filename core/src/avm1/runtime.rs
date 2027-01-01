@@ -409,6 +409,10 @@ pub(crate) struct DisplayTreeNodeSnapshot {
     depth: String,
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) avm1_object: Option<NodeId>,
+    /// Graph node for a cross-VM Video display object with no SWF character
+    /// definition to instantiate during cold restore.
+    #[cfg_attr(feature = "serde", serde(default))]
+    avm2_stage_object: Option<NodeId>,
     /// AVM1 delayed removal is still present in the render list for one frame.
     #[cfg_attr(feature = "serde", serde(default))]
     pending_removal: bool,
@@ -855,6 +859,7 @@ fn snapshot_display_tree_impl<'gc>(
             character_id: format!("{:?}", display_object.id()),
             depth: format!("{:?}", display_object.depth()),
             avm1_object,
+            avm2_stage_object: None,
             pending_removal: display_object.avm1_pending_removal(),
             name: display_object
                 .name()
@@ -1044,10 +1049,6 @@ fn restore_display_tree<'gc>(
             tracing::warn!(path = ?saved.path, "state display-tree parent is not a container");
             PlayerStateRestoreError::UnsupportedRuntimeNode
         })?;
-        let character_id = saved
-            .character_id
-            .parse::<CharacterId>()
-            .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
         let depth = saved
             .depth
             .parse::<i32>()
@@ -1057,33 +1058,50 @@ fn restore_display_tree<'gc>(
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode);
         }
         let movie = parent.movie();
-        let child = if character_id == 0
-            && let Some(edit_text) = &saved.edit_text
-        {
-            DisplayObject::from(EditText::new(
-                context,
-                movie,
-                0.0,
-                0.0,
-                f64::from_bits(edit_text.width_bits),
-                f64::from_bits(edit_text.height_bits),
-            ))
+        let child = if let Some(node_id) = saved.avm2_stage_object {
+            let stage_object = crate::avm2::player_state::restore_object_root(graph, node_id)?
+                .as_stage_object()
+                .ok_or(PlayerStateRestoreError::NodeTypeMismatch)?;
+            let display_object = stage_object.display_object();
+            if display_object.as_video().is_none() {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            }
+            display_object
         } else {
-            context
-                .library
-                .library_for_movie_mut(movie)
-                .instantiate_by_id(character_id, context.gc_context)
-                .ok_or_else(|| {
-                    tracing::warn!(
-                        path = ?saved.path,
-                        character_id,
-                        "state display-tree character is unavailable in the movie library"
-                    );
-                    PlayerStateRestoreError::UnsupportedRuntimeNode
-                })?
+            let character_id = saved
+                .character_id
+                .parse::<CharacterId>()
+                .map_err(|_| PlayerStateRestoreError::InvalidNodeData)?;
+            if character_id == 0
+                && let Some(edit_text) = &saved.edit_text
+            {
+                DisplayObject::from(EditText::new(
+                    context,
+                    movie,
+                    0.0,
+                    0.0,
+                    f64::from_bits(edit_text.width_bits),
+                    f64::from_bits(edit_text.height_bits),
+                ))
+            } else {
+                context
+                    .library
+                    .library_for_movie_mut(movie)
+                    .instantiate_by_id(character_id, context.gc_context)
+                    .ok_or_else(|| {
+                        tracing::warn!(
+                            path = ?saved.path,
+                            character_id,
+                            "state display-tree character is unavailable in the movie library"
+                        );
+                        PlayerStateRestoreError::UnsupportedRuntimeNode
+                    })?
+            }
         };
         parent_container.replace_at_depth(context, child, depth);
-        child.post_instantiation(context, None, Instantiator::Movie, false);
+        if saved.avm2_stage_object.is_none() {
+            child.post_instantiation(context, None, Instantiator::Movie, false);
+        }
         resolved.insert(saved.path.clone(), child);
         // Instantiating a timeline container (notably a Button) can immediately
         // materialize its own authored children. Match those against the saved
@@ -1486,6 +1504,13 @@ pub struct Avm1RuntimeSnapshot {
 }
 
 impl Avm1RuntimeSnapshot {
+    /// Bind AVM2 display nodes captured alongside this runtime.
+    pub(crate) fn bind_avm2_stage_objects(&mut self, nodes: &HashMap<String, NodeId>) {
+        for display in &mut self.display_tree {
+            display.avm2_stage_object = nodes.get(&display.character_id).copied();
+        }
+    }
+
     /// Include native aliases discovered by an additional caller-owned root
     /// after the ordinary Player roots have been captured.
     pub(crate) fn refresh_native_callable_aliases(
@@ -1638,9 +1663,13 @@ impl Avm1RuntimeSnapshot {
             )
     }
 
-    /// Ensure every archived AVM1 runtime root resolves to an AVM1-owned node
-    /// shell. Missing IDs are left to the archive's dangling-edge validation.
-    pub(crate) fn validate_root_node_types(&self, node_types: &HashMap<NodeId, &str>) -> bool {
+    /// Ensure AVM1 runtime roots use AVM1-owned shells and linked Video nodes
+    /// are rooted as AVM2 StageObjects. Missing IDs are rejected by archive validation.
+    pub(crate) fn validate_root_node_types(
+        &self,
+        node_types: &HashMap<NodeId, &str>,
+        graph_roots: &[NodeId],
+    ) -> bool {
         self.root_node_ids().all(|id| {
             node_types
                 .get(&id)
@@ -1669,7 +1698,11 @@ impl Avm1RuntimeSnapshot {
                         .flat_map(|root| root.display_tree.iter()),
                 )
                 .all(|node| {
-                    node.edit_text.as_ref().is_none_or(|_| {
+                    node.avm2_stage_object.is_none_or(|id| {
+                        graph_roots.contains(&id)
+                            && node_types.get(&id).copied()
+                                == Some("ruffle.avm2.character_stage_object.v1")
+                    }) && node.edit_text.as_ref().is_none_or(|_| {
                         node.avm1_object.is_some_and(|id| {
                             node_types.get(&id).copied()
                                 == Some(crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG)
@@ -4187,6 +4220,7 @@ mod player_state_snapshot_tests {
                 character_id: "0".to_owned(),
                 depth: "0".to_owned(),
                 avm1_object: None,
+                avm2_stage_object: None,
                 pending_removal: false,
                 name: None,
                 visible: true,

@@ -125,12 +125,10 @@ impl<'gc> StreamManager<'gc> {
         !self.active_streams.is_empty()
     }
 
-    /// Return AVM1 wrapper roots only when every active stream has a portable,
-    /// not-yet-decoded source buffer. Decoder state remains fail-closed.
-    pub(crate) fn avm1_archive_roots(&self) -> Option<Vec<Avm1Object<'gc>>> {
+    pub(crate) fn archive_roots(&self) -> Option<Vec<NetStreamArchiveRoot<'gc>>> {
         self.active_streams
             .iter()
-            .map(|stream| stream.cold_archive_object())
+            .map(|stream| stream.cold_archive_root())
             .collect()
     }
 
@@ -173,6 +171,12 @@ enum NetStreamKind<'gc> {
 #[derive(Clone, Debug, Collect, Copy)]
 #[collect(no_drop)]
 pub struct NetStream<'gc>(Gc<'gc, NetStreamData<'gc>>);
+
+#[derive(Clone, Copy)]
+pub(crate) enum NetStreamArchiveRoot<'gc> {
+    Avm1(Avm1Object<'gc>),
+    Avm2(NetStreamObject<'gc>),
+}
 
 impl PartialEq for NetStream<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -369,7 +373,10 @@ impl<'gc> NetStream<'gc> {
             || self.0.url.borrow().is_some()
             || self.0.attached_to.get().is_some()
             || self.0.playing.get()
-            || self.0.avm2_client.get().is_some()
+            || self.0.avm2_client.get().is_some_and(|client| {
+                !matches!(self.0.avm_object.get(), Some(NetStreamKind::Avm2(object))
+                    if Avm2Object::ptr_eq(client, object.into()))
+            })
         {
             return None;
         }
@@ -404,11 +411,14 @@ impl<'gc> NetStream<'gc> {
             .set(f64::from_bits(state.buffer_time_bits));
     }
 
-    fn cold_archive_object(self) -> Option<Avm1Object<'gc>> {
+    pub(crate) fn cold_archive_root(self) -> Option<NetStreamArchiveRoot<'gc>> {
         self.cold_archive_state()?;
         match self.0.avm_object.get()? {
             NetStreamKind::Avm1(object) if matches!(object.native(), crate::avm1::NativeObject::NetStream(stream) if stream == self) => {
-                Some(object)
+                Some(NetStreamArchiveRoot::Avm1(object))
+            }
+            NetStreamKind::Avm2(object) if object.netstream() == self => {
+                Some(NetStreamArchiveRoot::Avm2(object))
             }
             _ => None,
         }

@@ -45,6 +45,24 @@ impl<'gc> NetStreamObject<'gc> {
     pub fn netstream(self) -> NetStream<'gc> {
         self.0.ns
     }
+
+    pub(crate) fn from_snapshot_shell(
+        gc_context: &gc_arena::Mutation<'gc>,
+        class: ClassObject<'gc>,
+    ) -> Self {
+        let base = ScriptObjectData::new(class);
+        let netstream = NetStream::new_avm2(gc_context);
+        let object = Self(Gc::new(
+            gc_context,
+            NetStreamObjectData {
+                base,
+                ns: netstream,
+            },
+        ));
+        netstream.set_avm2_object(gc_context, object);
+        netstream.set_client(gc_context, object.into());
+        object
+    }
 }
 
 impl<'gc> TObject<'gc> for NetStreamObject<'gc> {

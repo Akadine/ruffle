@@ -15,9 +15,9 @@ use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, ClassObjectData, ContentElementObject, DateObject,
     DictionaryObject, DispatchObject, DispatchObjectData, ElementData, ElementFormatObject,
     FontDescriptionObject, FunctionObject, FunctionObjectData, LoaderInfoObject, LoaderStream,
-    NamespaceObject, Object, RegExpObject, ScriptObject, ScriptObjectData, ScriptObjectWrapper,
-    SharedObjectObject, SoundChannelObject, SoundObject, StageObject, StyleSheetObject, TObject,
-    TabStopObject, TextBlockObject, VectorObject,
+    NamespaceObject, NetStreamObject, Object, RegExpObject, ScriptObject, ScriptObjectData,
+    ScriptObjectWrapper, SharedObjectObject, SoundChannelObject, SoundObject, StageObject,
+    StyleSheetObject, TObject, TabStopObject, TextBlockObject, VectorObject,
 };
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::Script;
@@ -54,6 +54,7 @@ const SCRIPT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.script_object.v1";
 pub(crate) const SHARED_OBJECT_OBJECT_TYPE_TAG: &str = "ruffle.avm2.shared_object.v1";
 pub(crate) const SOUND_CHANNEL_OBJECT_TYPE_TAG: &str = "ruffle.avm2.sound_channel_object.v1";
 pub(crate) const SOUND_OBJECT_TYPE_TAG: &str = "ruffle.avm2.sound_object.v1";
+pub(crate) const NET_STREAM_OBJECT_TYPE_TAG: &str = "ruffle.avm2.net_stream_object.v1";
 
 pub(crate) fn resolve_sound_object_class<'gc>(
     context: &mut UpdateContext<'gc>,
@@ -1782,6 +1783,10 @@ impl<'gc> Avm2ObjectNodeCodec<'gc> {
                 // SAFETY: the Sound tag is allocated by its node codec.
                 SoundObject(unsafe { Gc::cast(graph.get_erased(id)?) }),
             )),
+            Some(NET_STREAM_OBJECT_TYPE_TAG) => Ok(Object::NetStreamObject(
+                // SAFETY: this tag is allocated by NetStreamObjectNodeCodec.
+                NetStreamObject(unsafe { Gc::cast(graph.get_erased(id)?) }),
+            )),
             Some(SCRIPT_OBJECT_TYPE_TAG) => {
                 // SAFETY: the graph tag identifies a ScriptObjectData allocation.
                 let object =
@@ -2043,10 +2048,17 @@ pub(crate) fn validate_bitmap_runtime_state(value: &serde_json::Value) -> bool {
 }
 
 pub(crate) fn validate_video_runtime_state(value: &serde_json::Value) -> bool {
-    value["width"]
-        .as_i64()
-        .and_then(|width| i32::try_from(width).ok())
-        .is_some_and(|width| width > 0)
+    let stream_node_is_valid = value["net_stream_node"].is_null()
+        || value["net_stream_node"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(NodeId::from_u32)
+            .is_some();
+    stream_node_is_valid
+        && value["width"]
+            .as_i64()
+            .and_then(|width| i32::try_from(width).ok())
+            .is_some_and(|width| width > 0)
         && value["height"]
             .as_i64()
             .and_then(|height| i32::try_from(height).ok())
@@ -2812,6 +2824,105 @@ impl<'gc> PlayerStateNodeCodec<'gc> for SoundObjectNodeCodec<'gc> {
         if expected_refs != record.strong_refs {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
+        Ok(())
+    }
+}
+
+struct NetStreamObjectNodeCodec<'gc> {
+    classes: HashMap<ClassSnapshotKey, ClassObject<'gc>>,
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for NetStreamObjectNodeCodec<'gc> {
+    fn type_tag(&self) -> &'static str {
+        NET_STREAM_OBJECT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["kind"] != "net_stream"
+            || !payload["properties"].is_array()
+            || !payload["slots"].is_array()
+            || !(payload["base_prototype"].is_null()
+                || payload["base_prototype"].as_u64().is_some())
+            || payload["base_prototype_is_default"].as_bool().is_none()
+            || (payload["base_prototype_is_default"] == true
+                && !payload["base_prototype"].is_null())
+            || crate::streams::NetStreamArchiveState::from_json_value(&payload["stream_state"])
+                .is_none()
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let class_key = class_key_from_json(&payload["class"])?;
+        let class = self
+            .classes
+            .get(&class_key)
+            .copied()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        Ok(Gc::erase(NetStreamObject::from_snapshot_shell(mc, class).0))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        // SAFETY: this codec allocates NetStreamObjectData for this tag.
+        let net_stream = unsafe { NetStreamObject(Gc::cast(shell)) };
+        let base = net_stream.gc_base();
+        let mut expected_refs = Vec::new();
+        restore_script_properties(
+            mc,
+            base,
+            &record.payload["properties"],
+            graph,
+            &mut expected_refs,
+        )?;
+        let wrapper = ScriptObjectWrapper(base);
+        if record.payload["base_prototype_is_default"].as_bool() == Some(false) {
+            let proto = if record.payload["base_prototype"].is_null() {
+                None
+            } else {
+                let id = record.payload["base_prototype"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                expected_refs.push(id);
+                Some(Avm2ObjectNodeCodec::object_from_graph(graph, id)?)
+            };
+            wrapper.set_proto_option(mc, proto);
+        }
+        let slots = record.payload["slots"]
+            .as_array()
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        if slots.len() != wrapper.vtable().slot_count() {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            let value = Avm2ValueSnapshot::from_json_value(slot)?;
+            if let Avm2ValueSnapshot::Object(id) = value {
+                expected_refs.push(id);
+            }
+            wrapper.set_slot(
+                index,
+                value.restore(mc, |id| Avm2ObjectNodeCodec::object_from_graph(graph, id))?,
+                mc,
+            );
+        }
+        if expected_refs != record.strong_refs {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let stream_state =
+            crate::streams::NetStreamArchiveState::from_json_value(&record.payload["stream_state"])
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        net_stream
+            .netstream()
+            .restore_cold_archive_state(mc, stream_state);
         Ok(())
     }
 }
@@ -3814,17 +3925,18 @@ fn snapshot_character_stage_object<'gc>(
             CharacterStageKind::Video,
             0,
             context.avm2.classes().video,
-            video.snapshot_unconnected_state().is_some(),
+            video.snapshot_archive_state().is_some(),
         ),
         _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
     };
     if (character_id == 0 && kind != CharacterStageKind::Video) || !is_supported_character {
         return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
     }
+    let mut video_net_stream_node = None;
     let (edit_text_state, bitmap_state, edit_text_style_sheet, video_state) = match display {
         DisplayObject::Video(video) => {
-            let (width, height) = video
-                .snapshot_unconnected_state()
+            let (width, height, stream) = video
+                .snapshot_archive_state()
                 .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
             if width <= 0
                 || height <= 0
@@ -3836,11 +3948,27 @@ fn snapshot_character_stage_object<'gc>(
             {
                 return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
             }
+            if let Some(stream) = stream {
+                let Some(crate::streams::NetStreamArchiveRoot::Avm2(stream_object)) =
+                    stream.cold_archive_root()
+                else {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                };
+                video_net_stream_node = Some(snapshot_object_root(
+                    Object::NetStreamObject(stream_object),
+                    context,
+                    graph,
+                )?);
+            }
             (
                 serde_json::Value::Null,
                 serde_json::Value::Null,
                 None,
-                serde_json::json!({"width":width,"height":height}),
+                serde_json::json!({
+                    "width":width,
+                    "height":height,
+                    "net_stream_node":video_net_stream_node.map(NodeId::get),
+                }),
             )
         }
         display => {
@@ -3933,7 +4061,7 @@ fn snapshot_character_stage_object<'gc>(
         return Ok(id);
     }
 
-    let mut strong_refs = Vec::new();
+    let mut strong_refs = video_net_stream_node.into_iter().collect::<Vec<_>>();
     let is_builtin_class = instance_class == builtin_class.inner_class_definition();
     let class_descriptor = if is_builtin_class {
         serde_json::json!({"kind":"builtin"})
@@ -4045,13 +4173,26 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
         let DisplayObject::Video(video) = stage_object.display_object() else {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         };
-        let (width, height) = video
-            .snapshot_unconnected_state()
+        let (width, height, _) = video
+            .snapshot_archive_state()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
         if payload["video_state"]["width"].as_i64() != Some(width as i64)
             || payload["video_state"]["height"].as_i64() != Some(height as i64)
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        if !payload["video_state"]["net_stream_node"].is_null() {
+            let node_id = payload["video_state"]["net_stream_node"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            let Object::NetStreamObject(net_stream) =
+                Avm2ObjectNodeCodec::object_from_graph(graph, node_id)?
+            else {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            };
+            video.attach_netstream(context, net_stream.netstream());
         }
         return Ok(());
     }
@@ -5258,6 +5399,22 @@ impl<'gc> PlayerStateNodeCodec<'gc> for CharacterStageObjectNodeCodec<'gc> {
             CharacterStageKind::Video => self.video_class,
         };
         let mut expected_refs = Vec::new();
+        if kind == CharacterStageKind::Video
+            && !record.payload["video_state"]["net_stream_node"].is_null()
+        {
+            let node_id = record.payload["video_state"]["net_stream_node"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .and_then(NodeId::from_u32)
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            if !matches!(
+                Avm2ObjectNodeCodec::object_from_graph(graph, node_id)?,
+                Object::NetStreamObject(_)
+            ) {
+                return Err(PlayerStateRestoreError::NodeTypeMismatch);
+            }
+            expected_refs.push(node_id);
+        }
         let class = match record.payload["class"]["kind"].as_str() {
             Some("builtin") => builtin_class,
             Some("abc") => {
@@ -9048,6 +9205,22 @@ pub(crate) fn player_state_node_codecs<'gc>(
         }
         codecs.push(Box::new(SoundObjectNodeCodec { classes }));
     }
+    if archive
+        .nodes
+        .iter()
+        .any(|node| node.type_tag == NET_STREAM_OBJECT_TYPE_TAG)
+    {
+        let mut classes = HashMap::new();
+        for node in archive
+            .nodes
+            .iter()
+            .filter(|node| node.type_tag == NET_STREAM_OBJECT_TYPE_TAG)
+        {
+            let class_key = class_key_from_json(&node.payload["class"])?;
+            classes.insert(class_key, resolve_class_snapshot_key(context, class_key)?);
+        }
+        codecs.push(Box::new(NetStreamObjectNodeCodec { classes }));
+    }
     Ok(codecs)
 }
 
@@ -9247,12 +9420,109 @@ fn snapshot_sound_object<'gc>(
     Ok(id)
 }
 
+fn snapshot_net_stream_object<'gc>(
+    net_stream: NetStreamObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let stream_state = net_stream
+        .netstream()
+        .cold_archive_state()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let class = net_stream
+        .instance_class()
+        .class_object()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let class_definition = class.inner_class_definition();
+    let class_index = class_definition
+        .abc_class_index()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let unit = class_definition
+        .translation_unit()
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let unit_id = context
+        .avm2
+        .translation_unit_id(context.gc_context, unit)
+        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    let base = net_stream.gc_base();
+    let wrapper = ScriptObjectWrapper(base);
+    let (id, is_new) = graph.begin_node(net_stream.0, NET_STREAM_OBJECT_TYPE_TAG)?;
+    if !is_new {
+        return Ok(id);
+    }
+
+    let mut strong_refs = Vec::new();
+    let mut properties = Vec::new();
+    for (key, property) in wrapper.values().iter() {
+        let key = match key {
+            DynamicKey::String(name) => {
+                let name = SnapshotString::from_wstr(name.as_wstr());
+                serde_json::json!({"kind":"string", "wide":name.wide, "units":name.units})
+            }
+            DynamicKey::Uint(value) => serde_json::json!({"kind":"uint", "value":value}),
+            DynamicKey::Object(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let value = Avm2ValueSnapshot::capture(property.value, |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        properties.push(serde_json::json!({
+            "key":key,
+            "value":value.to_json_value(),
+            "enumerable":property.enumerable,
+        }));
+    }
+    let default_prototype = class.prototype();
+    let proto = wrapper.proto();
+    let proto_is_default = proto.is_some_and(|value| Object::ptr_eq(value, default_prototype));
+    let proto_node = if proto_is_default {
+        None
+    } else if let Some(proto) = proto {
+        let node = snapshot_object_root(proto, context, graph)?;
+        strong_refs.push(node);
+        Some(node)
+    } else {
+        None
+    };
+    let mut slots = Vec::new();
+    for index in 0..wrapper.vtable().slot_count() {
+        let value = Avm2ValueSnapshot::capture(wrapper.get_slot(index), |child| {
+            snapshot_object_root(child, context, graph)
+        })?;
+        if let Avm2ValueSnapshot::Object(child) = value {
+            strong_refs.push(child);
+        }
+        slots.push(value.to_json_value());
+    }
+
+    graph.complete_node(
+        id,
+        serde_json::json!({
+            "kind":"net_stream",
+            "class":{"unit_id":unit_id,"class_index":class_index},
+            "stream_state":stream_state.to_json_value(),
+            "properties":properties,
+            "slots":slots,
+            "base_prototype_is_default":proto_is_default,
+            "base_prototype":proto_node.map(|node| node.get()),
+        }),
+        strong_refs,
+        Vec::new(),
+    )?;
+    Ok(id)
+}
+
 /// Snapshot a supported AVM2 object root into an existing typed graph.
 pub(crate) fn snapshot_object_root<'gc>(
     object: Object<'gc>,
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
 ) -> Result<NodeId, PlayerStateGraphError> {
+    if let Object::NetStreamObject(net_stream) = object {
+        return snapshot_net_stream_object(net_stream, context, graph);
+    }
     if let Object::SoundObject(sound) = object {
         return snapshot_sound_object(sound, context, graph);
     }

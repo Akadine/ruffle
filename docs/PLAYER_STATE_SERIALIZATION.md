@@ -1,12 +1,8 @@
 # Full-runtime PlayerStateArchive and checkpoint workflow
 
-The full-runtime `PlayerStateArchive` is schema 56. Cold restore bootstraps
-movie/domain/ABC metadata first, restores typed AVM1/AVM2 graph nodes without
-advancing a frame, then reconnects Loader roots, callbacks, and timer state.
-
-Schema 55 and earlier archives remain accepted; older MovieClip records default missing
-character/class/cursor fields, and schema 12 child records without `display_kind`
-are still read as LoaderDisplay.
+The full-runtime `PlayerStateArchive` performs cold restore by bootstrapping
+movie/domain/ABC metadata, restoring typed AVM1/AVM2 graph nodes without
+advancing a frame, then reconnecting Loader roots, callbacks, and timer state.
 
 ## Availability and privacy policy
 
@@ -22,74 +18,120 @@ rebuilding NativeSwfRunner. The shared fixture sweep may use its existing NSR
 Debug executable for comparison; rebuild NSR's `build/` Release targets only
 when NativeSwfRunner source or CMake configuration changes. Release binaries
 compile out debug scalars, so do not run fixture tests against that Release build.
-character/class/cursor fields, and schema 12 child records without `display_kind`
-are still read as LoaderDisplay.
-Schema 22 added TextBlock and ContentElement graph nodes.
-Schema 23 added two-phase edges for TextBlock.firstLine and TextLine.textBlock/previousLine/nextLine.
-Schema 24 added typed FontDescription and ElementFormat nodes, linked ContentElement formatting and TextBlock baseline fonts, and preserved generated TextLine fallback format spans.
-Schema 25 added typed TabStop nodes, supported TextBlock.tabStops vectors, and built-in SpaceJustifier/EastAsianJustifier state with TextBlock links.
-Schema 26 adds GraphicElement width/height and its optional DisplayObject reference, along with ContentElement AVM2 slot values.
-Schema 27 adds unconnected AVM2 `flash.media.Video` StageObjects with dimensions, display-object identity, dynamic properties, and slots.
-Embedded SWF video streams, NetStream-backed videos, and decoded/attached stream state remain fail-closed.
-Decoded/attached `StreamManager` NetStreams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host ExternalInterface callbacks/providers fail closed at capture; these roots are never silently dropped. Cold archives preserve AVM1 NetStream source buffers before decoder consumption and AVM1 LocalConnection listener roots/handles when no messages are queued. NetStream decoder/video/audio state remains fail-closed. Transaction rollback also checkpoints NetStream source/manager state and LocalConnection registrations, queued messages, and wrapper handles. Desktop disables Save State while unsupported active runtime roots are present. A completed one-off URL request, URL button, or external child SWF does not permanently disable saving. AudioManager global transform/buffer configuration and each DisplayObject's sound transform, scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.
-Schema 28 adds built-in AVM2 `SimpleButton` StageObjects with current state, tracking/enabled/cursor flags, four state-child identities, and child transforms. Schema 45 adds ABC-backed custom subclasses with TranslationUnit/class identity and a strong class-object graph edge. Unsupported subclasses and state-child node kinds remain fail-closed; supported state roots retain nested display graphs, including shape children inside MovieClips.
-Schema 29 records exact class counts per live TranslationUnit. Schema 30 adds canonical ABC SHA-256;
-all live units plus class, method, and script-global references are checked against existing units
-or predicted root-then-LoadBytes registration order. Domain/count/hash or table-index mismatches
-fail before mutation. Schema-29 count-only archives retain prior checks. Remaining target-dependent
-graph/bootstrap failures are not transactional. Schema 31 adds ContentElement event-mirror edges,
-EventDispatcher fixed slots, and ordered DispatchObject listener records with callback graph edges.
-Schema 32 adds lossless native payloads for boxed AVM1 Boolean, Number, and String objects. Schema
-33 adds raw AVM1 Date timestamps, including invalid/NaN bit patterns. Schema 34 adds all eight AVM1
-ColorTransform multiplier/offset bit patterns. Schema 35 records AVM1 Button Up/Over/Down state in
-display-tree snapshots. Schema 36 adds identity-preserving detached AVM1 Button/EditText roots,
-including display-tree descendants and runtime EditText dimensions, text/HTML mode, selection,
-scrolling, and supported flags. Schema 37 adds the default TextFormat plus lossless effective
-per-range TextFormat spans for AVM1 EditText; inline HTML images remain fail-closed. Schema 38
-captures held/toggled physical and mapped input keys, last key/character, and click history, and
-preflights target gamepad mappings before restoring. Schema 39 adds mouse hover/press targets,
-custom cursor registrations, the active custom/forced cursor, and drop-target reentrancy state;
-targets use stage-relative display paths and are resolved before mutation. Schema 40 adds active
-AVM1 DragObject target paths, last mouse position, lock-center mode, and constraints; missing
-targets are rejected before mutation. Detached drag targets remain fail-closed. Schema 41 captures
-the AVM1 SharedObject identity cache as ordered key-to-graph-root records and preserves the wrapper
-name plus its unflushed `data` graph; key/node mismatches are rejected before restore. Schema 42
-adds AVM2 SharedObject cache roots with the wrapper name, data object, dynamic properties,
-prototype, and slots; cyclic data-to-wrapper identity is cold-tested. Schema 43 records weak AVM2
-OrphanManager roots without promoting them to permanent strong roots; cold restoration re-registers
-LoaderDisplay/MovieClip orphan identities. Schema 44 captures AudioManager global settings and
-per-DisplayObject sound transforms, scale9Grid, scrollRect, and script-transformed state. Schema 46
-captures registered event-sound assets, decoder position, SoundInfo cursor, local transform, and
-optional stage-relative display identity for single-pass sounds. Schema 47 adds graph-backed active
-AVM2 SoundChannel wrappers, preserving dynamic properties, slots, prototype edges, and wrapper
-identity while reconnecting them to resumed event sounds. Schema 48 adds loaded AVM2 Sound objects
-with their source assets, ID3 graph identity, properties, slots, and prototype edges. Active event
-sounds preserve and reconnect the shared SoundHandle to their source Sound object, including
-SoundChannel wrapper restoration. Schema 49 adds empty AVM1 Sound wrapper target/position/duration
-state. Schema 50 reconnects active AVM1 Sound wrappers and all their restartable single-pass event
-instances to one restored source SoundHandle, preserving `Sound.stop()` behavior across multiple
-active instances. Schema 51 checkpoints registered AVM1 Sound source assets even when wrappers are
-inactive, preserving shared source identity across wrapper nodes. Schema 52
-captures active timeline streams with their stage-relative MovieClip owner,
-start frame, original SWF tag cursor, and decoder position. Restore recreates
-the decoder from the owning MovieClip's SWF data, advances it to the saved
-position, and reconnects the MovieClip's stream handle; unsupported audio
-backends fail closed. Schema 53 preserves an open context-menu model, owner and
-EditText paths, built-in actions, and graph-backed AVM1/AVM2 custom callbacks.
-Schema 54 adds graph-rooted detached drag targets for supported AVM1 wrappers
-and AVM2 display objects. Schema 55 also preserves detached-root transforms and
-visibility, which standalone AVM2 StageObject nodes do not otherwise carry.
-Schema 56 graph-roots detached mouse hover and button-press targets for AVM1 and
-AVM2 objects, preserving shared target identity and detached-root state.
-Archive validation checks detached AVM2 MovieClip child paths and detached
-AVM1 Button/EditText tree paths against saved records before bootstrap, so a
-stale target path is rejected before runtime mutation. Other failures discovered
-after graph reconstruction still need a transactional rollback boundary.
-Context-menu AVM1/AVM2 callback node families are also checked before graph
-reconstruction. The host popup is recreated by the Desktop UI; detached callback
-targets and unsupported callback graphs fail closed. AVM1 `loadSound()` external
-sources/streaming, timeline substreams, looped or enveloped sounds remain
-fail-closed.
+
+## Schema history
+
+Schema 12 archives without `display_kind` remain readable as LoaderDisplay
+children. Schema 16 archives retain the earlier single-format EditText payload;
+schema 17 adds default and per-range TextFormat state. Schema 18 adds static
+character-backed Bitmap state, and schema 19 adds SWF-defined EditText variable
+paths. Schema 20 adds AVM2 StyleSheet rules/slots and runtime-reassigned
+TextField variable paths. Schema 21 adds detached default-transform FTE TextLine
+state with uniform fallback formatting.
+
+Schema 22 adds TextBlock and ContentElement graph nodes. Schema 23 adds
+two-phase edges for TextBlock.firstLine and TextLine.textBlock/previousLine/
+nextLine. Schema 24 adds typed FontDescription and ElementFormat nodes, linked
+ContentElement formatting and TextBlock baseline fonts, and generated TextLine
+fallback format spans. Schema 25 adds typed TabStop nodes, supported
+TextBlock.tabStops vectors, and built-in SpaceJustifier/EastAsianJustifier state
+with TextBlock links. Schema 26 adds GraphicElement width/height and its
+optional DisplayObject reference, along with ContentElement AVM2 slot values.
+Schema 27 adds AVM2 `flash.media.Video` StageObjects with dimensions,
+display-object identity, dynamic properties, and slots. Schema 28 adds built-in
+AVM2 `SimpleButton` StageObjects with current state, tracking/enabled/cursor
+flags, four state-child identities, and child transforms.
+
+Schema 29 records exact class counts per live TranslationUnit. Schema 30 adds
+canonical ABC SHA-256; live units plus class, method, and script-global
+references are checked against existing units or predicted root-then-LoadBytes
+registration order. Domain/count/hash or table-index mismatches fail before
+mutation. Earlier count-only archives retain their prior checks. Schema 31 adds
+ContentElement event-mirror edges, EventDispatcher fixed slots, and ordered
+DispatchObject listener records with callback graph edges. Schema 32 adds
+lossless native payloads for boxed AVM1 Boolean, Number, and String objects.
+Schema 33 adds raw AVM1 Date timestamps, including invalid/NaN bit patterns.
+Schema 34 adds all eight AVM1 ColorTransform multiplier/offset bit patterns.
+Schema 35 records AVM1 Button Up/Over/Down state in display-tree snapshots.
+Schema 36 adds identity-preserving detached AVM1 Button/EditText roots,
+including descendants and runtime EditText dimensions, text/HTML mode,
+selection, scrolling, and supported flags. Schema 37 adds the default TextFormat
+and lossless effective per-range TextFormat spans for AVM1 EditText; inline
+HTML images remain fail-closed. Schema 38 captures held/toggled physical and
+mapped input keys, last key/character, and click history, and preflights target
+gamepad mappings before restore. Schema 39 adds mouse hover/press targets,
+custom cursor registrations, the active custom/forced cursor, and drop-target
+reentrancy state; targets use stage-relative paths resolved before mutation.
+Schema 40 adds active AVM1 DragObject target paths, last mouse position,
+lock-center mode, and constraints; missing targets are rejected before mutation.
+Detached drag targets remain fail-closed. Schema 41 captures the AVM1
+SharedObject identity cache as ordered key-to-graph-root records and preserves
+the wrapper name and unflushed `data` graph. Schema 42 adds AVM2 SharedObject
+cache roots with wrapper name, data object, dynamic properties, prototype, and
+slots; cyclic data-to-wrapper identity is cold-tested. Schema 43 records weak
+AVM2 OrphanManager roots without promoting them to permanent strong roots;
+cold restoration re-registers LoaderDisplay/MovieClip orphan identities.
+Schema 44 captures AudioManager global settings and per-DisplayObject sound
+transforms, scale9Grid, scrollRect, and script-transformed state. Schema 45 adds
+ABC-backed custom subclasses with TranslationUnit/class identity and a strong
+class-object graph edge. Unsupported subclasses and state-child node kinds
+remain fail-closed; supported state roots retain nested display graphs,
+including shape children inside MovieClips.
+
+Schema 46 captures registered event-sound assets, decoder position, SoundInfo
+cursor, local transform, and optional stage-relative display identity for
+single-pass sounds. Schema 47 adds graph-backed active AVM2 SoundChannel
+wrappers, preserving dynamic properties, slots, prototype edges, and identity
+while reconnecting them to resumed event sounds. Schema 48 adds loaded AVM2
+Sound objects with source assets, ID3 graph identity, properties, slots, and
+prototype edges. Active event sounds preserve and reconnect their shared
+SoundHandle to the source Sound object, including SoundChannel wrapper
+restoration. Schema 49 adds empty AVM1 Sound wrapper target/position/duration
+state. Schema 50 reconnects active AVM1 Sound wrappers and restartable
+single-pass event instances to one restored source SoundHandle, preserving
+`Sound.stop()` behavior across multiple active instances. Schema 51 checkpoints
+registered AVM1 Sound source assets even when wrappers are inactive, preserving
+shared source identity across wrapper nodes. Schema 52 captures active timeline
+streams with their stage-relative MovieClip owner, start frame, original SWF
+tag cursor, and decoder position. Restore recreates the decoder from the owner
+MovieClip's SWF data and reconnects the saved handle; unsupported audio backends
+fail closed. Schema 53 preserves an open context-menu model, owner and EditText
+paths, built-in actions, and graph-backed AVM1/AVM2 custom callbacks. Schema 54
+adds graph-rooted detached drag targets for supported AVM1 wrappers and AVM2
+display objects. Schema 55 preserves detached-root transforms and visibility,
+which standalone AVM2 StageObject nodes do not otherwise carry. Schema 56
+graph-roots detached mouse hover and button-press targets for AVM1 and AVM2
+objects, preserving shared target identity and detached-root state. Archive
+validation checks detached MovieClip and AVM1 Button/EditText paths before
+bootstrap; stale target paths are rejected before runtime mutation. Context-menu
+callback node families are checked before graph reconstruction. The host popup
+is recreated by Desktop UI; detached callback targets and unsupported callback
+graphs fail closed.
+
+Schema 57 records AVM1 LocalConnection listener roots and connection-name
+handles; queued messages and AVM2 registrations remain fail-closed. Schema 58
+preserves active AVM1 NetStream source bytes, expected length, bufferTime, and
+manager membership before decoder consumption. Schema 59 extends that pre-decode
+source-buffer checkpoint to AVM2 NetStream objects, preserving class, script
+properties/slots, default client identity, and active manager membership.
+Schema 60 adds structural AVM1 display-tree links to graph-backed AVM2 Video
+StageObjects, so attached Video instances can be recreated in a cold Player
+while preserving the AVM2 wrapper and pre-decode NetStream identity/manager
+state. Parsed FLV and consumed audio/video decoder state, embedded SWF video
+streams, and external/decoded media remain fail-closed.
+
+Decoded/consumed `StreamManager` NetStreams, active timeline audio streams,
+queued or AVM2 LocalConnections, active NetConnections, sockets, and host
+ExternalInterface callbacks/providers fail closed at capture; these roots are
+never silently dropped. AVM1/AVM2 NetStream source buffers can be saved before
+decoder consumption, and AVM1 LocalConnection listener roots/handles restore
+when no messages are queued. Transaction rollback also checkpoints NetStream
+source/manager state and LocalConnection registrations, queued messages, and
+wrapper handles. Desktop disables Save State while unsupported active runtime
+roots are present. Completed one-off URL requests, URL buttons, and external
+child SWFs do not permanently block saving. AudioManager global
+transform/buffer configuration and each DisplayObject's sound transform,
+scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.
 
 If a late restore error occurs after checkpointed event audio or timeline streams
 have started, the restore path stops those new instances and restores the target
@@ -158,13 +200,13 @@ A full `restore_runtime_archive` regression roots a live button through an appli
 Restore checks known target-library MovieClip, Graphic, MorphShape, Text, EditText, Bitmap, and SimpleButton character types before domain/bootstrap mutation.
 If the referenced movie is archived LoadBytes data, it verifies the character definition in that SWF snapshot first.
 Missing or wrong-type characters are rejected with the Player unchanged.
-For existing units, schema-30 class descriptors verify archived domain, count, and canonical hash. For absent schema-30 units, preflight predicts current-frame root ABCs followed by each LoadBytes movie's frame-zero ABCs in registration order; shifted/unbound IDs fail before mutation. Schema-29 archives use domain/count checks, and pre-v29 archives keep the conservative class-count fallback.
+For existing units, class descriptors verify archived domain, count, and canonical hash. For absent units, preflight predicts current-frame root ABCs followed by each LoadBytes movie's frame-zero ABCs in registration order; shifted/unbound IDs fail before mutation. Legacy count-only archives use domain/count checks, while archives without that metadata keep the conservative class-count fallback.
 Pre-v29 archives without that metadata retain the conservative domain-wide SWF class-count fallback.
 Regressions reject malformed class/method/script references and out-of-range indexes against loaded or predicted bootstrap ABCs while leaving target registries, frame, Loader handles, and callbacks unchanged. Loader default/movie domain IDs must be live, parent-linked, and compatible with the target domain prefix before bootstrap; live Loader ABC bindings are also matched by domain/count/hash. Loader content-root tag-stream cursors are bounded by the archived SWF byte length before bootstrap; the out-of-range regression leaves the target unchanged. Full restore also refuses targets with existing Loader-manager entries or post-frame callbacks, so a duplicate restore rejects before mutation. Timer scheduler scalars and AVM1/AVM2 callback edge types are validated against archived node tags before graph restore. Pending LoadBytes callbacks are restricted to their single detached MovieClip root path, and AVM1 runtime roots must resolve to AVM1 node tags before bootstrap. AVM1 clip-exec and action-queue display paths must resolve within the saved display manifest. The manifest also rejects duplicate/noncontiguous child indices, duplicate sibling depths, invalid depth/name encodings, and paths deeper than 512 before restore. Target preflight checks saved child parents against containers, ID-0 MovieClip materialization against target instances or archived StageObject/Loader child records, and each AVM1 display-tree character against its exact target parent movie or matching archived MovieClip/LoadBytes source. AVM2 StageObject child records also reject duplicate depths and display-kind/node-type mismatches before graph restoration. Before graph/bootstrap, restore also checks the target stage root identity and resolves external callable paths/accessors to target functions; mismatched roots or missing bindings fail without target mutation.
 TextBlock scalar state, TextElement text/null state, rotation, ordered GroupElement children, and GraphicElement state restore through allocation-then-link passes, including cycles and shared display-object identity.
 These nodes use preloaded FTE playerglobal classes without running their initializers.
 Custom TextJustifier subclasses, unsupported EventDispatcher callback/node shapes, unsupported GraphicElement display objects, and dynamic own-property state remain fail-closed; ContentElement event mirrors preserve EventDispatcher slots, dispatch-list listeners, callback identity, priority, and capture flags.
-Schema 20 archives remain accepted with AVM2 StyleSheet rules/slots and EditText graph edges; schema 19 archives retain SWF-defined variable paths, schema 18 archives retain static Bitmap state, schema 17 archives retain default/per-range EditText formats, and schema 16 archives retain the earlier single-format payloads.
+Older archives remain accepted with their saved AVM2 StyleSheet rules/slots, EditText graph edges and formatting, SWF-defined variable paths, and static Bitmap state.
 
 Completed LoadBytes roots support an empty current child tree or direct
 graph-backed AVM2 `LoaderDisplay`, character-backed Shape/MorphShape and static
@@ -183,7 +225,7 @@ plain/simple HTML text, common flags, colors, dimensions, scroll offsets,
 selection, default TextFormat, ordered per-range formatting, SWF-defined and
 runtime-reassigned variable paths, and AVM2 StyleSheet rule state with graph identity. Restored
 variable-backed fields rebind after archived AVM1 properties are restored.
-AVM1/custom/dynamic StyleSheet objects, image spans, and dynamic Shape drawing remain fail-closed. FTE TextLines use a dedicated two-phase node codec; detached lines and connected block/sibling links are supported when the fallback display/text state remains within the supported subset. Schema 24 added identity-preserving FontDescription/ElementFormat nodes, ContentElement formatting links, TextBlock baseline-font links, and generated TextLine fallback span formats. Schema 25 added identity-preserving TabStop objects through typed Vector.<TabStop> tab-stop lists, plus built-in SpaceJustifier/EastAsianJustifier slot state and TextBlock links. Schema 26 adds GraphicElement dimensions and optional graph-backed DisplayObject links, including shared references to supported StageObjects. Schema 31 adds ContentElement `eventMirror` identity links plus listener/callback state. Schema 32 adds lossless boxed AVM1 Boolean/Number/String wrapper state. Schema 33 adds exact AVM1 Date timestamp bits. Schema 34 adds all eight AVM1 ColorTransform multiplier/offset bit patterns. Custom TextJustifier subclasses, unsupported EventDispatcher callback/node shapes, unsupported GraphicElement targets, dynamic own-property state, and otherwise transformed FTE lines remain fail-closed. ContentElement event mirrors preserve ordered DispatchObject listeners and their callback graph edges.
+AVM1/custom/dynamic StyleSheet objects, image spans, and dynamic Shape drawing remain fail-closed. FTE TextLines use a dedicated two-phase node codec; detached lines and connected block/sibling links are supported when the fallback display/text state remains within the supported subset. FontDescription, ElementFormat, TabStop and built-in Justifier identities are preserved through graph links. GraphicElement dimensions and optional DisplayObject links preserve shared StageObject references. ContentElement `eventMirror` links retain listener/callback state. Boxed AVM1 Boolean/Number/String wrappers, Date timestamps and ColorTransform bits are lossless. Custom TextJustifier subclasses, unsupported EventDispatcher callback/node shapes, unsupported GraphicElement targets, dynamic own-property state, and otherwise transformed FTE lines remain fail-closed. ContentElement event mirrors preserve ordered DispatchObject listeners and their callback graph edges.
 LoaderDisplay nodes also carry a structural path so stage-anchored Loader
 instances can be reattached before AVM1 display-tree
 rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name
@@ -217,7 +259,7 @@ The Bitmap cold test checks SWF-backed pixel data, smoothing, pixel snapping,
 visibility/name, and malformed pixel-snapping rejection.
 The EditText cold tests round-trip HTML mode, independently formatted ranges,
 default format, flags, dimensions, colors, selection, SWF-defined variable paths,
-runtime-reassigned variable paths, linked AVM2 StyleSheet rules, detached FTE TextLine fallback state and generated style spans, TextBlock → GroupElement → TextElement content trees, shared ElementFormat/FontDescription identity, and connected two-line TextBlock/TextLine sibling graphs; malformed format/binding/StyleSheet/TextLine/FTE payloads are rejected, and schema-16, schema-18, schema-19, schema-20, schema-21, schema-22, and schema-23 records remain readable.
+runtime-reassigned variable paths, linked AVM2 StyleSheet rules, detached FTE TextLine fallback state and generated style spans, TextBlock → GroupElement → TextElement content trees, shared ElementFormat/FontDescription identity, and connected two-line TextBlock/TextLine sibling graphs; malformed format/binding/StyleSheet/TextLine/FTE payloads are rejected, and legacy records remain readable.
 
 Saving has a fast two-phase boundary. Capture walks the GC arena and builds
 portable typed-node records with stable IDs while the Player is paused at an
