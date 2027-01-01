@@ -209,6 +209,8 @@ Schema 84 archives all 20 AVM1 ColorMatrixFilter float bit patterns, preserving
 NaNs, infinities, and signed zero exactly.
 Schema 85 archives AVM1 GlowFilter color, alpha, quality, flags, blur axes, and
 fixed-point strength, preserving finite blur-axis bit patterns exactly.
+Schema 86 archives AVM1 DropShadowFilter distance, angle, and blur-axis bit
+patterns alongside color, flags, strength, and hide-object state.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface

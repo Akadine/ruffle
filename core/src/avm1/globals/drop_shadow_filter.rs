@@ -130,6 +130,55 @@ impl<'gc> DropShadowFilter<'gc> {
         DropShadowFilterRestoreState(self.0.as_ref().clone())
     }
 
+    pub(crate) fn snapshot_archive_state(
+        self,
+    ) -> (u64, u64, u32, u8, i32, bool, bool, u64, u64, u16, bool) {
+        (
+            self.0.distance.get().to_bits(),
+            self.0.angle.get().to_bits(),
+            self.0.color.get().to_rgb(),
+            self.0.color.get().a,
+            self.0.quality.get(),
+            self.0.inner.get(),
+            self.0.knockout.get(),
+            self.0.blur_x.get().to_bits(),
+            self.0.blur_y.get().to_bits(),
+            self.0.strength.get(),
+            self.0.hide_object.get(),
+        )
+    }
+
+    pub(crate) fn from_snapshot_archive_state(
+        mc: &Mutation<'gc>,
+        state: (u64, u64, u32, u8, i32, bool, bool, u64, u64, u16, bool),
+    ) -> Self {
+        let (
+            distance,
+            angle,
+            color,
+            alpha,
+            quality,
+            inner,
+            knockout,
+            blur_x,
+            blur_y,
+            strength,
+            hide_object,
+        ) = state;
+        let filter = Self(Gc::new(mc, Default::default()));
+        filter.0.distance.set(f64::from_bits(distance));
+        filter.0.angle.set(f64::from_bits(angle));
+        filter.0.color.set(Color::from_rgb(color, alpha));
+        filter.0.quality.set(quality);
+        filter.0.inner.set(inner);
+        filter.0.knockout.set(knockout);
+        filter.0.blur_x.set(f64::from_bits(blur_x));
+        filter.0.blur_y.set(f64::from_bits(blur_y));
+        filter.0.strength.set(strength);
+        filter.0.hide_object.set(hide_object);
+        filter
+    }
+
     pub(crate) fn restore_state(self, state: DropShadowFilterRestoreState) {
         self.0.distance.set(state.0.distance.get());
         self.0.angle.set(state.0.angle.get());
