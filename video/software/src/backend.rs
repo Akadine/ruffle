@@ -29,6 +29,16 @@ impl SoftwareVideoBackend {
 }
 
 impl VideoBackend for SoftwareVideoBackend {
+    fn supports_stream_checkpoints(&self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::H263 => cfg!(feature = "h263"),
+            VideoCodec::Vp6 | VideoCodec::Vp6WithAlpha => cfg!(feature = "vp6"),
+            VideoCodec::ScreenVideo => cfg!(feature = "screenvideo"),
+            VideoCodec::ScreenVideoV2 => false,
+            VideoCodec::None | VideoCodec::H264 => false,
+        }
+    }
+
     #[allow(unreachable_code, unused_variables)]
     fn register_video_stream(
         &mut self,

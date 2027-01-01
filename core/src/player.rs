@@ -87,7 +87,7 @@ use std::rc::{Rc, Weak as RcWeak};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use swf::{Color, Point, Rectangle, Twips};
+use swf::{Color, Point, Rectangle, Twips, VideoCodec};
 use tracing::instrument;
 use web_time::Instant;
 
@@ -4155,6 +4155,34 @@ impl Player {
         {
             return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
         }
+        let net_stream_video_codecs = archive
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let state = if node.payload["kind"] == "net_stream" {
+                    &node.payload["stream_state"]
+                } else if node.payload["native"] == "net_stream" {
+                    &node.payload["native_value"]
+                } else {
+                    return None;
+                };
+                state["video_stream"].is_object().then(|| {
+                    state["video_stream"]["codec"]
+                        .as_u64()
+                        .and_then(|codec| u8::try_from(codec).ok())
+                })
+            })
+            .collect::<Vec<_>>();
+        if self.mutate_with_update_context(|context| {
+            net_stream_video_codecs.iter().any(|codec| {
+                codec.is_none_or(|codec| {
+                    VideoCodec::from_u8(codec)
+                        .is_none_or(|codec| !context.video.supports_stream_checkpoints(codec))
+                })
+            })
+        }) {
+            return Err(PlayerStateRestoreError::UnsupportedRuntimeNode.into());
+        }
         if archive
             .audio_manager
             .as_ref()
@@ -6335,6 +6363,85 @@ mod player_state_tests {
         SoundStreamInfo, SoundTransform,
     };
     use crate::display_object::{DisplayObjectBase, TDisplayObjectContainer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CheckpointVideoBackend {
+        streams: slotmap::SlotMap<ruffle_video::VideoStreamHandle, ()>,
+        decode_count: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl CheckpointVideoBackend {
+        fn new(decode_count: std::sync::Arc<AtomicUsize>) -> Self {
+            Self {
+                streams: slotmap::SlotMap::with_key(),
+                decode_count,
+            }
+        }
+    }
+
+    impl ruffle_video::backend::VideoBackend for CheckpointVideoBackend {
+        fn supports_stream_checkpoints(&self, codec: VideoCodec) -> bool {
+            codec == VideoCodec::H263
+        }
+
+        fn register_video_stream(
+            &mut self,
+            _num_frames: u32,
+            _size: (u16, u16),
+            codec: VideoCodec,
+            _filter: swf::VideoDeblocking,
+        ) -> Result<ruffle_video::VideoStreamHandle, ruffle_video::error::Error> {
+            if codec != VideoCodec::H263 {
+                return Err(ruffle_video::error::Error::UnsupportedCodec(codec));
+            }
+            Ok(self.streams.insert(()))
+        }
+
+        fn configure_video_stream_decoder(
+            &mut self,
+            stream: ruffle_video::VideoStreamHandle,
+            _configuration_data: &[u8],
+        ) -> Result<(), ruffle_video::error::Error> {
+            self.streams
+                .contains_key(stream)
+                .then_some(())
+                .ok_or(ruffle_video::error::Error::VideoStreamIsNotRegistered)
+        }
+
+        fn preload_video_stream_frame(
+            &mut self,
+            stream: ruffle_video::VideoStreamHandle,
+            _encoded_frame: ruffle_video::frame::EncodedFrame<'_>,
+        ) -> Result<ruffle_video::frame::FrameDependency, ruffle_video::error::Error> {
+            self.streams
+                .contains_key(stream)
+                .then_some(ruffle_video::frame::FrameDependency::None)
+                .ok_or(ruffle_video::error::Error::VideoStreamIsNotRegistered)
+        }
+
+        fn decode_video_stream_frame(
+            &mut self,
+            stream: ruffle_video::VideoStreamHandle,
+            _encoded_frame: ruffle_video::frame::EncodedFrame<'_>,
+            renderer: &mut dyn ruffle_render::backend::RenderBackend,
+        ) -> Result<ruffle_render::bitmap::BitmapInfo, ruffle_video::error::Error> {
+            if !self.streams.contains_key(stream) {
+                return Err(ruffle_video::error::Error::VideoStreamIsNotRegistered);
+            }
+            self.decode_count.fetch_add(1, Ordering::SeqCst);
+            let handle = renderer.register_bitmap(ruffle_render::bitmap::Bitmap::new(
+                1,
+                1,
+                ruffle_render::bitmap::BitmapFormat::Rgba,
+                vec![0, 0, 0, 255],
+            ))?;
+            Ok(ruffle_render::bitmap::BitmapInfo {
+                handle,
+                width: 1,
+                height: 1,
+            })
+        }
+    }
 
     #[cfg(feature = "audio")]
     struct CheckpointAudioBackend {
@@ -17494,6 +17601,41 @@ mod player_state_tests {
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
 
+        let mut unsupported_video_archive = archive.clone();
+        let net_stream_node = unsupported_video_archive
+            .nodes
+            .iter_mut()
+            .find(|node| node.payload["native"] == "net_stream")
+            .expect("archive contains the AVM1 NetStream");
+        let stream_state = &mut net_stream_node.payload["native_value"];
+        stream_state["offset"] = serde_json::json!(6);
+        stream_state["preload_offset"] = serde_json::json!(6);
+        stream_state["flv_header"] = serde_json::json!({
+            "version":1,
+            "type_flags":flv_rs::TypeFlags::HAS_VIDEO.bits(),
+            "data_offset":6,
+        });
+        stream_state["video_stream"] = serde_json::json!({
+            "num_frames":1,
+            "width":8,
+            "height":8,
+            "codec":VideoCodec::H263 as u8,
+            "deblocking":swf::VideoDeblocking::UseVideoPacketValue as u8,
+            "frame_id":0,
+            "events":[],
+        });
+        let unsupported_video_archive =
+            PlayerStateArchive::from_json(&unsupported_video_archive.to_json().unwrap()).unwrap();
+        let unsupported_player = make_player();
+        let mut unsupported = unsupported_player.lock().unwrap();
+        while !unsupported.preload(&mut ExecutionLimit::none()) {}
+        assert!(
+            unsupported
+                .restore_runtime_archive(&unsupported_video_archive, &swf_hash)
+                .is_err()
+        );
+        drop(unsupported);
+
         let target_player = make_player();
         let mut target = target_player.lock().unwrap();
         while !target.preload(&mut ExecutionLimit::none()) {}
@@ -17518,6 +17660,89 @@ mod player_state_tests {
         });
         assert_eq!(restored_state, Some((6, 2.5)));
         assert_eq!(target.save_state_block_reason(), None);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn full_runtime_archive_replays_consumed_net_stream_video_decoder_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "f".repeat(64);
+        let decode_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let make_player = || {
+            PlayerBuilder::new()
+                .with_movie(crate::tag_utils::movie_from_path(&movie_path, None).unwrap())
+                .with_autoplay(false)
+                .with_video(CheckpointVideoBackend::new(decode_count.clone()))
+                .build()
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.mutate_with_update_context(|context| {
+            let root_clip = context.stage.root_clip().expect("root clip");
+            let mut activation = crate::avm1::Activation::from_nothing(
+                context,
+                crate::avm1::ActivationIdentifier::root("NetStream video checkpoint test"),
+                root_clip,
+            );
+            let object =
+                crate::avm1::Object::new(activation.strings(), None::<crate::avm1::Value<'_>>);
+            let net_stream = crate::streams::NetStream::new_avm1(activation.gc(), object);
+            assert!(object.set_native(
+                activation.gc(),
+                crate::avm1::NativeObject::NetStream(net_stream),
+            ));
+            let mut flv = vec![
+                b'F', b'L', b'V', 1, 4, 0, 0, 0, 9, 0, 0, 0, 0, 9, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+                0x12, 0xaa, 0, 0, 0, 13,
+            ];
+            net_stream.load_buffer(activation.context, &mut flv);
+            net_stream.play(activation.context, None);
+            for _ in 0..3 {
+                net_stream.tick(activation.context, FloatDuration::from_millis(100.0));
+            }
+            assert!(net_stream.last_decoded_bitmap().is_some());
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let video_state = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["native"] == "net_stream")
+            .map(|node| &node.payload["native_value"]["video_stream"])
+            .expect("archive contains NetStream video decoder state");
+        assert_eq!(video_state["events"].as_array().unwrap().len(), 1);
+        assert_eq!(decode_count.load(Ordering::SeqCst), 1);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let target_player = make_player();
+        let mut target = target_player.lock().unwrap();
+        while !target.preload(&mut ExecutionLimit::none()) {}
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        target.mutate_with_update_context(|context| {
+            let roots = context.stream_manager.archive_roots().unwrap();
+            let crate::streams::NetStreamArchiveRoot::Avm1(object) = roots[0] else {
+                panic!("archived stream is AVM1");
+            };
+            let crate::avm1::NativeObject::NetStream(net_stream) = object.native() else {
+                panic!("archived native object is NetStream");
+            };
+            net_stream.tick(context, FloatDuration::ZERO);
+        });
+        assert_eq!(decode_count.load(Ordering::SeqCst), 2);
+        let restored_bitmap = target.mutate_with_update_context(|context| {
+            let roots = context.stream_manager.archive_roots()?;
+            let crate::streams::NetStreamArchiveRoot::Avm1(object) = *roots.first()? else {
+                return None;
+            };
+            let crate::avm1::NativeObject::NetStream(net_stream) = object.native() else {
+                return None;
+            };
+            Some(net_stream.last_decoded_bitmap().is_some())
+        });
+        assert_eq!(restored_bitmap, Some(true));
     }
 
     #[cfg(feature = "serde")]

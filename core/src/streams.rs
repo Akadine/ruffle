@@ -271,6 +271,15 @@ pub struct NetStreamSource {
 
     /// Whether the current backend supports portable substream resume.
     audio_checkpoint_supported: Cell<bool>,
+
+    /// Decoder registration and encoded frames needed to rebuild FLV video.
+    video_checkpoint: RefCell<Option<NetStreamVideoSnapshot>>,
+
+    /// Whether the active backend can rebuild this video stream.
+    video_checkpoint_supported: Cell<bool>,
+
+    /// Video decoder checkpoint waiting to be replayed after cold restore.
+    restore_video_checkpoint: RefCell<Option<NetStreamVideoSnapshot>>,
 }
 
 #[derive(Clone, Debug, Collect)]
@@ -312,8 +321,8 @@ pub(crate) struct NetStreamRestoreState<'gc> {
     source: NetStreamSource,
 }
 
-/// Portable NetStream state before media decoding consumes the stream. An
-/// FLV header may have been parsed, but frames/audio packets must not be read.
+/// Portable NetStream state, including replayable compressed media decoder
+/// history where the active backend can reconstruct it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NetStreamArchiveState {
     buffer: Vec<u8>,
@@ -325,6 +334,7 @@ pub(crate) struct NetStreamArchiveState {
     stream_time_bits: u64,
     playing: bool,
     audio_stream: Option<NetStreamAudioSnapshot>,
+    video_stream: Option<NetStreamVideoSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -346,6 +356,27 @@ struct NetStreamAudioSnapshot {
     latency_seek: i16,
     extra_data: Option<Vec<u8>>,
     position_ms_bits: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NetStreamVideoSnapshot {
+    num_frames: u32,
+    width: u16,
+    height: u16,
+    codec: u8,
+    deblocking: u8,
+    frame_id: u32,
+    events: Vec<NetStreamVideoEventSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum NetStreamVideoEventSnapshot {
+    Configuration(Vec<u8>),
+    Frame {
+        codec: u8,
+        frame_id: u32,
+        data: Vec<u8>,
+    },
 }
 
 impl NetStreamArchiveState {
@@ -374,6 +405,26 @@ impl NetStreamArchiveState {
                 "latency_seek": audio.latency_seek,
                 "extra_data": audio.extra_data,
                 "position_ms_bits": audio.position_ms_bits,
+            })),
+            "video_stream": self.video_stream.as_ref().map(|video| serde_json::json!({
+                "num_frames": video.num_frames,
+                "width": video.width,
+                "height": video.height,
+                "codec": video.codec,
+                "deblocking": video.deblocking,
+                "frame_id": video.frame_id,
+                "events": video.events.iter().map(|event| match event {
+                    NetStreamVideoEventSnapshot::Configuration(data) => serde_json::json!({
+                        "kind": "configuration",
+                        "data": data,
+                    }),
+                    NetStreamVideoEventSnapshot::Frame { codec, frame_id, data } => serde_json::json!({
+                        "kind": "frame",
+                        "codec": codec,
+                        "frame_id": frame_id,
+                        "data": data,
+                    }),
+                }).collect::<Vec<_>>(),
             })),
         })
     }
@@ -482,6 +533,89 @@ impl NetStreamArchiveState {
             }
             Some(audio_snapshot)
         };
+        let video_stream = if value["video_stream"].is_null() {
+            None
+        } else {
+            let video = &value["video_stream"];
+            let codec = video["codec"]
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())?;
+            let deblocking = video["deblocking"]
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())?;
+            let video_snapshot = NetStreamVideoSnapshot {
+                num_frames: video["num_frames"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())?,
+                width: video["width"]
+                    .as_u64()
+                    .and_then(|value| u16::try_from(value).ok())?,
+                height: video["height"]
+                    .as_u64()
+                    .and_then(|value| u16::try_from(value).ok())?,
+                codec,
+                deblocking,
+                frame_id: video["frame_id"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())?,
+                events: video["events"]
+                    .as_array()?
+                    .iter()
+                    .map(|event| {
+                        let data = event["data"]
+                            .as_array()?
+                            .iter()
+                            .map(|byte| byte.as_u64().and_then(|value| u8::try_from(value).ok()))
+                            .collect::<Option<Vec<_>>>()?;
+                        match event["kind"].as_str()? {
+                            "configuration" => {
+                                Some(NetStreamVideoEventSnapshot::Configuration(data))
+                            }
+                            "frame" => {
+                                let frame_codec = event["codec"]
+                                    .as_u64()
+                                    .and_then(|value| u8::try_from(value).ok())?;
+                                let frame_id = event["frame_id"]
+                                    .as_u64()
+                                    .and_then(|value| u32::try_from(value).ok())?;
+                                Some(NetStreamVideoEventSnapshot::Frame {
+                                    codec: frame_codec,
+                                    frame_id,
+                                    data,
+                                })
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            };
+            if VideoCodec::from_u8(video_snapshot.codec)
+                .is_none_or(|codec| codec == VideoCodec::None)
+                || VideoDeblocking::from_u8(video_snapshot.deblocking).is_none()
+                || video_snapshot.width == 0
+                || video_snapshot.height == 0
+                || video_snapshot.events.iter().any(|event| match event {
+                    NetStreamVideoEventSnapshot::Configuration(_) => false,
+                    NetStreamVideoEventSnapshot::Frame { codec, .. } => {
+                        *codec != video_snapshot.codec
+                    }
+                })
+            {
+                return None;
+            }
+            let mut previous_frame_id = None;
+            for event in &video_snapshot.events {
+                if let NetStreamVideoEventSnapshot::Frame { frame_id, .. } = event {
+                    if *frame_id >= video_snapshot.frame_id
+                        || previous_frame_id.is_some_and(|previous| *frame_id <= previous)
+                    {
+                        return None;
+                    }
+                    previous_frame_id = Some(*frame_id);
+                }
+            }
+            Some(video_snapshot)
+        };
         if offset > buffer.len()
             || preload_offset > offset
             || !f64::from_bits(stream_time_bits).is_finite()
@@ -504,6 +638,7 @@ impl NetStreamArchiveState {
                     || flv_header.is_none()
                     || !playing
             })
+            || (video_stream.is_some() && flv_header.is_none())
         {
             return None;
         }
@@ -517,6 +652,7 @@ impl NetStreamArchiveState {
             stream_time_bits,
             playing,
             audio_stream,
+            video_stream,
         })
     }
 }
@@ -536,6 +672,9 @@ impl Default for NetStreamSource {
             audio_position_ms: Cell::new(None),
             restore_audio_position_ms: Cell::new(None),
             audio_checkpoint_supported: Cell::new(false),
+            video_checkpoint: RefCell::new(None),
+            video_checkpoint_supported: Cell::new(false),
+            restore_video_checkpoint: RefCell::new(None),
         }
     }
 }
@@ -546,11 +685,7 @@ impl<'gc> NetStream<'gc> {
         let source = self.source();
         let flv_header = match source.stream_type.borrow().as_ref() {
             None if source.offset.get() == 0 && source.preload_offset.get() == 0 => None,
-            Some(NetStreamType::Flv {
-                header,
-                video_stream: None,
-                frame_id: 0,
-            }) => Some(FlvHeaderSnapshot {
+            Some(NetStreamType::Flv { header, .. }) => Some(FlvHeaderSnapshot {
                 version: header.version,
                 type_flags: header.type_flags.bits(),
                 data_offset: header.data_offset,
@@ -564,7 +699,6 @@ impl<'gc> NetStream<'gc> {
             || !source.stream_time.get().is_finite()
             || source.stream_time.get() < 0.0
             || source.queued_seek_time.get().is_some()
-            || self.0.last_decoded_bitmap.borrow().is_some()
             || self.0.url.borrow().is_some()
             || self.0.attached_to.get().is_some()
             || self.0.avm2_client.get().is_some_and(|client| {
@@ -614,6 +748,27 @@ impl<'gc> NetStream<'gc> {
             }
             _ => return None,
         };
+        let video_stream = match source.stream_type.borrow().as_ref() {
+            Some(NetStreamType::Flv {
+                video_stream: Some(_),
+                frame_id,
+                ..
+            }) => {
+                if !source.video_checkpoint_supported.get() {
+                    return None;
+                }
+                let mut video_state = source.video_checkpoint.borrow().clone()?;
+                video_state.frame_id = *frame_id;
+                Some(video_state)
+            }
+            Some(NetStreamType::Flv {
+                video_stream: None, ..
+            }) => None,
+            None => None,
+        };
+        if self.0.last_decoded_bitmap.borrow().is_some() && video_stream.is_none() {
+            return None;
+        }
         Some(NetStreamArchiveState {
             buffer: source.buffer.borrow().as_slice().data().to_vec(),
             expected_length: source.expected_length.get(),
@@ -624,6 +779,7 @@ impl<'gc> NetStream<'gc> {
             stream_time_bits: source.stream_time.get().to_bits(),
             playing: self.0.playing.get(),
             audio_stream,
+            video_stream,
         })
     }
 
@@ -638,6 +794,7 @@ impl<'gc> NetStream<'gc> {
             .audio_stream
             .as_ref()
             .map(|audio| f64::from_bits(audio.position_ms_bits));
+        let restored_video_checkpoint = state.video_stream.clone();
         let audio_stream = state.audio_stream.map(|audio| {
             let mut substream = Substream::new(buffer.clone());
             for (start, end) in audio.chunks {
@@ -669,14 +826,18 @@ impl<'gc> NetStream<'gc> {
             offset: Cell::new(state.offset),
             expected_length: Cell::new(state.expected_length),
             preload_offset: Cell::new(state.preload_offset),
-            stream_type: RefCell::new(state.flv_header.map(|header| NetStreamType::Flv {
-                header: FlvHeader {
-                    version: header.version,
-                    type_flags: FlvTypeFlags::from_bits_retain(header.type_flags),
-                    data_offset: header.data_offset,
-                },
-                video_stream: None,
-                frame_id: 0,
+            stream_type: RefCell::new(state.flv_header.map(|header| {
+                NetStreamType::Flv {
+                    header: FlvHeader {
+                        version: header.version,
+                        type_flags: FlvTypeFlags::from_bits_retain(header.type_flags),
+                        data_offset: header.data_offset,
+                    },
+                    video_stream: None,
+                    frame_id: restored_video_checkpoint
+                        .as_ref()
+                        .map_or(0, |video| video.frame_id),
+                }
             })),
             stream_time: Cell::new(f64::from_bits(state.stream_time_bits)),
             queued_seek_time: Cell::new(None),
@@ -685,6 +846,9 @@ impl<'gc> NetStream<'gc> {
             audio_position_ms: Cell::new(restored_audio_position_ms),
             restore_audio_position_ms: Cell::new(restored_audio_position_ms),
             audio_checkpoint_supported: Cell::new(restored_audio_position_ms.is_some()),
+            video_checkpoint: RefCell::new(restored_video_checkpoint.clone()),
+            video_checkpoint_supported: Cell::new(restored_video_checkpoint.is_some()),
+            restore_video_checkpoint: RefCell::new(restored_video_checkpoint),
         };
         unlock!(Gc::write(gc_context, self.0), NetStreamData, source)
             .set(Gc::new(gc_context, source));
@@ -1436,6 +1600,13 @@ impl<'gc> NetStream<'gc> {
                             VideoDeblocking::UseVideoPacketValue,
                         ) {
                             Ok(new_handle) => {
+                                self.record_video_checkpoint_registration(
+                                    context,
+                                    1,
+                                    (8, 8),
+                                    codec,
+                                    VideoDeblocking::UseVideoPacketValue,
+                                );
                                 match &mut *source.stream_type.borrow_mut() {
                                     Some(NetStreamType::Flv { video_stream, .. }) => {
                                         *video_stream = Some(new_handle)
@@ -1480,6 +1651,7 @@ impl<'gc> NetStream<'gc> {
                         .preload_video_stream_frame(video_handle, encoded_frame)
                     {
                         tracing::error!("Preloading video frame {} failed: {}", frame_id, e);
+                        source.video_checkpoint_supported.set(false);
                     }
                 }
 
@@ -1496,6 +1668,13 @@ impl<'gc> NetStream<'gc> {
                 ) {
                     Ok(bitmap_info) => {
                         self.0.last_decoded_bitmap.replace(Some(bitmap_info));
+                        if let Some(checkpoint) = source.video_checkpoint.borrow_mut().as_mut() {
+                            checkpoint.events.push(NetStreamVideoEventSnapshot::Frame {
+                                codec: codec as u8,
+                                frame_id,
+                                data: data.to_vec(),
+                            });
+                        }
                         if let Some(mc) = self.0.attached_to.get() {
                             mc.invalidate_cached_bitmap();
                             *context.needs_render = true;
@@ -1503,6 +1682,7 @@ impl<'gc> NetStream<'gc> {
                     }
                     Err(e) => {
                         tracing::error!("Decoding video frame {} failed: {}", frame_id, e);
+                        source.video_checkpoint_supported.set(false);
                     }
                 }
             }
@@ -1514,9 +1694,16 @@ impl<'gc> NetStream<'gc> {
                     .video
                     .configure_video_stream_decoder(video_handle, data)
                 {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if let Some(checkpoint) = source.video_checkpoint.borrow_mut().as_mut() {
+                            checkpoint
+                                .events
+                                .push(NetStreamVideoEventSnapshot::Configuration(data.to_vec()));
+                        }
+                    }
                     Err(e) => {
                         tracing::error!("Configuring video decoder {} failed: {}", frame_id, e);
+                        source.video_checkpoint_supported.set(false);
                     }
                 }
             }
@@ -1541,6 +1728,13 @@ impl<'gc> NetStream<'gc> {
                 ) {
                     Ok(bitmap_info) => {
                         self.0.last_decoded_bitmap.replace(Some(bitmap_info));
+                        if let Some(checkpoint) = source.video_checkpoint.borrow_mut().as_mut() {
+                            checkpoint.events.push(NetStreamVideoEventSnapshot::Frame {
+                                codec: codec as u8,
+                                frame_id,
+                                data: data.to_vec(),
+                            });
+                        }
                         if let Some(mc) = self.0.attached_to.get() {
                             mc.invalidate_cached_bitmap();
                             *context.needs_render = true;
@@ -1548,6 +1742,7 @@ impl<'gc> NetStream<'gc> {
                     }
                     Err(e) => {
                         tracing::error!("Decoding video frame {} failed: {}", frame_id, e);
+                        source.video_checkpoint_supported.set(false);
                     }
                 }
             }
@@ -1569,6 +1764,103 @@ impl<'gc> NetStream<'gc> {
             Some(NetStreamType::Flv { frame_id, .. }) => *frame_id += 1,
             _ => unreachable!(),
         };
+    }
+
+    fn record_video_checkpoint_registration(
+        self,
+        context: &UpdateContext<'gc>,
+        num_frames: u32,
+        size: (u16, u16),
+        codec: VideoCodec,
+        deblocking: VideoDeblocking,
+    ) {
+        let source = self.source();
+        let supported = context.video.supports_stream_checkpoints(codec);
+        source.video_checkpoint_supported.set(supported);
+        source
+            .video_checkpoint
+            .replace(supported.then_some(NetStreamVideoSnapshot {
+                num_frames,
+                width: size.0,
+                height: size.1,
+                codec: codec as u8,
+                deblocking: deblocking as u8,
+                frame_id: 0,
+                events: Vec::new(),
+            }));
+    }
+
+    fn restore_video_checkpoint(
+        self,
+        context: &mut UpdateContext<'gc>,
+        checkpoint: NetStreamVideoSnapshot,
+    ) -> Result<(), ruffle_video::error::Error> {
+        let codec =
+            VideoCodec::from_u8(checkpoint.codec).expect("validated video checkpoint codec");
+        let deblocking = VideoDeblocking::from_u8(checkpoint.deblocking)
+            .expect("validated video checkpoint deblocking");
+        if !context.video.supports_stream_checkpoints(codec) {
+            return Err(ruffle_video::error::Error::UnsupportedCodec(codec));
+        }
+        let stream = context.video.register_video_stream(
+            checkpoint.num_frames,
+            (checkpoint.width, checkpoint.height),
+            codec,
+            deblocking,
+        )?;
+        let mut last_decoded_bitmap = None;
+        for event in &checkpoint.events {
+            match event {
+                NetStreamVideoEventSnapshot::Configuration(data) => {
+                    context.video.configure_video_stream_decoder(stream, data)?;
+                }
+                NetStreamVideoEventSnapshot::Frame {
+                    codec,
+                    frame_id,
+                    data,
+                } => {
+                    let codec = VideoCodec::from_u8(*codec)
+                        .expect("validated video checkpoint frame codec");
+                    context.video.preload_video_stream_frame(
+                        stream,
+                        EncodedFrame {
+                            codec,
+                            data,
+                            frame_id: *frame_id,
+                        },
+                    )?;
+                    last_decoded_bitmap = Some(context.video.decode_video_stream_frame(
+                        stream,
+                        EncodedFrame {
+                            codec,
+                            data,
+                            frame_id: *frame_id,
+                        },
+                        context.renderer,
+                    )?);
+                }
+            }
+        }
+        let source = self.source();
+        match &mut *source.stream_type.borrow_mut() {
+            Some(NetStreamType::Flv {
+                video_stream,
+                frame_id,
+                ..
+            }) => {
+                *video_stream = Some(stream);
+                *frame_id = checkpoint.frame_id;
+            }
+            None => return Err(ruffle_video::error::Error::VideoStreamIsNotRegistered),
+        }
+        self.0.last_decoded_bitmap.replace(last_decoded_bitmap);
+        if self.0.last_decoded_bitmap.borrow().is_some()
+            && let Some(mc) = self.0.attached_to.get()
+        {
+            mc.invalidate_cached_bitmap();
+            *context.needs_render = true;
+        }
+        Ok(())
     }
 
     /// Process a parsed FLV script tag.
@@ -1641,12 +1933,21 @@ impl<'gc> NetStream<'gc> {
                     video_codec,
                     VideoDeblocking::UseVideoPacketValue,
                 ) {
-                    Ok(stream_handle) => match &mut *source.stream_type.borrow_mut() {
-                        Some(NetStreamType::Flv { video_stream, .. }) => {
-                            *video_stream = Some(stream_handle)
+                    Ok(stream_handle) => {
+                        self.record_video_checkpoint_registration(
+                            context,
+                            num_frames as u32,
+                            (width as u16, height as u16),
+                            video_codec,
+                            VideoDeblocking::UseVideoPacketValue,
+                        );
+                        match &mut *source.stream_type.borrow_mut() {
+                            Some(NetStreamType::Flv { video_stream, .. }) => {
+                                *video_stream = Some(stream_handle)
+                            }
+                            _ => unreachable!(),
                         }
-                        _ => unreachable!(),
-                    },
+                    }
                     Err(e) => {
                         tracing::error!("Got error when registering FLV video stream: {}", e)
                     }
@@ -1662,6 +1963,13 @@ impl<'gc> NetStream<'gc> {
     /// `dt` is the elapsed time since the last tick.
     pub fn tick(self, context: &mut UpdateContext<'gc>, dt: FloatDuration) {
         let source = self.source();
+        if let Some(video_checkpoint) = source.restore_video_checkpoint.borrow_mut().take()
+            && let Err(error) = self.restore_video_checkpoint(context, video_checkpoint)
+        {
+            tracing::error!("Restoring NetStream video decoder failed: {error}");
+            source.video_checkpoint_supported.set(false);
+            source.video_checkpoint.replace(None);
+        }
         source
             .audio_checkpoint_supported
             .set(context.audio.supports_substream_checkpoints());
@@ -1914,5 +2222,51 @@ impl<'gc> NetStream<'gc> {
         };
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod video_checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn net_stream_video_checkpoint_round_trips_and_rejects_invalid_frame_ids() {
+        let state = NetStreamArchiveState {
+            buffer: vec![0x46, 0x4c, 0x56, 1, 2, 3],
+            expected_length: Some(7),
+            buffer_time_bits: 1.0_f64.to_bits(),
+            offset: 6,
+            preload_offset: 6,
+            flv_header: Some(FlvHeaderSnapshot {
+                version: 1,
+                type_flags: FlvTypeFlags::HAS_VIDEO.bits(),
+                data_offset: 6,
+            }),
+            stream_time_bits: 0.0_f64.to_bits(),
+            playing: true,
+            audio_stream: None,
+            video_stream: Some(NetStreamVideoSnapshot {
+                num_frames: 2,
+                width: 8,
+                height: 8,
+                codec: VideoCodec::H263 as u8,
+                deblocking: VideoDeblocking::UseVideoPacketValue as u8,
+                frame_id: 2,
+                events: vec![
+                    NetStreamVideoEventSnapshot::Configuration(vec![1, 2]),
+                    NetStreamVideoEventSnapshot::Frame {
+                        codec: VideoCodec::H263 as u8,
+                        frame_id: 1,
+                        data: vec![3, 4, 5],
+                    },
+                ],
+            }),
+        };
+        let json = state.to_json_value();
+        assert_eq!(NetStreamArchiveState::from_json_value(&json), Some(state));
+
+        let mut invalid = json;
+        invalid["video_stream"]["events"][1]["frame_id"] = serde_json::json!(2);
+        assert!(NetStreamArchiveState::from_json_value(&invalid).is_none());
     }
 }

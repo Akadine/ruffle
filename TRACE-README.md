@@ -80,7 +80,7 @@ implicit archive export for remotely hosted SWFs. Do not wire the core archive
 methods into the Web Player; future web support would require a separate product
 decision and must remain disabled by default.
 
-Core's current full-runtime archive is schema version 63, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
+Core's current full-runtime archive is schema version 64, with scalar-header version 3 (frame cursor, scheduler/timer values, AVM1 RNG seed/draw
 cursor, and wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with typed node
 records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
 Production codecs cover AVM1 `MovieClipReference`, values, plain script objects/Array markers, `SuperObject` (`this`
@@ -182,7 +182,11 @@ FLV audio substream chunks, format, and decoder position, then replays the
 substream cursor on cold restore when the audio backend supports it.
 Schema 63 preserves an embedded SWF Video's decoded frame cursor and seeks the
 recreated decoder to that frame on cold restore. Consumed NetStream video and
-external video decoder state remain fail-closed.
+external video decoder state remain fail-closed at that point. Schema 64
+records FLV NetStream video registration, codec configuration, and successfully
+decoded encoded frames, then rebuilds the decoder on cold restore for
+checkpoint-capable software codecs. Unsupported video backends remain
+fail-closed.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear

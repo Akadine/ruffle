@@ -123,10 +123,12 @@ substream chunk ranges, format, and decoder position for NetStreams when the
 audio backend can replay compressed substreams. Unsupported audio backends,
 decoded NetStream video frames, and external media remain fail-closed. Schema
 63 preserves embedded SWF Video frame cursors and reconstructs the decoded
-frame by seeking in the restored SWF movie.
+frame by seeking in the restored SWF movie. Schema 64 records consumed FLV
+NetStream video decoder registration, configuration, and encoded frame history
+for replay on backends that explicitly support decoder reconstruction.
 
-Decoded video/embedded media, active timeline audio streams, queued or AVM2
-LocalConnections, active NetConnections, sockets, and host
+Media decoder state without a supported replay path, active timeline audio
+streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host
 ExternalInterface callbacks/providers fail closed at capture; these roots are
 never silently dropped. AVM1/AVM2 NetStream source buffers can be saved before
 decoder consumption, and AVM1 LocalConnection listener roots/handles restore

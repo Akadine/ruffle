@@ -239,7 +239,7 @@ impl<'gc> Video<'gc> {
                 if matches!(
                     stream.cold_archive_root(),
                     Some(crate::streams::NetStreamArchiveRoot::Avm2(_))
-                ) && stream.last_decoded_bitmap().is_none() =>
+                ) =>
             {
                 if !matches!(self.0.stream.get(), VideoStream::Uninstantiated(0))
                     || !self.0.keyframes.borrow().is_empty()

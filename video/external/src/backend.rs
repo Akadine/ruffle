@@ -107,6 +107,10 @@ impl ExternalVideoBackend {
 // NOTE: The stream handles coming in through this API must not be
 // conflated with the ones stored in `streams` as `Proxied`.
 impl VideoBackend for ExternalVideoBackend {
+    fn supports_stream_checkpoints(&self, codec: VideoCodec) -> bool {
+        self.software.supports_stream_checkpoints(codec)
+    }
+
     fn register_video_stream(
         &mut self,
         num_frames: u32,
