@@ -162,6 +162,9 @@ read-buffer bytes. XMLSocket objects retaining host transport handles remain
 fail-closed because those handles cannot be rebound safely.
 Schema 72 archives AVM1 FileReference metadata, Date object edges, post data,
 and selected file bytes; restore does not replay host dialogs or transfers.
+Schema 73 preserves disconnected AVM1 NetConnection wrapper identity. Active
+or server-backed connections remain fail-closed because their native handles
+are process-local.
 
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host

@@ -758,6 +758,18 @@ impl<'gc> Object<'gc> {
                     .map(|name| SnapshotString::from_wstr(name.as_wstr()).to_json_value())
                     .unwrap_or(serde_json::Value::Null),
             ),
+            NativeObject::NetConnection(net_connection) => {
+                if net_connection.handle().is_some() {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "net_connection",
+                    true,
+                    None,
+                    serde_json::Value::Null,
+                )
+            }
             NativeObject::XmlSocket(socket) => {
                 let (timeout, read_buffer) = socket
                     .cold_archive_state()
@@ -2439,6 +2451,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             {
                 NativeObject::None
             }
+            Some("net_connection") if payload["native_value"].is_null() => NativeObject::None,
             Some("xml_socket")
                 if payload["native_value"]["timeout"]
                     .as_u64()
@@ -2791,6 +2804,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 local_connection.restore_connection_name(name);
                 Some(NativeObject::LocalConnection(local_connection))
             }
+            Some("net_connection") => Some(NativeObject::NetConnection(NetConnection::new(mc))),
             Some("xml_socket") => {
                 let timeout = u32::try_from(
                     record.payload["native_value"]["timeout"]

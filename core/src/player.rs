@@ -20087,6 +20087,41 @@ mod player_state_tests {
     }
 
     #[test]
+    fn avm1_net_connection_archive_cold_restores_disconnected_wrapper() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let connection = player.enter_arena_mut(|mc, root, _| {
+            let object = Object::new_without_proto(mc);
+            object.set_native(
+                mc,
+                crate::avm1::NativeObject::NetConnection(
+                    crate::avm1::globals::netconnection::NetConnection::new(mc),
+                ),
+            );
+            ObjectHandle::stash_in_root_set(mc, &root.dynamic_root, object)
+        });
+        let swf_hash = "f".repeat(64);
+        let archive = player
+            .snapshot_avm1_object_archive(&connection, &swf_hash)
+            .expect("disconnected NetConnection wrapper should be archivable");
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        let restored_player = PlayerBuilder::new().build();
+        let mut restored_player = restored_player.lock().unwrap();
+        let handles = restored_player
+            .restore_avm1_object_archive(&archive, &swf_hash)
+            .expect("disconnected NetConnection wrapper should cold-restore");
+        let disconnected = restored_player.enter_arena(|_, root, _| {
+            let object = handles[0].fetch_from_root_set(&root.dynamic_root);
+            matches!(
+                object.native(),
+                crate::avm1::NativeObject::NetConnection(connection)
+                    if connection.handle().is_none()
+            )
+        });
+        assert!(disconnected);
+    }
+
+    #[test]
     fn player_round_trips_rooted_avm1_object_subgraph() {
         let player = PlayerBuilder::new().build();
         let mut player = player.lock().unwrap();
