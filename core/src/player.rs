@@ -2751,11 +2751,10 @@ impl Player {
             let local_connection_objects = context.local_connections.avm1_registration_roots();
             let avm2_local_connection_objects =
                 context.local_connections.avm2_registration_states();
-            let local_connection_messages = context.local_connections.avm1_queued_message_states();
+            let local_connection_messages = context.local_connections.queued_message_states();
             let active_net_stream_objects = context.stream_manager.archive_roots();
             if active_net_stream_objects.is_none()
                 || avm2_local_connection_objects.is_none()
-                || local_connection_messages.is_none()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.external_interface.has_runtime_state()
@@ -2877,11 +2876,14 @@ impl Player {
                 );
             }
             let mut local_connection_message_records = Vec::new();
-            for message in local_connection_messages.unwrap_or_default() {
+            for message in local_connection_messages {
                 let message = match message {
                     crate::local_connection::QueuedMessageArchiveState::Failure { source } => {
+                        let (source, source_domain_id) =
+                            snapshot_local_connection_source(source, context, &mut graph)?;
                         crate::player_state::LocalConnectionMessageArchiveRecord {
-                            source: source.snapshot_node(context.gc_context, &mut graph)?,
+                            source,
+                            source_domain_id,
                             kind: crate::player_state::LocalConnectionMessageArchiveKind::Failure,
                         }
                     }
@@ -2890,18 +2892,23 @@ impl Player {
                         connection_name,
                         method_name,
                         arguments,
-                    } => crate::player_state::LocalConnectionMessageArchiveRecord {
-                        source: source.snapshot_node(context.gc_context, &mut graph)?,
-                        kind: crate::player_state::LocalConnectionMessageArchiveKind::Message {
-                            connection_name: crate::player_state::SnapshotString::from_wstr(
-                                connection_name.as_wstr(),
-                            ),
-                            method_name: crate::player_state::SnapshotString::from_wstr(
-                                method_name.as_wstr(),
-                            ),
-                            arguments: encode_local_connection_arguments(arguments)?,
-                        },
-                    },
+                    } => {
+                        let (source, source_domain_id) =
+                            snapshot_local_connection_source(source, context, &mut graph)?;
+                        crate::player_state::LocalConnectionMessageArchiveRecord {
+                            source,
+                            source_domain_id,
+                            kind: crate::player_state::LocalConnectionMessageArchiveKind::Message {
+                                connection_name: crate::player_state::SnapshotString::from_wstr(
+                                    connection_name.as_wstr(),
+                                ),
+                                method_name: crate::player_state::SnapshotString::from_wstr(
+                                    method_name.as_wstr(),
+                                ),
+                                arguments: encode_local_connection_arguments(arguments)?,
+                            },
+                        }
+                    }
                 };
                 graph.add_root(message.source);
                 local_connection_message_records.push(message);
@@ -3162,10 +3169,6 @@ impl Player {
                 .local_connections
                 .avm2_registration_states()
                 .is_none()
-                || context
-                    .local_connections
-                    .avm1_queued_message_states()
-                    .is_none()
                 || context.net_connections.has_runtime_state()
                 || context.sockets.has_runtime_state()
                 || context.stream_manager.archive_roots().is_none()
@@ -5366,7 +5369,24 @@ impl Player {
                     }
                 }
                 for message in &archive_for_restore.local_connection_messages {
-                    let source = crate::avm1::Object::from_snapshot_node(&graph, message.source)?;
+                    let source = if let Some(domain_id) = message.source_domain_id {
+                        let object = crate::avm2::player_state::restore_object_root(
+                            &graph,
+                            message.source,
+                        )?;
+                        let crate::avm2::Object::LocalConnectionObject(object) = object else {
+                            return Err(crate::player_state::PlayerStateRestoreError::InvalidNodeData.into());
+                        };
+                        let domain = context
+                            .avm2
+                            .domain_by_id(context.gc_context, domain_id)
+                            .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?;
+                        crate::local_connection::LocalConnectionKind::Avm2(domain, object)
+                    } else {
+                        crate::local_connection::LocalConnectionKind::Avm1(
+                            crate::avm1::Object::from_snapshot_node(&graph, message.source)?,
+                        )
+                    };
                     let kind = match &message.kind {
                         crate::player_state::LocalConnectionMessageArchiveKind::Failure => {
                             crate::local_connection::QueuedMessageKind::Failure
@@ -5390,7 +5410,9 @@ impl Player {
                             }
                         }
                     };
-                    context.local_connections.restore_avm1_queued_message(source, kind);
+                    context
+                        .local_connections
+                        .restore_queued_message(source, kind);
                 }
                 for node_id in &archive_for_restore.active_net_stream_roots {
                     let net_stream = if graph.type_tag(*node_id)
@@ -6549,6 +6571,31 @@ fn decode_local_connection_arguments(
         .rev()
         .map(|element| element.value)
         .collect())
+}
+
+fn snapshot_local_connection_source<'gc>(
+    source: crate::local_connection::LocalConnectionKind<'gc>,
+    context: &mut UpdateContext<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<(crate::player_state::NodeId, Option<u32>), crate::player_state::PlayerStateGraphError>
+{
+    match source {
+        crate::local_connection::LocalConnectionKind::Avm1(source) => {
+            Ok((source.snapshot_node(context.gc_context, graph)?, None))
+        }
+        crate::local_connection::LocalConnectionKind::Avm2(domain, source) => {
+            let node_id = crate::avm2::player_state::snapshot_object_root(
+                crate::avm2::Object::LocalConnectionObject(source),
+                context,
+                graph,
+            )?;
+            let domain_id = context
+                .avm2
+                .domain_id(context.gc_context, domain)
+                .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            Ok((node_id, Some(domain_id)))
+        }
+    }
 }
 
 impl Drop for Player {
@@ -18827,10 +18874,36 @@ mod player_state_tests {
             );
             let name = crate::string::AvmString::new_utf8(activation.gc(), "_as3-cold-archive");
             assert!(local_connection.connect(&mut activation, name));
+            let domain_name = crate::local_connection::LocalConnections::get_domain(
+                activation.context.root_swf.url(),
+            );
+            activation.context.local_connections.send(
+                &domain_name,
+                (domain, local_connection),
+                name,
+                crate::string::AvmString::new_utf8(activation.gc(), "dispatch"),
+                vec![flash_lso::types::Value::Number(42.0)],
+            );
         });
 
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         assert_eq!(archive.avm2_local_connection_roots.len(), 1);
+        assert_eq!(archive.local_connection_messages.len(), 1);
+        assert!(
+            archive.local_connection_messages[0]
+                .source_domain_id
+                .is_some()
+        );
+        assert_eq!(
+            archive.local_connection_messages[0].source,
+            archive.avm2_local_connection_roots[0].node_id
+        );
+        let mut invalid_archive = archive.clone();
+        invalid_archive.local_connection_messages[0].source_domain_id = Some(u32::MAX);
+        assert_eq!(
+            invalid_archive.validate(),
+            Err(crate::player_state::PlayerStateArchiveError::InvalidArchive)
+        );
         assert_eq!(source.save_state_block_reason(), None);
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
@@ -18843,13 +18916,28 @@ mod player_state_tests {
         target.set_is_playing(false);
         target.restore_runtime_archive(&archive, &swf_hash).unwrap();
         let listener_restored = target.mutate_with_update_context(|context| {
-            context
+            let listener_restored = context
                 .local_connections
                 .has_listener(ruffle_wstr::WStr::from_units(b"_as3-cold-archive"))
                 && context
                     .local_connections
                     .avm2_registration_states()
                     .is_some_and(|listeners| listeners.len() == 1 && listeners[0].1.is_connected())
+                && context.local_connections.has_queued_messages();
+            let messages = context.local_connections.queued_message_states();
+            let message_restored = matches!(
+                messages.as_slice(),
+                [crate::local_connection::QueuedMessageArchiveState::Message {
+                    source: crate::local_connection::LocalConnectionKind::Avm2(_, source),
+                    connection_name,
+                    method_name,
+                    arguments,
+                }] if source.is_connected()
+                    && connection_name.as_wstr() == b"_as3-cold-archive"
+                    && method_name == b"dispatch"
+                    && matches!(arguments.as_slice(), [flash_lso::types::Value::Number(value)] if *value == 42.0)
+            );
+            listener_restored && message_restored
         });
         assert!(listener_restored);
         assert_eq!(target.save_state_block_reason(), None);

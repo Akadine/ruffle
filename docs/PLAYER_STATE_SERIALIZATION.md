@@ -167,19 +167,19 @@ or server-backed connections remain fail-closed because their native handles
 are process-local. Schema 74 archives queued AVM1 LocalConnection failures and
 messages, including their send-time connection key, callback name, and AMF
 arguments. Schema 75 archives AVM2 LocalConnection listener objects, callback
-clients, and their ApplicationDomain identities; AVM2-originated queued
-messages remain fail-closed.
+clients, and their ApplicationDomain identities. Schema 76 also archives
+AVM2-originated queued messages, including source-domain identity and AMF0
+arguments.
 
 Media decoder state without a supported replay path, active timeline audio
-streams, AVM2-originated queued LocalConnection messages, active NetConnections,
-socket wrappers, and host ExternalInterface callbacks/providers fail closed at
-capture; these roots are never silently dropped. AVM1/AVM2 NetStream source
-buffers can be saved before
-decoder consumption, and AVM1/AVM2 LocalConnection listener roots/handles
+streams, active NetConnections, socket wrappers, and host ExternalInterface
+callbacks/providers fail closed at capture; these roots are never silently
+dropped. AVM1/AVM2 NetStream source buffers can be saved before decoder
+consumption, and AVM1/AVM2 LocalConnection listener roots/handles
 restore, including AVM1 queued messages. Transaction rollback also checkpoints
 NetStream source/manager state and LocalConnection registrations, queued
-messages, and wrapper handles. Desktop disables Save State while unsupported active runtime
-roots are present. Completed one-off URL requests, URL buttons, and external
+messages, and wrapper handles. Desktop disables Save State while unsupported
+active runtime roots are present. Completed one-off URL requests, URL buttons, and external
 child SWFs do not permanently block saving. AudioManager global
 transform/buffer configuration and each DisplayObject's sound transform,
 scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.

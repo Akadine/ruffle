@@ -459,7 +459,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 75;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 76;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -635,8 +635,11 @@ pub struct Avm2SharedObjectArchiveRecord {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LocalConnectionMessageArchiveRecord {
-    /// AVM1 LocalConnection object that sent the message or receives its status.
+    /// LocalConnection object that sent the message or receives its status.
     pub source: NodeId,
+    /// Source ApplicationDomain ID when the source is an AVM2 LocalConnection.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_domain_id: Option<u32>,
     /// Failure is fixed at send time; messages retain their target and AMF arguments.
     pub kind: LocalConnectionMessageArchiveKind,
 }
@@ -1840,6 +1843,7 @@ impl PlayerStateArchive {
                     | 72
                     | 73
                     | 74
+                    | 75
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || !match self.header.version {
@@ -2224,7 +2228,20 @@ impl PlayerStateArchive {
                     .nodes
                     .iter()
                     .find(|node| node.id == message.source)
-                    .is_none_or(|node| node.payload["native"].as_str() != Some("local_connection"))
+                    .is_none_or(|node| {
+                        if message.source_domain_id.is_some() {
+                            node.type_tag
+                                != crate::avm2::player_state::LOCAL_CONNECTION_OBJECT_TYPE_TAG
+                        } else {
+                            node.payload["native"].as_str() != Some("local_connection")
+                        }
+                    })
+                || message.source_domain_id.is_some_and(|domain_id| {
+                    !self
+                        .avm2_domains
+                        .get(domain_id as usize)
+                        .is_some_and(|domain| domain.id == domain_id && domain.live)
+                })
                 || match &message.kind {
                     LocalConnectionMessageArchiveKind::Failure => false,
                     LocalConnectionMessageArchiveKind::Message {
