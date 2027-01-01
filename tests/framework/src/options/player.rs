@@ -17,7 +17,7 @@ pub struct PlayerOptions {
     with_audio: bool,
     with_video: bool,
     runtime: PlayerRuntime,
-    version: Option<u8>,
+    version: Option<PlayerVersion>,
     mode: Option<PlayerMode>,
     platform: Option<EmulatedPlatform>,
     allow_networking: Option<NetworkingAccessMode>,
@@ -117,7 +117,7 @@ impl PlayerOptions {
         }
     }
 
-    pub fn version(&self) -> Option<u8> {
+    pub fn version(&self) -> Option<PlayerVersion> {
         self.version
     }
 

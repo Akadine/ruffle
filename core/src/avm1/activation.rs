@@ -2542,7 +2542,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let id = id as usize;
         if let Some(reg) = self.local_registers.get(id) {
             return reg.get();
-        } else if !self.local_registers.is_empty() && self.context.player_version <= fp!("10") {
+        } else if !self.local_registers.is_empty() && self.context.player_version <= fp!("11.1") {
             // Old FP versions do not fall back to the global register set.
             return Value::Undefined;
         }
@@ -2574,7 +2574,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             true
         } else {
             // Old FP versions do not fall back to the global register set.
-            !self.local_registers.is_empty() && self.context.player_version <= fp!("10")
+            !self.local_registers.is_empty() && self.context.player_version <= fp!("11.1")
         }
     }
 
