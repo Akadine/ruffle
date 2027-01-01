@@ -1736,6 +1736,8 @@ impl PlayerStateArchive {
                     | 56
                     | 57
                     | 58
+                    | 59
+                    | 60
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -3000,6 +3002,12 @@ mod tests {
             let mut schema47 = archive.clone();
             schema47.version = 47;
             assert!(schema47.validate().is_ok());
+            let mut schema59 = archive.clone();
+            schema59.version = 59;
+            assert!(schema59.validate().is_ok());
+            let mut schema60 = archive.clone();
+            schema60.version = 60;
+            assert!(schema60.validate().is_ok());
         });
     }
 

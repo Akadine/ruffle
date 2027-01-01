@@ -17495,7 +17495,7 @@ mod player_state_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn full_runtime_archive_cold_restores_unprocessed_active_avm2_net_stream() {
+    fn full_runtime_archive_cold_restores_parsed_flv_header_with_attached_avm2_net_stream() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");
         let swf_hash = "f".repeat(64);
