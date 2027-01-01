@@ -206,7 +206,8 @@ frame. Schema 65 stores the effective PlayerVersion in full, including major,
 minor, build, and internal-build components. Desktop initializes a fresh Player
 with that version before preload, and core restore applies it before graph
 restore; legacy headers without a saved version preserve the target Player's
-configured version.
+configured version. If graph restoration fails late, the target's prior version
+is restored along with the other checkpointed runtime state.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear

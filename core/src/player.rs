@@ -15935,6 +15935,12 @@ mod player_state_tests {
         drop(source);
 
         let mut malformed_json = serde_json::to_value(&archive).unwrap();
+        malformed_json["header"]["player_version"] = serde_json::json!({
+            "major": 10,
+            "minor": 5,
+            "build": 0,
+            "internal_build": 0,
+        });
         malformed_json["drag_object"] = serde_json::json!({
             "target": {
                 "anchor": "stage",
@@ -15965,6 +15971,11 @@ mod player_state_tests {
             target
                 .restore_runtime_archive(&late_failure_archive, &swf_hash)
                 .is_err()
+        );
+        assert_eq!(target.player_version, crate::DEFAULT_PLAYER_VERSION);
+        assert_eq!(
+            target.mutate_with_update_context(|context| context.avm1.player_version()),
+            crate::DEFAULT_PLAYER_VERSION
         );
         let nested_marker_restored = target.mutate_with_update_context(|context| {
             let avm1_sound_restored = match context

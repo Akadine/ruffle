@@ -134,7 +134,8 @@ PlayerVersion (major, minor, build, and internal-build components). Restore
 initializes a fresh Desktop Player with that version before preload and applies
 it to the Player, AVM1, and AVM2 before rebuilding graph nodes, so a forced
 version such as 10.5 survives a cold restore. Legacy headers without a saved
-PlayerVersion leave the target Player's configured version unchanged.
+PlayerVersion leave the target Player's configured version unchanged; a failed
+late graph restore rolls back the target's prior PlayerVersion.
 
 Media decoder state without a supported replay path, active timeline audio
 streams, queued or AVM2 LocalConnections, active NetConnections, sockets, and host
