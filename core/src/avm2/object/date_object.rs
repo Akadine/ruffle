@@ -56,7 +56,7 @@ impl<'gc> DateObject<'gc> {
             mc,
             DateObjectData {
                 base: ScriptObjectData::new(class),
-                date_time: Cell::new(None),
+                date: Cell::new(Date::INVALID),
             },
         ))
     }

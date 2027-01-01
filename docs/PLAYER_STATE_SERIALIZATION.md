@@ -182,6 +182,9 @@ remaining curve rebased to the decoder cursor. Envelope points are validated for
 finite gains and strictly increasing sample positions; schema 76 archives remain
 readable. Event-sound loops and unsupported decoder/backend state remain
 fail-closed.
+Schema 78 stores the raw AVM2 Date timestamp bits, preserving fractional,
+out-of-chrono-range, and invalid Date values; earlier archives' integer
+`timestamp_ms` payloads remain readable.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
