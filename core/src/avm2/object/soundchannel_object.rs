@@ -70,6 +70,7 @@ pub enum SoundChannelData {
     },
     Loaded {
         sound_instance: SoundInstanceHandle,
+        sound_transform: SoundTransform,
     },
 }
 
@@ -114,7 +115,7 @@ impl<'gc> SoundChannelObject<'gc> {
         // playing, the position is its duration.
         let sound_channel_data = self.0.sound_channel_data.borrow();
 
-        if let SoundChannelData::Loaded { sound_instance } = &*sound_channel_data
+        if let SoundChannelData::Loaded { sound_instance, .. } = &*sound_channel_data
             && let Some(pos) = context.audio.get_sound_position(*sound_instance)
         {
             self.0.position.set(pos);
@@ -133,7 +134,7 @@ impl<'gc> SoundChannelObject<'gc> {
         let sound_channel_data = self.0.sound_channel_data.borrow();
         match &*sound_channel_data {
             SoundChannelData::NotLoaded { .. } => None,
-            SoundChannelData::Loaded { sound_instance } => Some(*sound_instance),
+            SoundChannelData::Loaded { sound_instance, .. } => Some(*sound_instance),
         }
     }
 
@@ -148,18 +149,23 @@ impl<'gc> SoundChannelObject<'gc> {
                 sound_transform,
                 should_stop,
             } => {
-                if let Some(sound_transform) = sound_transform {
-                    context.set_local_sound_transform(instance, *sound_transform);
-                }
+                let sound_transform = sound_transform.unwrap_or_else(|| {
+                    context
+                        .local_sound_transform(instance)
+                        .copied()
+                        .unwrap_or_default()
+                });
+                context.set_local_sound_transform(instance, sound_transform);
 
                 if *should_stop {
                     context.stop_sound(instance);
                 }
                 *sound_channel_data = SoundChannelData::Loaded {
                     sound_instance: instance,
+                    sound_transform,
                 }
             }
-            SoundChannelData::Loaded { sound_instance } => {
+            SoundChannelData::Loaded { sound_instance, .. } => {
                 panic!(
                     "Tried to replace loaded sound instance {sound_instance:?} with {instance:?}"
                 )
@@ -167,16 +173,13 @@ impl<'gc> SoundChannelObject<'gc> {
         }
     }
 
-    pub fn sound_transform(self, activation: &mut Activation<'_, 'gc>) -> Option<SoundTransform> {
+    pub fn sound_transform(self, _activation: &mut Activation<'_, 'gc>) -> Option<SoundTransform> {
         let sound_channel_data = self.0.sound_channel_data.borrow();
         match *sound_channel_data {
             SoundChannelData::NotLoaded {
                 sound_transform, ..
             } => sound_transform,
-            SoundChannelData::Loaded { sound_instance } => activation
-                .context
-                .local_sound_transform(sound_instance)
-                .cloned(),
+            SoundChannelData::Loaded { sound_transform, .. } => Some(sound_transform),
         }
     }
 
@@ -192,7 +195,11 @@ impl<'gc> SoundChannelObject<'gc> {
             } => {
                 *sound_transform = Some(new_sound_transform);
             }
-            SoundChannelData::Loaded { sound_instance } => {
+            SoundChannelData::Loaded {
+                sound_instance,
+                sound_transform,
+            } => {
+                *sound_transform = new_sound_transform;
                 activation
                     .context
                     .set_local_sound_transform(*sound_instance, new_sound_transform);
@@ -209,7 +216,7 @@ impl<'gc> SoundChannelObject<'gc> {
             } => {
                 *should_stop = true;
             }
-            SoundChannelData::Loaded { sound_instance } => {
+            SoundChannelData::Loaded { sound_instance, .. } => {
                 activation.context.stop_sound(*sound_instance);
             }
         }
