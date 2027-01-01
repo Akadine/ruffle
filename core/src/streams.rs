@@ -21,8 +21,8 @@ use flv_rs::{
     AudioData as FlvAudioData, AudioDataType as FlvAudioDataType, Error as FlvError, FlvReader,
     FrameType as FlvFrameType, Header as FlvHeader, ScriptData as FlvScriptData,
     SoundFormat as FlvSoundFormat, SoundRate as FlvSoundRate, SoundSize as FlvSoundSize,
-    SoundType as FlvSoundType, Tag as FlvTag, TagData as FlvTagData, Value as FlvValue,
-    VideoData as FlvVideoData, VideoPacket as FlvVideoPacket,
+    SoundType as FlvSoundType, Tag as FlvTag, TagData as FlvTagData, TypeFlags as FlvTypeFlags,
+    Value as FlvValue, VideoData as FlvVideoData, VideoPacket as FlvVideoPacket,
 };
 use gc_arena::barrier::unlock;
 use gc_arena::{Collect, DynamicRoot, Gc, Lock, Mutation, Rootable};
@@ -204,7 +204,6 @@ impl NetStreamHandle {
 pub enum NetStreamType {
     /// The stream is an FLV.
     Flv {
-        #[expect(dead_code)] // set but never read
         header: FlvHeader,
 
         /// The currently playing video track's stream instance.
@@ -304,13 +303,23 @@ pub(crate) struct NetStreamRestoreState<'gc> {
     source: NetStreamSource,
 }
 
-/// Portable subset of a NetStream whose source bytes have not entered a media
-/// decoder yet. Parsed FLV/video/audio decoder state is intentionally excluded.
+/// Portable NetStream state before media decoding consumes the stream. An
+/// FLV header may have been parsed, but frames/audio packets must not be read.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NetStreamArchiveState {
     buffer: Vec<u8>,
     expected_length: Option<usize>,
     buffer_time_bits: u64,
+    offset: usize,
+    preload_offset: usize,
+    flv_header: Option<FlvHeaderSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct FlvHeaderSnapshot {
+    version: u8,
+    type_flags: u8,
+    data_offset: u32,
 }
 
 impl NetStreamArchiveState {
@@ -319,6 +328,13 @@ impl NetStreamArchiveState {
             "buffer": self.buffer,
             "expected_length": self.expected_length,
             "buffer_time_bits": self.buffer_time_bits,
+            "offset": self.offset,
+            "preload_offset": self.preload_offset,
+            "flv_header": self.flv_header.as_ref().map(|header| serde_json::json!({
+                "version": header.version,
+                "type_flags": header.type_flags,
+                "data_offset": header.data_offset,
+            })),
         })
     }
 
@@ -334,10 +350,34 @@ impl NetStreamArchiveState {
             .transpose()
             .ok()?;
         let buffer_time_bits = value["buffer_time_bits"].as_u64()?;
+        let parse_optional_usize = |field: &str| match value.get(field) {
+            None => Some(0),
+            Some(value) => value.as_u64().and_then(|value| usize::try_from(value).ok()),
+        };
+        let offset = parse_optional_usize("offset")?;
+        let preload_offset = parse_optional_usize("preload_offset")?;
+        let flv_header = if value["flv_header"].is_null() {
+            None
+        } else {
+            Some(FlvHeaderSnapshot {
+                version: value["flv_header"]["version"]
+                    .as_u64()
+                    .and_then(|value| u8::try_from(value).ok())?,
+                type_flags: value["flv_header"]["type_flags"]
+                    .as_u64()
+                    .and_then(|value| u8::try_from(value).ok())?,
+                data_offset: value["flv_header"]["data_offset"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())?,
+            })
+        };
         Some(Self {
             buffer,
             expected_length,
             buffer_time_bits,
+            offset,
+            preload_offset,
+            flv_header,
         })
     }
 }
@@ -359,12 +399,26 @@ impl Default for NetStreamSource {
 }
 
 impl<'gc> NetStream<'gc> {
-    /// Capture a source buffer only before FLV/media decoding has begun.
+    /// Capture a source buffer before FLV frames or media packets are decoded.
     pub(crate) fn cold_archive_state(self) -> Option<NetStreamArchiveState> {
         let source = self.source();
-        if source.offset.get() != 0
-            || source.preload_offset.get() != 0
-            || source.stream_type.borrow().is_some()
+        let flv_header = match source.stream_type.borrow().as_ref() {
+            None if source.offset.get() == 0 && source.preload_offset.get() == 0 => None,
+            Some(NetStreamType::Flv {
+                header,
+                video_stream: None,
+                frame_id: 0,
+            }) => Some(FlvHeaderSnapshot {
+                version: header.version,
+                type_flags: header.type_flags.bits(),
+                data_offset: header.data_offset,
+            }),
+            _ => return None,
+        };
+        if source.offset.get() > source.buffer.borrow().as_slice().data().len()
+            || source.preload_offset.get() > source.offset.get()
+            || (flv_header.is_none()
+                && (source.offset.get() != 0 || source.preload_offset.get() != 0))
             || source.stream_time.get() != 0.0
             || source.queued_seek_time.get().is_some()
             || source.audio_stream.borrow().is_some()
@@ -384,6 +438,9 @@ impl<'gc> NetStream<'gc> {
             buffer: source.buffer.borrow().as_slice().data().to_vec(),
             expected_length: source.expected_length.get(),
             buffer_time_bits: self.0.buffer_time.get().to_bits(),
+            offset: source.offset.get(),
+            preload_offset: source.preload_offset.get(),
+            flv_header,
         })
     }
 
@@ -395,10 +452,18 @@ impl<'gc> NetStream<'gc> {
     ) {
         let source = NetStreamSource {
             buffer: RefCell::new(Buffer::from(state.buffer)),
-            offset: Cell::new(0),
+            offset: Cell::new(state.offset),
             expected_length: Cell::new(state.expected_length),
-            preload_offset: Cell::new(0),
-            stream_type: RefCell::new(None),
+            preload_offset: Cell::new(state.preload_offset),
+            stream_type: RefCell::new(state.flv_header.map(|header| NetStreamType::Flv {
+                header: FlvHeader {
+                    version: header.version,
+                    type_flags: FlvTypeFlags::from_bits_retain(header.type_flags),
+                    data_offset: header.data_offset,
+                },
+                video_stream: None,
+                frame_id: 0,
+            })),
             stream_time: Cell::new(0.0),
             queued_seek_time: Cell::new(None),
             audio_stream: RefCell::new(None),

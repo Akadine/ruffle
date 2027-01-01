@@ -117,8 +117,10 @@ properties/slots, default client identity, and active manager membership.
 Schema 60 adds structural AVM1 display-tree links to graph-backed AVM2 Video
 StageObjects, so attached Video instances can be recreated in a cold Player
 while preserving the AVM2 wrapper and pre-decode NetStream identity/manager
-state. Parsed FLV and consumed audio/video decoder state, embedded SWF video
-streams, and external/decoded media remain fail-closed.
+state. Schema 61 also preserves an already-parsed FLV header and its source
+cursor before any media tag is consumed. FLV frame/audio-tag parsing and
+consumed audio/video decoder state, embedded SWF video streams, and external
+media remain fail-closed.
 
 Decoded/consumed `StreamManager` NetStreams, active timeline audio streams,
 queued or AVM2 LocalConnections, active NetConnections, sockets, and host

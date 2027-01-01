@@ -17538,9 +17538,13 @@ mod player_state_tests {
                 crate::avm2::object::NetStreamObject::from_snapshot_shell(activation.gc(), class);
             let net_stream = object.netstream();
             net_stream.set_buffer_time(1.75);
-            let mut bytes = vec![0x46, 0x4c, 0x56, 4, 5, 6, 7];
+            let mut bytes = vec![
+                0x46, 0x4c, 0x56, 1, 5, 0, 0, 0, 9, // FLV header
+                0, 0, 0, 0, // PreviousTagSize0
+            ];
             net_stream.load_buffer(activation.context, &mut bytes);
-            assert_eq!(net_stream.bytes_loaded(), 7);
+            assert_eq!(net_stream.bytes_loaded(), 13);
+            assert!(net_stream.sniff_stream_type(activation.context));
             crate::streams::StreamManager::activate(activation.context, net_stream);
             let root = activation.context.stage.root_clip().expect("root clip");
             let video =
@@ -17584,10 +17588,16 @@ mod player_state_tests {
                     let video = display.as_video()?;
                     let (width, height, stream) = video.snapshot_archive_state()?;
                     let stream = stream?;
-                    Some((width, height, stream.bytes_loaded(), stream.buffer_time()))
+                    Some((
+                        width,
+                        height,
+                        stream.bytes_loaded(),
+                        stream.buffer_time(),
+                        !stream.sniff_stream_type(context),
+                    ))
                 })
         });
-        assert_eq!(restored_state, Some((192, 108, 7, 1.75)));
+        assert_eq!(restored_state, Some((192, 108, 13, 1.75, true)));
         assert_eq!(target.save_state_block_reason(), None);
         let restored_archive = target.snapshot_runtime_archive(&swf_hash).unwrap();
         assert_eq!(restored_archive.active_net_stream_roots.len(), 1);
