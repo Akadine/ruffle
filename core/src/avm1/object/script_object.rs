@@ -721,6 +721,26 @@ impl<'gc> Object<'gc> {
                 None,
                 TextFormatSnapshot::from_format(&format.borrow()).to_json_value(),
             ),
+            NativeObject::BlurFilter(filter) => {
+                let (blur_x_bits, blur_y_bits, quality) = filter.snapshot_state();
+                if !f64::from_bits(blur_x_bits).is_finite()
+                    || !f64::from_bits(blur_y_bits).is_finite()
+                    || !(0..=15).contains(&quality)
+                {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "blur_filter",
+                    true,
+                    None,
+                    json!({
+                        "blur_x_bits": blur_x_bits,
+                        "blur_y_bits": blur_y_bits,
+                        "quality": quality,
+                    }),
+                )
+            }
             NativeObject::StyleSheet(style_sheet) => {
                 let mut styles = style_sheet
                     .style_sheet()
@@ -2399,6 +2419,16 @@ fn style_sheet_styles_from_json(
     (styles.len() == style_count).then_some(styles)
 }
 
+fn blur_filter_state_from_json(value: &serde_json::Value) -> Option<(u64, u64, i32)> {
+    let blur_x_bits = value.get("blur_x_bits")?.as_u64()?;
+    let blur_y_bits = value.get("blur_y_bits")?.as_u64()?;
+    let quality = i32::try_from(value.get("quality")?.as_i64()?).ok()?;
+    (f64::from_bits(blur_x_bits).is_finite()
+        && f64::from_bits(blur_y_bits).is_finite()
+        && (0..=15).contains(&quality))
+    .then_some((blur_x_bits, blur_y_bits, quality))
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2449,6 +2479,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             Some("style_sheet")
                 if style_sheet_styles_from_json(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("blur_filter")
+                if blur_filter_state_from_json(&payload["native_value"]).is_some() =>
             {
                 NativeObject::None
             }
@@ -2710,6 +2745,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 }
                 Some(NativeObject::StyleSheet(style_sheet))
             }
+            Some("blur_filter") => Some(NativeObject::BlurFilter(
+                crate::avm1::globals::blur_filter::BlurFilter::from_snapshot_state(
+                    mc,
+                    blur_filter_state_from_json(&record.payload["native_value"])
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+            )),
             Some("xml") => {
                 let id_map_id =
                     snapshot_node_id_from_json(&record.payload["native_value"]["id_map"])?;
