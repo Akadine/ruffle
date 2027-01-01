@@ -121,8 +121,9 @@ state. Schema 61 also preserves an already-parsed FLV header and its source
 cursor before any media tag is consumed. Schema 62 preserves active FLV audio
 substream chunk ranges, format, and decoder position for NetStreams when the
 audio backend can replay compressed substreams. Unsupported audio backends,
-decoded video frames, embedded SWF video streams, and external media remain
-fail-closed.
+decoded NetStream video frames, and external media remain fail-closed. Schema
+63 preserves embedded SWF Video frame cursors and reconstructs the decoded
+frame by seeking in the restored SWF movie.
 
 Decoded video/embedded media, active timeline audio streams, queued or AVM2
 LocalConnections, active NetConnections, sockets, and host

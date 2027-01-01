@@ -9643,8 +9643,18 @@ mod player_state_tests {
                 node.type_tag == "ruffle.avm2.character_stage_object.v1"
                     && node.payload["display_kind"] == "video"
                     && node.payload["video_state"]
-                        == serde_json::json!({"width":192,"height":108,"net_stream_node":null})
+                        == serde_json::json!({"width":192,"height":108,"net_stream_node":null,"source_kind":"unconnected","swf_frame":null})
             }));
+            let mut legacy_video_archive = archive.clone();
+            legacy_video_archive.version = 62;
+            for node in &mut legacy_video_archive.nodes {
+                if node.payload["display_kind"] == "video" {
+                    let video_state = node.payload["video_state"].as_object_mut().unwrap();
+                    video_state.remove("source_kind");
+                    video_state.remove("swf_frame");
+                }
+            }
+            assert!(legacy_video_archive.validate().is_ok());
             let codecs =
                 crate::avm2::player_state::player_state_node_codecs(context, &archive).unwrap();
             let codec_refs = codecs
@@ -17587,6 +17597,12 @@ mod player_state_tests {
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         assert_eq!(archive.active_net_stream_roots.len(), 1);
         assert_eq!(source.save_state_block_reason(), None);
+        assert!(archive.nodes.iter().any(|node| {
+            node.type_tag == "ruffle.avm2.character_stage_object.v1"
+                && node.payload["display_kind"] == "video"
+                && node.payload["video_state"]["source_kind"] == "net_stream"
+                && node.payload["video_state"]["swf_frame"].is_null()
+        }));
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
 
@@ -17603,11 +17619,14 @@ mod player_state_tests {
                 .iter_render_list()
                 .find_map(|display| {
                     let video = display.as_video()?;
-                    let (width, height, stream) = video.snapshot_archive_state()?;
-                    let stream = stream?;
+                    let state = video.snapshot_archive_state()?;
+                    let crate::display_object::VideoArchiveSource::NetStream(stream) = state.source
+                    else {
+                        return None;
+                    };
                     Some((
-                        width,
-                        height,
+                        state.width,
+                        state.height,
                         stream.bytes_loaded(),
                         stream.buffer_time(),
                         !stream.sniff_stream_type(context),
@@ -17786,7 +17805,10 @@ mod player_state_tests {
             }) else {
                 return Err("video");
             };
-            let Some((_, _, Some(stream))) = video.snapshot_archive_state() else {
+            let Some(state) = video.snapshot_archive_state() else {
+                return Err("video stream state");
+            };
+            let crate::display_object::VideoArchiveSource::NetStream(stream) = state.source else {
                 return Err("video stream state");
             };
             stream.tick(context, FloatDuration::ZERO);

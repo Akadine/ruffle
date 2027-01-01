@@ -2054,7 +2054,24 @@ pub(crate) fn validate_video_runtime_state(value: &serde_json::Value) -> bool {
             .and_then(|id| u32::try_from(id).ok())
             .and_then(NodeId::from_u32)
             .is_some();
+    let source_kind = match value.get("source_kind") {
+        Some(source_kind) if !source_kind.is_null() => source_kind.as_str(),
+        _ => Some(if value["net_stream_node"].is_null() {
+            "unconnected"
+        } else {
+            "net_stream"
+        }),
+    };
+    let frame_is_valid = value["swf_frame"].is_null()
+        || value["swf_frame"]
+            .as_u64()
+            .and_then(|frame| u32::try_from(frame).ok())
+            .is_some();
     stream_node_is_valid
+        && frame_is_valid
+        && matches!(source_kind, Some("unconnected" | "net_stream" | "swf"))
+        && ((source_kind == Some("net_stream")) == !value["net_stream_node"].is_null())
+        && (source_kind == Some("swf") || value["swf_frame"].is_null())
         && value["width"]
             .as_i64()
             .and_then(|width| i32::try_from(width).ok())
@@ -3935,9 +3952,11 @@ fn snapshot_character_stage_object<'gc>(
     let mut video_net_stream_node = None;
     let (edit_text_state, bitmap_state, edit_text_style_sheet, video_state) = match display {
         DisplayObject::Video(video) => {
-            let (width, height, stream) = video
+            let video_state = video
                 .snapshot_archive_state()
                 .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+            let width = video_state.width;
+            let height = video_state.height;
             if width <= 0
                 || height <= 0
                 || !crate::bitmap::is_size_valid(
@@ -3948,18 +3967,27 @@ fn snapshot_character_stage_object<'gc>(
             {
                 return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
             }
-            if let Some(stream) = stream {
-                let Some(crate::streams::NetStreamArchiveRoot::Avm2(stream_object)) =
-                    stream.cold_archive_root()
-                else {
-                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-                };
-                video_net_stream_node = Some(snapshot_object_root(
-                    Object::NetStreamObject(stream_object),
-                    context,
-                    graph,
-                )?);
-            }
+            let source_kind = match &video_state.source {
+                crate::display_object::VideoArchiveSource::Unconnected => "unconnected",
+                crate::display_object::VideoArchiveSource::NetStream(stream) => {
+                    let Some(crate::streams::NetStreamArchiveRoot::Avm2(stream_object)) =
+                        stream.cold_archive_root()
+                    else {
+                        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                    };
+                    video_net_stream_node = Some(snapshot_object_root(
+                        Object::NetStreamObject(stream_object),
+                        context,
+                        graph,
+                    )?);
+                    "net_stream"
+                }
+                crate::display_object::VideoArchiveSource::Swf { .. } => "swf",
+            };
+            let swf_frame = match &video_state.source {
+                crate::display_object::VideoArchiveSource::Swf { decoded_frame } => *decoded_frame,
+                _ => None,
+            };
             (
                 serde_json::Value::Null,
                 serde_json::Value::Null,
@@ -3968,6 +3996,8 @@ fn snapshot_character_stage_object<'gc>(
                     "width":width,
                     "height":height,
                     "net_stream_node":video_net_stream_node.map(NodeId::get),
+                    "source_kind":source_kind,
+                    "swf_frame":swf_frame,
                 }),
             )
         }
@@ -4173,11 +4203,29 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
         let DisplayObject::Video(video) = stage_object.display_object() else {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         };
-        let (width, height, _) = video
+        let video_state = video
             .snapshot_archive_state()
             .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
-        if payload["video_state"]["width"].as_i64() != Some(width as i64)
-            || payload["video_state"]["height"].as_i64() != Some(height as i64)
+        if payload["video_state"]["width"].as_i64() != Some(video_state.width as i64)
+            || payload["video_state"]["height"].as_i64() != Some(video_state.height as i64)
+        {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        let target_source_kind = match video_state.source {
+            crate::display_object::VideoArchiveSource::Unconnected => "unconnected",
+            crate::display_object::VideoArchiveSource::NetStream(_) => "net_stream",
+            crate::display_object::VideoArchiveSource::Swf { .. } => "swf",
+        };
+        let saved_source_kind = match payload["video_state"].get("source_kind") {
+            Some(source_kind) if !source_kind.is_null() => source_kind.as_str(),
+            _ => Some(if payload["video_state"]["net_stream_node"].is_null() {
+                "unconnected"
+            } else {
+                "net_stream"
+            }),
+        };
+        if saved_source_kind != Some(target_source_kind)
+            && !(saved_source_kind == Some("net_stream") && target_source_kind == "unconnected")
         {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
@@ -4193,6 +4241,13 @@ pub(crate) fn restore_character_stage_object_runtime_state<'gc>(
                 return Err(PlayerStateRestoreError::NodeTypeMismatch);
             };
             video.attach_netstream(context, net_stream.netstream());
+        }
+        if !payload["video_state"]["swf_frame"].is_null() {
+            let frame = payload["video_state"]["swf_frame"]
+                .as_u64()
+                .and_then(|frame| u32::try_from(frame).ok())
+                .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+            video.seek(context, frame);
         }
         return Ok(());
     }

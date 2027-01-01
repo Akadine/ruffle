@@ -412,7 +412,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 62;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 63;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -1739,6 +1739,7 @@ impl PlayerStateArchive {
                     | 59
                     | 60
                     | 61
+                    | 62
                     | PLAYER_STATE_ARCHIVE_VERSION
             )
             || self.header.version != PLAYER_STATE_HEADER_VERSION
@@ -3012,6 +3013,9 @@ mod tests {
             let mut schema61 = archive.clone();
             schema61.version = 61;
             assert!(schema61.validate().is_ok());
+            let mut schema62 = archive.clone();
+            schema62.version = 62;
+            assert!(schema62.validate().is_ok());
         });
     }
 

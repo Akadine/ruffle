@@ -129,6 +129,18 @@ pub struct SwfVideoSource {
     frames: RefCell<BTreeMap<u32, (usize, usize)>>,
 }
 
+pub(crate) struct VideoArchiveState<'gc> {
+    pub width: i32,
+    pub height: i32,
+    pub source: VideoArchiveSource<'gc>,
+}
+
+pub(crate) enum VideoArchiveSource<'gc> {
+    Unconnected,
+    NetStream(NetStream<'gc>),
+    Swf { decoded_frame: Option<u32> },
+}
+
 impl<'gc> Video<'gc> {
     /// Construct a Video object that is tied to a SWF file's video stream.
     pub fn from_swf_tag(
@@ -206,33 +218,62 @@ impl<'gc> Video<'gc> {
     /// when this Video has an external or decoded stream attached.
     pub(crate) fn snapshot_unconnected_state(self) -> Option<(i32, i32)> {
         self.snapshot_archive_state()
-            .filter(|(_, _, stream)| stream.is_none())
-            .map(|(width, height, _)| (width, height))
+            .filter(|state| matches!(&state.source, VideoArchiveSource::Unconnected))
+            .map(|state| (state.width, state.height))
     }
 
-    /// Return the fixed-size state and optional pre-decode AVM2 NetStream
-    /// supported by the runtime archive.
-    pub(crate) fn snapshot_archive_state(self) -> Option<(i32, i32, Option<NetStream<'gc>>)> {
-        let stream = match self.0.source.get() {
-            VideoSource::Unconnected => None,
+    /// Return the fixed-size state and replayable source cursor supported by
+    /// the runtime archive.
+    pub(crate) fn snapshot_archive_state(self) -> Option<VideoArchiveState<'gc>> {
+        let source = match self.0.source.get() {
+            VideoSource::Unconnected => {
+                if !matches!(self.0.stream.get(), VideoStream::Uninstantiated(0))
+                    || !self.0.keyframes.borrow().is_empty()
+                    || self.0.decoded_frame.borrow().is_some()
+                {
+                    return None;
+                }
+                VideoArchiveSource::Unconnected
+            }
             VideoSource::NetStream { stream }
                 if matches!(
                     stream.cold_archive_root(),
                     Some(crate::streams::NetStreamArchiveRoot::Avm2(_))
                 ) && stream.last_decoded_bitmap().is_none() =>
             {
-                Some(stream)
+                if !matches!(self.0.stream.get(), VideoStream::Uninstantiated(0))
+                    || !self.0.keyframes.borrow().is_empty()
+                    || self.0.decoded_frame.borrow().is_some()
+                {
+                    return None;
+                }
+                VideoArchiveSource::NetStream(stream)
             }
-            VideoSource::NetStream { .. } | VideoSource::Swf(_) => return None,
+            VideoSource::Swf(swf_source) => {
+                let decoded_frame = self
+                    .0
+                    .decoded_frame
+                    .borrow()
+                    .as_ref()
+                    .map(|(frame, _)| *frame);
+                match (self.0.stream.get(), decoded_frame) {
+                    (VideoStream::Uninstantiated(0), None) => {}
+                    (VideoStream::Instantiated(_), Some(_)) => {}
+                    _ => return None,
+                }
+                if swf_source.streamdef.codec == VideoCodec::None {
+                    return None;
+                }
+                VideoArchiveSource::Swf { decoded_frame }
+            }
+            VideoSource::NetStream { .. } => return None,
         };
-        if !matches!(self.0.stream.get(), VideoStream::Uninstantiated(0))
-            || !self.0.keyframes.borrow().is_empty()
-            || self.0.decoded_frame.borrow().is_some()
-        {
-            return None;
-        }
         let (width, height) = self.0.size.get();
-        Some((width, height, stream))
+        Some(VideoArchiveState {
+            width,
+            height,
+            source,
+        })
     }
 
     /// Reconnect the AVM2 identity after a Video and its StageObject shell have

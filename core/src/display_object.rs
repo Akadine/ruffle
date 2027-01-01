@@ -72,6 +72,7 @@ pub use stage::{Stage, StageAlign, StageDisplayState, StageScaleMode, WindowMode
 pub use text::{Text, TextSnapshot};
 pub use text_line::TextLine;
 pub use video::Video;
+pub(crate) use video::VideoArchiveSource;
 
 use self::loader_display::LoaderDisplayWeak;
 
