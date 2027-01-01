@@ -19370,6 +19370,119 @@ mod player_state_tests {
     }
 
     #[test]
+    fn full_runtime_archive_cold_restores_avm1_bevel_filter_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/button_nested/test.swf");
+        let swf_hash = "d".repeat(64);
+        let state = (
+            14.75f64.to_bits(),
+            (-2.25f64).to_bits(),
+            0x12_34_56,
+            0x63,
+            0xa1_b2_c3,
+            0xe7,
+            7,
+            true,
+            (-10.5f64).to_bits(),
+            23.75f64.to_bits(),
+            0x4567,
+            crate::avm1::globals::bevel_filter::BevelFilterType::Full,
+        );
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        while !source.preload(&mut ExecutionLimit::none()) {}
+        source.set_is_playing(true);
+        source.run_frame();
+        source.set_is_playing(false);
+        source.mutate_with_update_context(|context| {
+            let filter =
+                crate::avm1::globals::bevel_filter::BevelFilter::from_snapshot_archive_state(
+                    context.gc_context,
+                    state,
+                );
+            let filter_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            filter_object.set_native(
+                context.gc_context,
+                crate::avm1::NativeObject::BevelFilter(filter),
+            );
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "archiveBevelFilter"),
+                    crate::avm1::Value::Object(filter_object),
+                    crate::avm1::Attribute::empty(),
+                );
+        });
+
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        let filter_node = archive
+            .nodes
+            .iter()
+            .find(|node| node.payload["native"] == "bevel_filter")
+            .expect("archive should preserve AVM1 BevelFilter state");
+        assert_eq!(
+            filter_node.payload["native_value"]["distance_bits"],
+            state.0
+        );
+        assert_eq!(filter_node.payload["native_value"]["angle_bits"], state.1);
+        assert_eq!(filter_node.payload["native_value"]["highlight"], state.2);
+        assert_eq!(
+            filter_node.payload["native_value"]["highlight_alpha"],
+            state.3
+        );
+        assert_eq!(filter_node.payload["native_value"]["shadow"], state.4);
+        assert_eq!(filter_node.payload["native_value"]["shadow_alpha"], state.5);
+        assert_eq!(filter_node.payload["native_value"]["quality"], state.6);
+        assert_eq!(filter_node.payload["native_value"]["knockout"], state.7);
+        assert_eq!(filter_node.payload["native_value"]["blur_x_bits"], state.8);
+        assert_eq!(filter_node.payload["native_value"]["blur_y_bits"], state.9);
+        assert_eq!(filter_node.payload["native_value"]["strength"], state.10);
+        assert_eq!(filter_node.payload["native_value"]["type"], 2);
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        while !restored.preload(&mut ExecutionLimit::none()) {}
+        restored.set_is_playing(true);
+        restored.run_frame();
+        restored.set_is_playing(false);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_state = restored.mutate_with_update_context(|context| {
+            let Some(crate::avm1::Value::Object(object)) = context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "archiveBevelFilter",
+                ))
+            else {
+                return None;
+            };
+            let crate::avm1::NativeObject::BevelFilter(filter) = object.native() else {
+                return None;
+            };
+            Some(filter.snapshot_archive_state())
+        });
+        assert_eq!(restored_state, Some(state));
+    }
+
+    #[test]
     fn full_runtime_archive_cold_restores_avm2_shared_object_registry() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");

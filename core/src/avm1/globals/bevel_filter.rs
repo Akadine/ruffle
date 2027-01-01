@@ -8,7 +8,7 @@ use ruffle_macros::Avm1Enum;
 use std::cell::Cell;
 use swf::{BevelFilterFlags, Color, Fixed8, Fixed16, GradientFilterFlags};
 
-#[derive(Copy, Clone, Debug, Collect, Avm1Enum)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Collect, Avm1Enum)]
 #[collect(no_drop)]
 pub enum BevelFilterType {
     #[avm1_variant("inner")]
@@ -180,6 +180,86 @@ impl<'gc> BevelFilter<'gc> {
 
     pub(crate) fn snapshot_state(self) -> BevelFilterRestoreState {
         BevelFilterRestoreState(self.0.as_ref().clone())
+    }
+
+    pub(crate) fn snapshot_archive_state(
+        self,
+    ) -> (
+        u64,
+        u64,
+        u32,
+        u8,
+        u32,
+        u8,
+        i32,
+        bool,
+        u64,
+        u64,
+        u16,
+        BevelFilterType,
+    ) {
+        (
+            self.0.distance.get().to_bits(),
+            self.0.angle.get().to_bits(),
+            self.0.highlight.get().to_rgb(),
+            self.0.highlight.get().a,
+            self.0.shadow.get().to_rgb(),
+            self.0.shadow.get().a,
+            self.0.quality.get(),
+            self.0.knockout.get(),
+            self.0.blur_x.get().to_bits(),
+            self.0.blur_y.get().to_bits(),
+            self.0.strength.get(),
+            self.0.type_.get(),
+        )
+    }
+
+    pub(crate) fn from_snapshot_archive_state(
+        mc: &Mutation<'gc>,
+        state: (
+            u64,
+            u64,
+            u32,
+            u8,
+            u32,
+            u8,
+            i32,
+            bool,
+            u64,
+            u64,
+            u16,
+            BevelFilterType,
+        ),
+    ) -> Self {
+        let (
+            distance,
+            angle,
+            highlight,
+            highlight_alpha,
+            shadow,
+            shadow_alpha,
+            quality,
+            knockout,
+            blur_x,
+            blur_y,
+            strength,
+            type_,
+        ) = state;
+        let filter = Self(Gc::new(mc, Default::default()));
+        filter.0.distance.set(f64::from_bits(distance));
+        filter.0.angle.set(f64::from_bits(angle));
+        filter
+            .0
+            .highlight
+            .set(Color::from_rgb(highlight, highlight_alpha));
+        filter.0.shadow.set(Color::from_rgb(shadow, shadow_alpha));
+        filter.0.quality.set(quality);
+        filter.0.knockout.set(knockout);
+        filter.0.blur_x.set(f64::from_bits(blur_x));
+        filter.0.blur_y.set(f64::from_bits(blur_y));
+        filter.0.strength.set(strength);
+        filter.0.type_.set(type_);
+        filter
     }
 
     pub(crate) fn restore_state(self, state: BevelFilterRestoreState) {
