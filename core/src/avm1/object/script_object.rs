@@ -37,7 +37,7 @@ use crate::avm1::runtime::TextFormatSnapshot;
 use crate::avm1::xml::XmlNodeRestoreBackup;
 use crate::avm1::{Avm1ValueSnapshot, ObjectPtr, Value};
 use crate::backend::audio::{SoundHandle, SoundInstanceHandle};
-use crate::bitmap::bitmap_data::{BitmapData, BitmapDataRestoreState};
+use crate::bitmap::bitmap_data::{BitmapData, BitmapDataArchiveState, BitmapDataRestoreState};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
@@ -104,6 +104,7 @@ pub struct Object<'gc>(Gc<'gc, RefLock<ObjectData<'gc>>>);
 
 /// Stable snapshot tag shared by AVM1 script objects and native wrappers.
 pub(crate) const OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.object.v1";
+pub(crate) const BITMAP_DATA_SNAPSHOT_TYPE_TAG: &str = "avm1.bitmap_data.v1";
 /// Snapshot tag for an AVM1 MovieClip wrapper whose native side is rebound to a display clip.
 pub(crate) const DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.display_object.v1";
 /// Snapshot tag for an AVM1 Button wrapper.
@@ -423,6 +424,25 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
         backups
     }
 
+    pub(crate) fn bitmap_data_archive_snapshots(&self) -> Vec<(Gc<'gc, ()>, serde_json::Value)> {
+        let mut snapshots = Vec::new();
+        if let Some(bitmap_data) = &self.bitmap_data_payload {
+            snapshots.push((
+                bitmap_data.bitmap_data.snapshot_node_pointer(),
+                bitmap_data_archive_state_to_json(bitmap_data.state.clone().into()),
+            ));
+        }
+        if let Some((_, state)) = &self.displacement_map_filter_payload
+            && let Some((bitmap_data, state)) = state.map_bitmap_archive_state()
+        {
+            snapshots.push((
+                bitmap_data.snapshot_node_pointer(),
+                bitmap_data_archive_state_to_json(state),
+            ));
+        }
+        snapshots
+    }
+
     pub(crate) fn restore(self, mc: &Mutation<'gc>) {
         let mut data = self.object.0.borrow_mut(mc);
         data.native = self.native;
@@ -504,6 +524,32 @@ impl<'gc> ObjectStateRestoreBackup<'gc> {
             node.restore(mc);
         }
     }
+}
+
+fn bitmap_data_archive_state_to_json(state: BitmapDataArchiveState) -> serde_json::Value {
+    json!({
+        "width": state.width,
+        "height": state.height,
+        "transparency": state.transparency,
+        "disposed": state.disposed,
+        "pixels": state.pixels,
+    })
+}
+
+fn snapshot_bitmap_data_node<'gc>(
+    bitmap_data: BitmapData<'gc>,
+    graph: &mut PlayerStateGraphBuilder,
+) -> Result<NodeId, PlayerStateGraphError> {
+    let pointer = bitmap_data.snapshot_node_pointer();
+    let (id, is_new) = graph.begin_node(pointer, BITMAP_DATA_SNAPSHOT_TYPE_TAG)?;
+    if is_new {
+        let payload = graph
+            .bitmap_data_snapshot(pointer)
+            .cloned()
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        graph.complete_node(id, payload, Vec::new(), Vec::new())?;
+    }
+    Ok(id)
 }
 
 impl fmt::Debug for Object<'_> {
@@ -680,6 +726,17 @@ impl<'gc> Object<'gc> {
                 None,
                 json!({"bits":value.get().time().to_bits()}),
             ),
+            NativeObject::BitmapData(bitmap_data) => {
+                let bitmap_data_id = snapshot_bitmap_data_node(bitmap_data, graph)?;
+                native_refs.push(bitmap_data_id);
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "bitmap_data",
+                    true,
+                    None,
+                    json!({"data": bitmap_data_id.get()}),
+                )
+            }
             NativeObject::ColorTransform(value) => (
                 OBJECT_SNAPSHOT_TYPE_TAG,
                 "color_transform",
@@ -943,11 +1000,11 @@ impl<'gc> Object<'gc> {
                 )
             }
             NativeObject::DisplacementMapFilter(filter) => {
-                // A map bitmap needs renderer-aware pixel capture and a graph
-                // edge. Until that codec is available, never silently omit it.
-                if filter.map_bitmap_data().is_some() {
-                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-                }
+                let map_bitmap = filter.map_bitmap_data();
+                let map_bitmap_id = map_bitmap
+                    .map(|bitmap_data| snapshot_bitmap_data_node(bitmap_data, graph))
+                    .transpose()?;
+                native_refs.extend(map_bitmap_id);
                 let state = filter.snapshot_archive_state();
                 (
                     OBJECT_SNAPSHOT_TYPE_TAG,
@@ -958,6 +1015,7 @@ impl<'gc> Object<'gc> {
                         "map_point": state.map_point,
                         "component_x": state.component_x,
                         "component_y": state.component_y,
+                        "map_bitmap": map_bitmap_id.map(NodeId::get),
                         "scale_x_bits": state.scale_x_bits,
                         "scale_y_bits": state.scale_y_bits,
                         "mode": match state.mode {
@@ -2909,6 +2967,117 @@ fn displacement_map_filter_state_from_json(
     })
 }
 
+fn displacement_map_bitmap_id_from_json(value: &serde_json::Value) -> Option<Option<NodeId>> {
+    let Some(value) = value.get("map_bitmap") else {
+        return Some(None);
+    };
+    if value.is_null() {
+        return Some(None);
+    }
+    Some(Some(NodeId::from_u32(
+        u32::try_from(value.as_u64()?).ok()?,
+    )?))
+}
+
+fn bitmap_data_archive_state_from_json(
+    value: &serde_json::Value,
+) -> Option<BitmapDataArchiveState> {
+    let width = u32::try_from(value.get("width")?.as_u64()?).ok()?;
+    let height = u32::try_from(value.get("height")?.as_u64()?).ok()?;
+    let transparency = value.get("transparency")?.as_bool()?;
+    let disposed = value.get("disposed")?.as_bool()?;
+    let pixels = value
+        .get("pixels")?
+        .as_array()?
+        .iter()
+        .map(|pixel| {
+            let pixel = pixel.as_array()?;
+            let [r, g, b, a] = pixel.as_slice() else {
+                return None;
+            };
+            Some([
+                u8::try_from(r.as_u64()?).ok()?,
+                u8::try_from(g.as_u64()?).ok()?,
+                u8::try_from(b.as_u64()?).ok()?,
+                u8::try_from(a.as_u64()?).ok()?,
+            ])
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if disposed {
+        return (width == 0 && height == 0 && pixels.is_empty()).then_some(
+            BitmapDataArchiveState {
+                pixels,
+                width,
+                height,
+                transparency,
+                disposed,
+            },
+        );
+    }
+    let expected_len = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    (expected_len == pixels.len()).then_some(BitmapDataArchiveState {
+        pixels,
+        width,
+        height,
+        transparency,
+        disposed,
+    })
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+struct BitmapDataSnapshotNode<'gc> {
+    bitmap_data: BitmapData<'gc>,
+}
+
+impl<'gc> BitmapDataSnapshotNode<'gc> {
+    fn from_snapshot_node(
+        graph: &RestoredPlayerGraph<'gc>,
+        id: NodeId,
+    ) -> Result<BitmapData<'gc>, PlayerStateRestoreError> {
+        let shell = graph.get_erased(id)?;
+        // SAFETY: the graph codec for this tag allocates BitmapDataSnapshotNode shells.
+        Ok(unsafe { Gc::cast::<Self>(shell) }.bitmap_data)
+    }
+}
+
+pub(crate) struct Avm1BitmapDataSnapshotCodec;
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1BitmapDataSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        BITMAP_DATA_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        let state = bitmap_data_archive_state_from_json(payload)
+            .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+        let bitmap_data = BitmapData::from_snapshot_archive_state(mc, state);
+        Ok(Gc::erase(Gc::new(
+            mc,
+            BitmapDataSnapshotNode { bitmap_data },
+        )))
+    }
+
+    fn restore_edges(
+        &self,
+        _mc: &Mutation<'gc>,
+        _shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        _graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        if record.strong_refs.is_empty() && record.weak_refs.is_empty() {
+            return Ok(());
+        }
+        Err(PlayerStateRestoreError::InvalidNodeData)
+    }
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2998,7 +3167,17 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 NativeObject::None
             }
             Some("displacement_map_filter")
-                if displacement_map_filter_state_from_json(&payload["native_value"]).is_some() =>
+                if displacement_map_filter_state_from_json(&payload["native_value"]).is_some()
+                    && displacement_map_bitmap_id_from_json(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("bitmap_data")
+                if payload["native_value"]["data"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(NodeId::from_u32)
+                    .is_some() =>
             {
                 NativeObject::None
             }
@@ -3211,6 +3390,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
                 ))),
             ))),
+            Some("bitmap_data") => Some(NativeObject::BitmapData(
+                BitmapDataSnapshotNode::from_snapshot_node(
+                    graph,
+                    snapshot_node_id_from_json(&record.payload["native_value"]["data"])
+                        ?,
+                )?,
+            )),
             Some("color_transform") => {
                 let bits = record.payload["native_value"]["bits"]
                     .as_array()
@@ -3320,11 +3506,25 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 ),
             )),
             Some("displacement_map_filter") => Some(NativeObject::DisplacementMapFilter(
-                DisplacementMapFilter::from_snapshot_archive_state(
-                    mc,
-                    displacement_map_filter_state_from_json(&record.payload["native_value"])
+                {
+                    let filter = DisplacementMapFilter::from_snapshot_archive_state(
+                        mc,
+                        displacement_map_filter_state_from_json(
+                            &record.payload["native_value"],
+                        )
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
-                ),
+                    );
+                    if let Some(id) =
+                        displacement_map_bitmap_id_from_json(&record.payload["native_value"])
+                            .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    {
+                        filter.set_map_bitmap_data(
+                            mc,
+                            Some(BitmapDataSnapshotNode::from_snapshot_node(graph, id)?),
+                        );
+                    }
+                    filter
+                },
             )),
             Some("xml") => {
                 let id_map_id =
@@ -3621,6 +3821,17 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             )?);
         }
         match record.payload["native"].as_str() {
+            Some("bitmap_data") => expected_refs.push(snapshot_node_id_from_json(
+                &record.payload["native_value"]["data"],
+            )?),
+            Some("displacement_map_filter") => {
+                if let Some(id) =
+                    displacement_map_bitmap_id_from_json(&record.payload["native_value"])
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                {
+                    expected_refs.push(id);
+                }
+            }
             Some("xml") => {
                 expected_refs.push(snapshot_node_id_from_json(
                     &record.payload["native_value"]["id_map"],

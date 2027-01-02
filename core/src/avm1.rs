@@ -35,7 +35,6 @@ pub use globals::array::ArrayBuilder;
 pub use globals::context_menu::make_context_menu_state;
 pub use globals::sound::start as start_sound;
 pub(crate) use object::OBJECT_SNAPSHOT_TYPE_TAG;
-#[cfg(test)]
 pub(crate) use object::ObjectStateRestoreBackup;
 pub use object::{NativeObject, Object, ObjectHandle, ObjectPtr};
 pub use property::Attribute;
@@ -60,6 +59,7 @@ pub fn player_state_node_codecs<'gc>()
 -> Vec<Box<dyn crate::player_state::PlayerStateNodeCodec<'gc> + 'gc>> {
     vec![
         Box::new(object::Avm1ObjectSnapshotCodec),
+        Box::new(object::Avm1BitmapDataSnapshotCodec),
         Box::new(object::Avm1DisplayObjectSnapshotCodec),
         Box::new(object::Avm1ButtonSnapshotCodec),
         Box::new(object::Avm1EditTextSnapshotCodec),

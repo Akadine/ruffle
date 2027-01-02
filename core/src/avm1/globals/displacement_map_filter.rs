@@ -4,7 +4,7 @@ use crate::avm1::clamp::Clamp;
 use crate::avm1::object::NativeObject;
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{Activation, Error, Object, Value};
-use crate::bitmap::bitmap_data::{BitmapData, BitmapDataRestoreState};
+use crate::bitmap::bitmap_data::{BitmapData, BitmapDataArchiveState, BitmapDataRestoreState};
 use crate::context::UpdateContext;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
@@ -197,6 +197,10 @@ impl<'gc> DisplacementMapFilter<'gc> {
         if let (Some(bitmap), Some(bitmap_state)) = (map_bitmap, map_bitmap_state) {
             bitmap.restore_state(mc, bitmap_state);
         }
+    }
+
+    pub(crate) fn set_map_bitmap_data(self, mc: &Mutation<'gc>, bitmap: Option<BitmapData<'gc>>) {
+        unlock!(Gc::write(mc, self.0), DisplacementMapFilterData, map_bitmap).set(bitmap);
     }
 
     fn map_bitmap(self, activation: &mut Activation<'_, 'gc>) -> Option<Object<'gc>> {
@@ -430,6 +434,14 @@ impl<'gc> DisplacementMapFilter<'gc> {
             viewscale_x: 1.0,
             viewscale_y: 1.0,
         }
+    }
+}
+
+impl<'gc> DisplacementMapFilterRestoreState<'gc> {
+    pub(crate) fn map_bitmap_archive_state(
+        &self,
+    ) -> Option<(BitmapData<'gc>, BitmapDataArchiveState)> {
+        Some((self.map_bitmap?, self.map_bitmap_state.clone()?.into()))
     }
 }
 

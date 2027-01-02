@@ -234,6 +234,31 @@ pub(crate) struct BitmapDataRestoreState {
     disposed: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BitmapDataArchiveState {
+    pub(crate) pixels: Vec<[u8; 4]>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) transparency: bool,
+    pub(crate) disposed: bool,
+}
+
+impl From<BitmapDataRestoreState> for BitmapDataArchiveState {
+    fn from(state: BitmapDataRestoreState) -> Self {
+        Self {
+            pixels: state
+                .pixels
+                .into_iter()
+                .map(|color| [color.red(), color.green(), color.blue(), color.alpha()])
+                .collect(),
+            width: state.width,
+            height: state.height,
+            transparency: state.transparency,
+            disposed: state.disposed,
+        }
+    }
+}
+
 impl<'gc> BitmapData<'gc> {
     pub fn new(
         mc: &Mutation<'gc>,
@@ -284,6 +309,34 @@ impl<'gc> BitmapData<'gc> {
         renderer: &mut dyn RenderBackend,
     ) -> BitmapDataRestoreState {
         self.0.snapshot_restore_state(renderer)
+    }
+
+    pub(crate) fn snapshot_archive_state(
+        &self,
+        renderer: &mut dyn RenderBackend,
+    ) -> BitmapDataArchiveState {
+        self.snapshot_restore_state(renderer).into()
+    }
+
+    pub(crate) fn from_snapshot_archive_state(
+        mc: &Mutation<'gc>,
+        state: BitmapDataArchiveState,
+    ) -> Self {
+        let pixels = state
+            .pixels
+            .into_iter()
+            .map(|[r, g, b, a]| Color::rgba(r, g, b, a))
+            .collect();
+        let bitmap_data =
+            Self::new_with_pixels(mc, state.width, state.height, state.transparency, pixels);
+        if state.disposed {
+            bitmap_data.dispose(mc);
+        }
+        bitmap_data
+    }
+
+    pub(crate) fn snapshot_node_pointer(self) -> Gc<'gc, ()> {
+        self.0.snapshot_node_pointer()
     }
 
     pub(crate) fn restore_state(&self, mc: &Mutation<'gc>, state: BitmapDataRestoreState) {
@@ -759,6 +812,10 @@ mod wrapper {
 
         pub fn ptr_eq(&self, other: BitmapRawDataWrapper<'gc>) -> bool {
             Gc::ptr_eq(self.0, other.0)
+        }
+
+        pub fn snapshot_node_pointer(&self) -> Gc<'gc, ()> {
+            Gc::erase(self.0)
         }
     }
 }
