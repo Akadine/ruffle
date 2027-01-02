@@ -9255,6 +9255,15 @@ mod player_state_tests {
 
     #[test]
     fn runtime_archive_cold_restores_detached_avm1_movie_clip_loader_paths() {
+        assert_detached_avm1_movie_clip_loader_paths_cold_restore(false);
+    }
+
+    #[test]
+    fn runtime_archive_cold_restores_runtime_created_detached_avm1_movie_clip_loader_paths() {
+        assert_detached_avm1_movie_clip_loader_paths_cold_restore(true);
+    }
+
+    fn assert_detached_avm1_movie_clip_loader_paths_cold_restore(runtime_created: bool) {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
         let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
@@ -9268,11 +9277,38 @@ mod player_state_tests {
         player.set_is_playing(false);
         player.mutate_with_update_context(|context| {
             let root_clip = context.stage.root_clip().unwrap();
+            let target_clip = if runtime_created {
+                let clip =
+                    crate::display_object::MovieClip::new(root_clip.movie(), context.gc_context);
+                clip.set_placed_by_avm1_script(true);
+                clip.set_name(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "detachedLoaderTarget"),
+                );
+                root_clip
+                    .as_container()
+                    .unwrap()
+                    .replace_at_depth(context, clip.into(), 1000);
+                clip.post_instantiation(
+                    context,
+                    None,
+                    crate::vminterface::Instantiator::Avm1,
+                    true,
+                );
+                crate::display_object::DisplayObject::from(clip)
+            } else {
+                root_clip
+                    .as_container()
+                    .unwrap()
+                    .iter_render_list()
+                    .find(|child| child.as_movie_clip().is_some())
+                    .unwrap()
+            };
+            target_clip.set_name(
+                context.gc_context,
+                AvmString::new_utf8(context.gc_context, "detachedLoaderTarget"),
+            );
             let mut container = root_clip.as_container().unwrap();
-            let target_clip = container
-                .iter_render_list()
-                .find(|child| child.as_movie_clip().is_some())
-                .unwrap();
             container.remove_child(context, target_clip);
             drop(context.load_manager.load_movie_into_clip(
                 context.player_handle(),
@@ -9320,6 +9356,16 @@ mod player_state_tests {
                 .iter()
                 .any(|root| root["object_id"] == loader.target_detached_root_node.unwrap().get())
         );
+        if runtime_created {
+            let root = archived_runtime["avm1_runtime"]["detached_display_roots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|root| root["object_id"] == loader.target_detached_root_node.unwrap().get())
+                .unwrap();
+            assert_eq!(root["display_tree"][0]["character_id"], "0");
+            assert!(root["display_tree"][0]["avm1_removed"].as_bool().unwrap());
+        }
 
         let cold_movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
         let cold_player = PlayerBuilder::new()
@@ -9338,16 +9384,29 @@ mod player_state_tests {
         cold_player
             .restore_runtime_archive(&archive, &swf_hash)
             .expect("detached AVM1 MovieClipLoader paths should cold restore");
-        let restored_status = cold_player.mutate_with_update_context(|context| {
-            let handle = context
-                .load_manager
-                .loader_handles()
-                .into_iter()
-                .next()
-                .expect("detached MovieClipLoader should be rebound");
-            context.load_manager.get_loader(handle).unwrap().status()
-        });
+        let (restored_status, target_remains_in_exec_list) = cold_player
+            .mutate_with_update_context(|context| {
+                let handle = context
+                    .load_manager
+                    .loader_handles()
+                    .into_iter()
+                    .next()
+                    .expect("detached MovieClipLoader should be rebound");
+                let target_remains_in_exec_list =
+                    std::iter::successors(context.avm1.clip_exec_list_head(), |clip| {
+                        clip.next_avm1_clip()
+                    })
+                    .any(|clip| {
+                        clip.name()
+                            .is_some_and(|name| name.to_utf8_lossy() == "detachedLoaderTarget")
+                    });
+                (
+                    context.load_manager.get_loader(handle).unwrap().status(),
+                    target_remains_in_exec_list,
+                )
+            });
         assert_eq!(restored_status, crate::loader::LoaderStatus::Pending);
+        assert!(!target_remains_in_exec_list);
     }
 
     #[cfg(feature = "serde")]

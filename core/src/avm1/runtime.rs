@@ -417,6 +417,9 @@ pub(crate) struct DisplayTreeNodeSnapshot {
     /// AVM1 delayed removal is still present in the render list for one frame.
     #[cfg_attr(feature = "serde", serde(default))]
     pending_removal: bool,
+    /// The AVM1 object was unloaded and no longer participates in frame execution.
+    #[cfg_attr(feature = "serde", serde(default))]
+    avm1_removed: bool,
     name: Option<SnapshotString>,
     visible: bool,
     matrix: DisplayMatrixSnapshot,
@@ -1078,6 +1081,7 @@ fn snapshot_display_tree_impl<'gc>(
             avm1_object,
             avm2_stage_object: None,
             pending_removal: display_object.avm1_pending_removal(),
+            avm1_removed: display_object.avm1_removed(),
             name: display_object
                 .name()
                 .map(|name| SnapshotString::from_wstr(name.as_wstr())),
@@ -1336,6 +1340,10 @@ fn restore_display_tree<'gc>(
                     f64::from_bits(edit_text.width_bits),
                     f64::from_bits(edit_text.height_bits),
                 ))
+            } else if character_id == 0 && saved.movie_clip.is_some() {
+                let clip = MovieClip::new(movie, context.gc_context);
+                clip.set_placed_by_avm1_script(true);
+                DisplayObject::from(clip)
             } else {
                 context
                     .library
@@ -1397,6 +1405,7 @@ fn restore_display_tree<'gc>(
             parent_container.replace_at_depth(context, display_object, depth);
         }
         display_object.set_avm1_pending_removal(saved.pending_removal);
+        display_object.set_avm1_removed(saved.avm1_removed);
         let name = saved
             .name
             .as_ref()
@@ -1657,6 +1666,7 @@ fn restore_display_tree<'gc>(
                 || actual.character_id != saved.character_id
                 || actual.depth != saved.depth
                 || actual.pending_removal != saved.pending_removal
+                || actual.avm1_removed != saved.avm1_removed
         })
     {
         tracing::warn!(
@@ -1795,8 +1805,10 @@ impl Avm1RuntimeSnapshot {
         if root_node.avm1_object != Some(object_id)
             || root_character_id.is_none()
             || (root_character_id == Some(0)
-                && (type_tag != crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
-                    || root_node.edit_text.is_none()))
+                && !((type_tag == crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
+                    && root_node.edit_text.is_some())
+                    || (type_tag == crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG
+                        && root_node.movie_clip.is_some())))
         {
             return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
         }
@@ -1823,6 +1835,18 @@ impl Avm1RuntimeSnapshot {
                     .find(|node| node.path.is_empty())
                     .is_some_and(|root| root.avm1_object == Some(node_id))
             })
+    }
+
+    fn has_clip_exec_node(&self, node_id: NodeId) -> bool {
+        self.clip_exec_entries.iter().any(|entry| {
+            let ClipExecEntrySnapshot::DetachedClip { display_tree } = entry else {
+                return false;
+            };
+            display_tree
+                .iter()
+                .find(|node| node.path.is_empty())
+                .is_some_and(|node| node.avm1_object == Some(node_id))
+        })
     }
 
     /// Bind AVM2 display nodes captured alongside this runtime.
@@ -2351,7 +2375,8 @@ impl Avm1RuntimeSnapshot {
                     return false;
                 };
                 if character_id == 0 {
-                    kind == "edit_text" && node.edit_text.is_some()
+                    (kind == "edit_text" && node.edit_text.is_some())
+                        || (kind == "movie_clip" && node.movie_clip.is_some())
                 } else {
                     has_character(character_id, kind)
                 }
@@ -3329,6 +3354,22 @@ impl Avm1RuntimeSnapshot {
             }
             let display_object = instantiate_detached_display_root(context, stage, detached_root)?;
             restore_display_tree(display_object, &detached_root.display_tree, context, graph)?;
+            for node in detached_root
+                .display_tree
+                .iter()
+                .filter(|node| node.movie_clip.is_some())
+            {
+                if node
+                    .avm1_object
+                    .is_some_and(|id| self.has_clip_exec_node(id))
+                {
+                    continue;
+                }
+                let clip = resolve_display_path(display_object, &node.path)
+                    .and_then(DisplayObject::as_movie_clip)
+                    .ok_or(PlayerStateRestoreError::UnsupportedRuntimeNode)?;
+                context.avm1.remove_from_exec_list(context.gc_context, clip);
+            }
         }
         restore_action_queue(context, stage, &self.action_queue, graph)?;
         Ok(())
@@ -3932,6 +3973,12 @@ fn instantiate_detached_display_root<'gc>(
             f64::from_bits(edit_text.width_bits),
             f64::from_bits(edit_text.height_bits),
         ))
+    } else if character_id == 0
+        && snapshot.type_tag == crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG
+    {
+        let clip = MovieClip::new(stage.movie(), context.gc_context);
+        clip.set_placed_by_avm1_script(true);
+        DisplayObject::from(clip)
     } else {
         context
             .library
@@ -4444,6 +4491,31 @@ impl<'gc> Avm1<'gc> {
         }
     }
 
+    pub(crate) fn remove_from_exec_list(
+        &mut self,
+        gc_context: &Mutation<'gc>,
+        clip: MovieClip<'gc>,
+    ) {
+        let target = DisplayObject::from(clip);
+        let mut previous: Option<MovieClip<'gc>> = None;
+        let mut current = self.clip_exec_list;
+        while let Some(current_clip) = current {
+            let current_display_object = DisplayObject::from(current_clip);
+            let next = current_clip.next_avm1_clip();
+            if DisplayObject::ptr_eq(current_display_object, target) {
+                if let Some(previous) = previous {
+                    previous.set_next_avm1_clip(gc_context, next);
+                } else {
+                    self.clip_exec_list = next;
+                }
+                current_clip.set_next_avm1_clip(gc_context, None);
+                return;
+            }
+            previous = Some(current_clip);
+            current = next;
+        }
+    }
+
     fn restore_clip_exec_list(
         &mut self,
         mc: &Mutation<'gc>,
@@ -4671,6 +4743,7 @@ mod player_state_snapshot_tests {
                 avm1_object: None,
                 avm2_stage_object: None,
                 pending_removal: false,
+                avm1_removed: false,
                 name: None,
                 visible: true,
                 matrix: DisplayMatrixSnapshot {

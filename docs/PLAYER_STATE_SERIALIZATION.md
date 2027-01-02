@@ -267,12 +267,17 @@ Schema 98 adds graph-root IDs for detached AVM1 MovieClipLoader target/base
 paths. A detached MovieClip retained by a loader is archived as a display-tree
 root even after its AVM1 execution-list entry has been cleaned up; detached
 character-backed MovieClips, Buttons, and EditTexts are reinstantiated from the
-target movie and rebound by graph identity. Uninstantiable runtime-created
-MovieClips and unsupported detached root kinds remain fail-closed. Restore
+target movie. Unsupported detached root kinds remain fail-closed. Restore
 resolves both paths from those restored graph roots after the AVM1 runtime tree
-is rebound. A cold-Player regression removes the target from the execution list
-before saving a pending request with both paths anchored at that detached root;
-the existing Stage-anchored pending/parsed/failed tests remain in place.
+is rebound. A cold-Player regression removes a character-backed target from the
+execution list before saving its pending request.
+Schema 99 records AVM1's unloaded/removed flag on each display-tree node.
+Runtime-created zero-character-ID MovieClip roots and nested empty clips use
+empty clip shells and restore their saved tree and wrapper graph. Restored
+detached MovieClips stay out of the AVM1 execution list unless the saved runtime
+included them. A cold-Player regression checks a runtime-created loader target
+after execution-list cleanup; the existing Stage-anchored
+pending/parsed/failed tests remain in place.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface

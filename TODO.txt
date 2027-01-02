@@ -1,8 +1,8 @@
 ## Next Step
 
-Audit remaining AVM1 unsupported runtime roots and native-wrapper payloads;
-rank the broadest fail-closed cases, especially host/network state and runtime-
-created detached MovieClips that have no target-movie character template.
+Audit remaining runtime roots and loader phases; prioritize pending AVM2 Loader
+requests and document host/network roots whose external lifecycles cannot be
+replayed safely.
 
 Schema 96 archives pending AVM1 MovieClipLoader request URL, method, body/MIME
 type, ordered headers, and `onLoadStart` delivery state. Restore reissues the
@@ -13,17 +13,16 @@ the synthetic error movie on the target. Its explicit marker and URL rebuild
 the stub without refetching or repeating `onLoadError`; a cold-Player regression
 verifies the restored target URL and `Failed` manager state. Schema 98 stores
 stable graph-root IDs for detached AVM1 MovieClipLoader target/base paths and
-resolves those paths after restoring the AVM1 runtime. Character-backed
-detached MovieClip roots retained by a loader are captured even after their
-execution-list entries are cleaned up; Buttons and EditTexts retain their
-existing standalone-root support. A cold-Player regression verifies a pending
-loader with both paths anchored at that detached MovieClip. Runtime-created
-detached MovieClips without a target-movie template and pending AVM2 requests
-remain fail-closed.
+resolves them after restoring the AVM1 runtime. Character-backed detached
+MovieClip roots retained by a loader are captured after execution-list cleanup;
+Buttons and EditTexts retain their existing standalone-root support. Schema 99
+records AVM1's unloaded/removed flag and cold-restores runtime-created
+zero-character-ID MovieClip roots and nested empty clips from saved wrapper and
+display-tree state. Pending AVM2 requests remain fail-closed.
 
-Validation after detached MovieClip-root support: core runtime passed 249/249;
-the fixture suite passed 4,566/4,566 with 382 ignored. The focused cold-restore
-regression passed 1/1; formatting and diff checks passed. The Release build
-passed in `build/` with `--features serde`; default features are empty and
-`debug_scalars` was not enabled. Fixture tests ran separately in the debug
-profile, not against the scalar-free Release build.
+Validation after schema 99: core runtime passed 250/250; fixture suite passed
+4,566/4,566 with 382 ignored. Both detached AVM1 MovieClipLoader cold-restore
+regressions passed (2/2), including the zero-character-ID target and its
+preserved AVM1 removed state. Formatting and diff checks passed. The Release
+build passed in `build/` with `--features serde`; default features are empty,
+`debug_scalars` was not enabled, and fixtures ran separately in debug profile.
