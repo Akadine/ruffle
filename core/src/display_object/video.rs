@@ -58,6 +58,10 @@ pub struct VideoData<'gc> {
     /// The source of the video data (e.g. an external file, a SWF bitstream)
     source: Lock<VideoSource<'gc>>,
 
+    /// Original SWF character identity, retained when the source is replaced
+    /// with a NetStream so display-tree checkpoints can match the authored node.
+    swf_character_id: Option<CharacterId>,
+
     /// The decoder stream that this video source is associated to.
     stream: Cell<VideoStream>,
 
@@ -149,6 +153,7 @@ impl<'gc> Video<'gc> {
         mc: &Mutation<'gc>,
     ) -> Self {
         let size = (streamdef.width.into(), streamdef.height.into());
+        let swf_character_id = Some(streamdef.id);
         let source = Lock::new(VideoSource::Swf(Gc::new(
             mc,
             SwfVideoSource {
@@ -163,6 +168,7 @@ impl<'gc> Video<'gc> {
                 base: Default::default(),
                 avm1_text_field_bindings: RefLock::new(Vec::new()),
                 source,
+                swf_character_id,
                 stream: Cell::new(VideoStream::Uninstantiated(0)),
                 object: Lock::new(None),
                 keyframes: RefCell::new(BTreeSet::new()),
@@ -186,6 +192,7 @@ impl<'gc> Video<'gc> {
                 base: Default::default(),
                 avm1_text_field_bindings: RefLock::new(Vec::new()),
                 source: Lock::new(VideoSource::Unconnected),
+                swf_character_id: None,
                 stream: Cell::new(VideoStream::Uninstantiated(0)),
                 object: Lock::new(object),
                 keyframes: RefCell::new(BTreeSet::new()),
@@ -218,6 +225,10 @@ impl<'gc> Video<'gc> {
         self.0.size.set((width, height));
     }
 
+    pub(crate) fn swf_character_id(self) -> Option<CharacterId> {
+        self.0.swf_character_id
+    }
+
     /// Return the fixed-size state supported by the runtime archive, or `None`
     /// when this Video has an external or decoded stream attached.
     #[cfg(test)]
@@ -243,7 +254,10 @@ impl<'gc> Video<'gc> {
             VideoSource::NetStream { stream }
                 if matches!(
                     stream.cold_archive_root(),
-                    Some(crate::streams::NetStreamArchiveRoot::Avm2(_))
+                    Some(
+                        crate::streams::NetStreamArchiveRoot::Avm1(_)
+                            | crate::streams::NetStreamArchiveRoot::Avm2(_)
+                    )
                 ) =>
             {
                 if !matches!(self.0.stream.get(), VideoStream::Uninstantiated(0))
@@ -293,6 +307,93 @@ impl<'gc> Video<'gc> {
         idle.then(|| self.0.size.get())
     }
 
+    pub(crate) fn snapshot_avm1_swf_state(self) -> Option<(i32, i32, Option<u32>)> {
+        match self.snapshot_archive_state() {
+            Some(VideoArchiveState {
+                width,
+                height,
+                source: VideoArchiveSource::Swf { decoded_frame },
+            }) => Some((width, height, decoded_frame)),
+            Some(_) => None,
+            None => self
+                .snapshot_idle_avm1_wrapper_size()
+                .map(|(width, height)| (width, height, None)),
+        }
+    }
+
+    pub(crate) fn snapshot_avm1_display_state(self) -> Option<()> {
+        match self.snapshot_archive_state() {
+            Some(VideoArchiveState {
+                source: VideoArchiveSource::NetStream(stream),
+                ..
+            }) if matches!(
+                stream.cold_archive_root(),
+                Some(crate::streams::NetStreamArchiveRoot::Avm1(_))
+            ) =>
+            {
+                Some(())
+            }
+            Some(VideoArchiveState {
+                source: VideoArchiveSource::Swf { .. },
+                ..
+            }) => Some(()),
+            Some(_) => None,
+            None => self.snapshot_idle_avm1_wrapper_size().map(|_| ()),
+        }
+    }
+
+    pub(crate) fn restore_avm1_net_stream_state(
+        self,
+        context: &mut UpdateContext<'gc>,
+        width: i32,
+        height: i32,
+        stream: NetStream<'gc>,
+    ) -> bool {
+        if !matches!(
+            stream.cold_archive_root(),
+            Some(crate::streams::NetStreamArchiveRoot::Avm1(_))
+        ) {
+            return false;
+        }
+        self.attach_netstream(context, stream);
+        self.set_size(width, height);
+        self.snapshot_archive_state().is_some_and(|state| {
+            matches!(state.source, VideoArchiveSource::NetStream(restored) if restored == stream)
+        })
+    }
+
+    pub(crate) fn restore_avm1_swf_state(
+        self,
+        context: &mut UpdateContext<'gc>,
+        width: i32,
+        height: i32,
+        decoded_frame: Option<u32>,
+    ) -> bool {
+        let VideoSource::Swf(source) = self.0.source.get() else {
+            return false;
+        };
+        let Some((_, _, target_frame)) = self.snapshot_avm1_swf_state() else {
+            return false;
+        };
+        if decoded_frame.is_none() && target_frame.is_some() {
+            return false;
+        }
+        if decoded_frame.is_some_and(|frame| {
+            source.streamdef.codec == VideoCodec::None
+                || frame >= u32::from(source.streamdef.num_frames)
+                || !source.frames.borrow().contains_key(&frame)
+        }) {
+            return false;
+        }
+        self.set_size(width, height);
+        let Some(frame) = decoded_frame else {
+            return true;
+        };
+        self.seek(context, frame);
+        self.snapshot_avm1_swf_state()
+            .is_some_and(|(_, _, restored_frame)| restored_frame == Some(frame))
+    }
+
     /// Reconnect the AVM2 identity after a Video and its StageObject shell have
     /// both been allocated during cold restore.
     pub(crate) fn restore_avm2_stage_object(
@@ -326,6 +427,7 @@ impl<'gc> Video<'gc> {
         self.set_source(context, VideoSource::NetStream { stream });
         self.0.stream.set(VideoStream::Uninstantiated(0));
         self.0.keyframes.replace(BTreeSet::new());
+        self.0.decoded_frame.borrow_mut().take();
     }
 
     /// Preload frame data from an SWF.

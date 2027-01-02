@@ -73,6 +73,7 @@ pub use text::{Text, TextSnapshot};
 pub use text_line::TextLine;
 pub use video::Video;
 pub(crate) use video::VideoArchiveSource;
+pub(crate) use video::VideoArchiveState;
 
 use self::loader_display::LoaderDisplayWeak;
 

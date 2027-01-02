@@ -485,7 +485,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 81;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 94;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -515,7 +515,7 @@ pub enum MovieLoaderVmKind {
 
 /// Portable subset of a LoadManager entry. Runtime object roots are connected
 /// separately through graph IDs before this record can be cold-restored.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MovieLoaderArchiveRecord {
     /// SlotMap identity used by callbacks to find this loader.
@@ -526,6 +526,15 @@ pub struct MovieLoaderArchiveRecord {
     pub status: MovieLoaderArchiveStatus,
     /// AVM1 or AVM2 event/LoaderInfo behavior.
     pub vm_kind: MovieLoaderVmKind,
+    /// AVM1 loaded-clip target used to resume its parsed MovieClipLoader entry.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub target_display_path: Option<DisplayObjectPathSnapshot>,
+    /// AVM1 caller clip used when broadcasting MovieClipLoader events.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub base_clip_path: Option<DisplayObjectPathSnapshot>,
+    /// Optional AVM1 MovieClipLoader broadcaster graph root.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub broadcaster_node: Option<NodeId>,
     /// AVM2 parent domain used to compile/preload a loaded SWF.
     #[cfg_attr(feature = "serde", serde(default))]
     pub default_domain_id: Option<u32>,
@@ -2469,10 +2478,28 @@ impl PlayerStateArchive {
                 })
                 || match loader.vm_kind {
                     MovieLoaderVmKind::Avm1 => {
-                        loader.default_domain_id.is_some() || loader.movie_domain_id.is_some()
+                        loader.default_domain_id.is_some()
+                            || loader.movie_domain_id.is_some()
+                            || loader.status != MovieLoaderArchiveStatus::Parsing
+                            || loader.movie_data.is_none()
+                            || loader.target_display_path.as_ref().is_none_or(|path| {
+                                path.anchor != DisplayObjectPathAnchor::Stage
+                                    || path.segments.is_empty()
+                            })
+                            || loader.base_clip_path.as_ref().is_none_or(|path| {
+                                path.anchor != DisplayObjectPathAnchor::Stage
+                                    || path.segments.is_empty()
+                            })
+                            || loader.broadcaster_node.is_some_and(|node_id| {
+                                !self.root_nodes.contains(&node_id)
+                                    || node_types.get(&node_id) != Some(&"avm1.object.v1")
+                            })
                     }
                     MovieLoaderVmKind::Avm2 => {
                         loader.default_domain_id.is_none()
+                            || loader.target_display_path.is_some()
+                            || loader.base_clip_path.is_some()
+                            || loader.broadcaster_node.is_some()
                             || (self.version >= 10
                                 && loader.movie_data.is_some() != loader.movie_domain_id.is_some())
                             || (self.version >= 10

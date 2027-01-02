@@ -41,7 +41,7 @@ impl PlayerOptions {
 
         player_builder = player_builder
             .with_player_runtime(self.runtime)
-            .with_player_version(self.version.map(PlayerVersion::last_of_major))
+            .with_player_version(self.version)
             .with_allow_networking(self.allow_networking.unwrap_or(NetworkingAccessMode::All))
             // Assume flashplayerdebugger is used in tests
             .with_player_mode(self.mode.unwrap_or(PlayerMode::Debug))
