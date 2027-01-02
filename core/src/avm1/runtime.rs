@@ -1748,7 +1748,7 @@ pub struct Avm1RuntimeSnapshot {
     /// current display tree.
     #[cfg_attr(feature = "serde", serde(default))]
     clip_exec_entries: Vec<ClipExecEntrySnapshot>,
-    /// AVM1 Button/EditText display roots held only by a script-object graph.
+    /// Detached AVM1 display roots retained by script objects or MovieClipLoader.
     #[cfg_attr(feature = "serde", serde(default))]
     detached_display_roots: Vec<DetachedDisplayRootSnapshot>,
     /// AVM1 action work waiting at the frame boundary.
@@ -1770,6 +1770,46 @@ pub struct Avm1RuntimeSnapshot {
 }
 
 impl Avm1RuntimeSnapshot {
+    pub(crate) fn add_detached_display_root<'gc>(
+        &mut self,
+        root: DisplayObject<'gc>,
+        object_id: NodeId,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+    ) -> Result<(), PlayerStateGraphError> {
+        if self.has_detached_display_root(object_id) {
+            return Ok(());
+        }
+        let type_tag = match root {
+            DisplayObject::MovieClip(_) => crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
+            DisplayObject::Avm1Button(_) => crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG,
+            DisplayObject::EditText(_) => crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+            _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+        };
+        let display_tree = snapshot_display_tree_with_avm1(root, mc, graph)?;
+        let root_node = display_tree
+            .iter()
+            .find(|node| node.path.is_empty())
+            .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+        let root_character_id = root_node.character_id.parse::<u16>().ok();
+        if root_node.avm1_object != Some(object_id)
+            || root_character_id.is_none()
+            || (root_character_id == Some(0)
+                && (type_tag != crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
+                    || root_node.edit_text.is_none()))
+        {
+            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+        }
+        self.detached_display_roots
+            .push(DetachedDisplayRootSnapshot {
+                object_id,
+                type_tag: type_tag.to_owned(),
+                display_tree,
+            });
+        graph.add_root(object_id);
+        Ok(())
+    }
+
     pub(crate) fn has_detached_display_root(&self, node_id: NodeId) -> bool {
         self.detached_display_roots
             .iter()
@@ -2163,7 +2203,8 @@ impl Avm1RuntimeSnapshot {
         }) || self.detached_display_roots.iter().any(|root| {
             !matches!(
                 root.type_tag.as_str(),
-                crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG
+                crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG
+                    | crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG
                     | crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
             ) || root
                 .display_tree
@@ -2252,7 +2293,7 @@ impl Avm1RuntimeSnapshot {
         })
     }
 
-    /// Preflight standalone AVM1 Button/EditText templates against the cold
+    /// Preflight standalone AVM1 display roots against the cold
     /// Player's root movie before any display or graph state is restored.
     pub(crate) fn preflight_detached_display_roots(
         &self,
@@ -2294,6 +2335,7 @@ impl Avm1RuntimeSnapshot {
 
         self.detached_display_roots.iter().all(|root| {
             let root_kind = match root.type_tag.as_str() {
+                crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG => "movie_clip",
                 crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG => "button",
                 crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG => "edit_text",
                 _ => return false,
@@ -3900,6 +3942,9 @@ fn instantiate_detached_display_root<'gc>(
     display_object.post_instantiation(context, None, Instantiator::Movie, false);
     display_object.set_depth(depth);
     let type_matches = match snapshot.type_tag.as_str() {
+        crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG => {
+            display_object.as_movie_clip().is_some()
+        }
         crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG => display_object.as_avm1_button().is_some(),
         crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG => display_object.as_edit_text().is_some(),
         _ => false,

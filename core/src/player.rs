@@ -3035,7 +3035,7 @@ impl Player {
                 context.gc_context,
                 &mut graph,
                 &loader_handles,
-                &avm1_runtime,
+                &mut avm1_runtime,
             )?;
             for handle in &loader_handles {
                 let Some(loader_info) = context.load_manager.avm2_loader_info(*handle) else {
@@ -9285,6 +9285,9 @@ mod player_state_tests {
                 },
             ));
         });
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
 
         let swf_hash = "d".repeat(64);
         let archive = player
@@ -9307,6 +9310,15 @@ mod player_state_tests {
         assert_eq!(
             loader.target_detached_root_node,
             loader.base_detached_root_node
+        );
+        let archived_runtime: serde_json::Value =
+            serde_json::from_slice(&archive.to_json().unwrap()).unwrap();
+        assert!(
+            archived_runtime["avm1_runtime"]["detached_display_roots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|root| root["object_id"] == loader.target_detached_root_node.unwrap().get())
         );
 
         let cold_movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();

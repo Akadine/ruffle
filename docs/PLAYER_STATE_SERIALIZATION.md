@@ -264,13 +264,15 @@ the same stub directly without refetching or redispatching `onLoadError`. A
 cold-Player regression verifies the failed manager status and restored target
 URL.
 Schema 98 adds graph-root IDs for detached AVM1 MovieClipLoader target/base
-paths. Capture only accepts detached roots already represented by a restorable
-AVM1 detached clip-execution entry or standalone Button/EditText root; other
-detached roots still fail closed. Restore resolves both paths from those
-restored graph roots after the AVM1 runtime tree is rebound. A cold-Player
-regression covers a pending request whose target and base clip share a detached
-root, while the existing Stage-anchored pending/parsed/failed tests remain in
-place.
+paths. A detached MovieClip retained by a loader is archived as a display-tree
+root even after its AVM1 execution-list entry has been cleaned up; detached
+character-backed MovieClips, Buttons, and EditTexts are reinstantiated from the
+target movie and rebound by graph identity. Uninstantiable runtime-created
+MovieClips and unsupported detached root kinds remain fail-closed. Restore
+resolves both paths from those restored graph roots after the AVM1 runtime tree
+is rebound. A cold-Player regression removes the target from the execution list
+before saving a pending request with both paths anchored at that detached root;
+the existing Stage-anchored pending/parsed/failed tests remain in place.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface

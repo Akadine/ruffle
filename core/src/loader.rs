@@ -570,7 +570,7 @@ impl<'gc> LoadManager<'gc> {
         mc: &Mutation<'gc>,
         graph: &mut PlayerStateGraphBuilder,
         handles: &[LoaderHandle],
-        runtime: &crate::avm1::Avm1RuntimeSnapshot,
+        runtime: &mut crate::avm1::Avm1RuntimeSnapshot,
     ) -> Result<Vec<Avm1MovieLoaderSnapshot>, PlayerStateGraphError> {
         let mut snapshots = Vec::new();
         for (handle, loader) in &self.0 {
@@ -617,11 +617,8 @@ impl<'gc> LoadManager<'gc> {
                         .object1()
                         .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
                         .snapshot_node(mc, graph)?;
-                    if !runtime.has_detached_display_root(node_id) {
-                        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-                    }
-                    graph.add_root(node_id);
-                    Ok(node_id)
+                    runtime.add_detached_display_root(root, node_id, mc, graph)?;
+                    Ok::<_, PlayerStateGraphError>(node_id)
                 })
                 .transpose()?;
             let base_detached_root_node = base_detached_root
@@ -630,11 +627,8 @@ impl<'gc> LoadManager<'gc> {
                         .object1()
                         .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
                         .snapshot_node(mc, graph)?;
-                    if !runtime.has_detached_display_root(node_id) {
-                        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-                    }
-                    graph.add_root(node_id);
-                    Ok(node_id)
+                    runtime.add_detached_display_root(root, node_id, mc, graph)?;
+                    Ok::<_, PlayerStateGraphError>(node_id)
                 })
                 .transpose()?;
             let broadcaster_node = broadcaster

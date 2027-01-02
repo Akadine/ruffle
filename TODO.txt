@@ -1,8 +1,8 @@
 ## Next Step
 
-Audit remaining AVM1 unsupported runtime roots and native-wrapper state; rank
-the broadest fail-closed cases and add cold-restore coverage for the next
-supported root.
+Audit remaining AVM1 unsupported runtime roots and native-wrapper payloads;
+rank the broadest fail-closed cases, especially host/network state and runtime-
+created detached MovieClips that have no target-movie character template.
 
 Schema 96 archives pending AVM1 MovieClipLoader request URL, method, body/MIME
 type, ordered headers, and `onLoadStart` delivery state. Restore reissues the
@@ -13,15 +13,17 @@ the synthetic error movie on the target. Its explicit marker and URL rebuild
 the stub without refetching or repeating `onLoadError`; a cold-Player regression
 verifies the restored target URL and `Failed` manager state. Schema 98 stores
 stable graph-root IDs for detached AVM1 MovieClipLoader target/base paths and
-resolves those paths after restoring the AVM1 runtime. A cold-Player regression
-verifies a pending loader with both paths anchored at the same detached clip.
-Detached roots not already represented by a restorable AVM1 clip-execution
-entry or Button/EditText root remain fail-closed; pending AVM2 requests remain
-fail-closed.
+resolves those paths after restoring the AVM1 runtime. Character-backed
+detached MovieClip roots retained by a loader are captured even after their
+execution-list entries are cleaned up; Buttons and EditTexts retain their
+existing standalone-root support. A cold-Player regression verifies a pending
+loader with both paths anchored at that detached MovieClip. Runtime-created
+detached MovieClips without a target-movie template and pending AVM2 requests
+remain fail-closed.
 
-Validation after schema 98: core runtime 249/249 passed; detached and
-Stage-anchored AVM1 MovieClipLoader cold-restore regressions passed 1/1 each;
-the full Ruffle fixture suite passed 4,566/4,566 with 382 ignored. Formatting
-and diff checks passed. The scalar-free Release build passed in `strata-box`
-with `--features serde` and no `debug_scalars` feature; it was built without
-running fixtures in Release.
+Validation after detached MovieClip-root support: core runtime passed 249/249;
+the fixture suite passed 4,566/4,566 with 382 ignored. The focused cold-restore
+regression passed 1/1; formatting and diff checks passed. The Release build
+passed in `build/` with `--features serde`; default features are empty and
+`debug_scalars` was not enabled. Fixture tests ran separately in the debug
+profile, not against the scalar-free Release build.
