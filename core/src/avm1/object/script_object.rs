@@ -107,6 +107,7 @@ pub(crate) const OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.object.v1";
 pub(crate) const BITMAP_DATA_SNAPSHOT_TYPE_TAG: &str = "avm1.bitmap_data.v1";
 /// Snapshot tag for an AVM1 MovieClip wrapper whose native side is rebound to a display clip.
 pub(crate) const DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG: &str = "avm1.display_object.v1";
+pub(crate) const VIDEO_SNAPSHOT_TYPE_TAG: &str = "avm1.video.v1";
 /// Snapshot tag for an AVM1 Button wrapper.
 pub(crate) const BUTTON_SNAPSHOT_TYPE_TAG: &str = "avm1.button.v1";
 /// Snapshot tag for an AVM1 EditText wrapper.
@@ -1308,6 +1309,18 @@ impl<'gc> Object<'gc> {
                 None,
                 serde_json::Value::Null,
             ),
+            NativeObject::Video(video) => {
+                video
+                    .snapshot_idle_avm1_wrapper_size()
+                    .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
+                (
+                    VIDEO_SNAPSHOT_TYPE_TAG,
+                    "video",
+                    true,
+                    None,
+                    serde_json::Value::Null,
+                )
+            }
             NativeObject::Function(function) => {
                 if let Some(swf_version) = function.snapshot_swf_version() {
                     (
@@ -1558,6 +1571,7 @@ impl<'gc> Object<'gc> {
             graph.type_tag(id),
             Some(OBJECT_SNAPSHOT_TYPE_TAG)
                 | Some(DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG)
+                | Some(VIDEO_SNAPSHOT_TYPE_TAG)
                 | Some(BUTTON_SNAPSHOT_TYPE_TAG)
                 | Some(EDIT_TEXT_SNAPSHOT_TYPE_TAG)
                 | Some(FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG)
@@ -2623,6 +2637,8 @@ pub(crate) struct Avm1DisplayObjectSnapshotCodec;
 pub(crate) struct Avm1ButtonSnapshotCodec;
 /// Codec for AVM1 EditText wrappers.
 pub(crate) struct Avm1EditTextSnapshotCodec;
+/// Codec for AVM1 Video wrappers rebound through the display-tree path.
+pub(crate) struct Avm1VideoSnapshotCodec;
 /// Codec for bytecode-backed AVM1 function objects.
 pub(crate) struct Avm1FunctionObjectSnapshotCodec;
 /// Codec for native function aliases rebound from the target Player globals.
@@ -3809,6 +3825,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 net_stream.restore_cold_archive_state(mc, state);
                 Some(NativeObject::NetStream(net_stream))
             }
+            Some("video") => None,
             _ if record.payload["native_value"].is_null() => None,
             _ => return Err(PlayerStateRestoreError::InvalidNodeData),
         };
@@ -4232,6 +4249,41 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1EditTextSnapshotCodec {
         payload: &serde_json::Value,
     ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
         if payload["native"].as_str() != Some("edit_text") {
+            return Err(PlayerStateRestoreError::InvalidNodeData);
+        }
+        Ok(Gc::erase(Gc::new(
+            mc,
+            RefLock::new(ObjectData {
+                native: NativeObject::None,
+                properties: PropertyMap::new(),
+                interfaces: None,
+                watchers: PropertyMap::new(),
+            }),
+        )))
+    }
+
+    fn restore_edges(
+        &self,
+        mc: &Mutation<'gc>,
+        shell: Gc<'gc, ()>,
+        record: &RuntimeNodeRecord,
+        graph: &RestoredPlayerGraph<'gc>,
+    ) -> Result<(), PlayerStateRestoreError> {
+        Avm1ObjectSnapshotCodec.restore_edges(mc, shell, record, graph)
+    }
+}
+
+impl<'gc> PlayerStateNodeCodec<'gc> for Avm1VideoSnapshotCodec {
+    fn type_tag(&self) -> &'static str {
+        VIDEO_SNAPSHOT_TYPE_TAG
+    }
+
+    fn allocate_shell(
+        &self,
+        mc: &Mutation<'gc>,
+        payload: &serde_json::Value,
+    ) -> Result<Gc<'gc, ()>, PlayerStateRestoreError> {
+        if payload["native"].as_str() != Some("video") || !payload["native_value"].is_null() {
             return Err(PlayerStateRestoreError::InvalidNodeData);
         }
         Ok(Gc::erase(Gc::new(

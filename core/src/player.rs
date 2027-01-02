@@ -805,10 +805,7 @@ fn snapshot_attached_video_stage_objects<'gc>(
     graph: &mut PlayerStateGraphBuilder,
     nodes: &mut HashMap<String, NodeId>,
 ) -> Result<(), crate::player_state::PlayerStateGraphError> {
-    if display.as_video().is_some() {
-        let stage_object = display
-            .object2()
-            .ok_or(crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?;
+    if let (Some(_video), Some(stage_object)) = (display.as_video(), display.object2()) {
         let node_id = snapshot_object_root(
             crate::avm2::Object::StageObject(stage_object),
             context,
@@ -2881,6 +2878,16 @@ impl Player {
                 context.gc_context,
                 &mut graph,
             )?;
+            let display_video_nodes = avm1_runtime.display_tree_avm1_object_ids();
+            if graph
+                .node_ids_with_type_tag(crate::avm1::VIDEO_SNAPSHOT_TYPE_TAG)
+                .iter()
+                .any(|node_id| !display_video_nodes.contains(node_id))
+            {
+                return Err(
+                    crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
+                );
+            }
             let mut avm2_display_roots = HashMap::new();
             snapshot_attached_video_stage_objects(
                 DisplayObject::Stage(context.stage),
@@ -3718,6 +3725,9 @@ impl Player {
                                 "edit_text" => {
                                     matches!(character, crate::character::Character::EditText(_))
                                 }
+                                "video" => {
+                                    matches!(character, crate::character::Character::Video(_))
+                                }
                                 "any" => true,
                                 _ => false,
                             }),
@@ -3736,6 +3746,7 @@ impl Player {
                                     "edit_text" => {
                                         definitions.contains(&(character_id, "edit_text"))
                                     }
+                                    "video" => definitions.contains(&(character_id, "video")),
                                     "any" => definitions.iter().any(|(id, _)| *id == character_id),
                                     _ => false,
                                 })
@@ -3764,6 +3775,9 @@ impl Player {
                             }
                             "edit_text" => {
                                 matches!(character, crate::character::Character::EditText(_))
+                            }
+                            "video" => {
+                                matches!(character, crate::character::Character::Video(_))
                             }
                             _ => false,
                         });
@@ -4354,6 +4368,9 @@ impl Player {
                     }
                     swf::Tag::DefineEditText(text) => {
                         definitions.insert((text.id(), "edit_text"));
+                    }
+                    swf::Tag::DefineVideoStream(video) => {
+                        definitions.insert((video.id, "video"));
                     }
                     swf::Tag::DefineBits { id, .. } | swf::Tag::DefineBitsJpeg2 { id, .. } => {
                         definitions.insert((*id, "bitmap"));
@@ -19948,6 +19965,85 @@ mod player_state_tests {
                 disposed: false,
             })
         );
+    }
+
+    #[test]
+    fn full_runtime_archive_cold_restores_avm1_video_wrapper_by_display_path() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/video_prototype_lazy/test.swf");
+        let swf_hash = "c".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+        let prepare = |player: &mut Player| {
+            while !player.preload(&mut ExecutionLimit::none()) {}
+            player.mutate_with_update_context(|context| {
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .expect("test movie should have a root MovieClip")
+                    .goto_frame(
+                        context,
+                        GotoInfo {
+                            frame: 2,
+                            stop_or_play: StopOrPlay::Stop,
+                        },
+                    );
+            });
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        prepare(&mut source);
+        source.mutate_with_update_context(|context| {
+            context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .and_then(|root| root.iter_render_list().find_map(DisplayObject::as_video))
+                .expect("test movie should have a Video child")
+                .set_size(320, 180);
+        });
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert!(archive.nodes.iter().any(|node| {
+            node.type_tag == crate::avm1::VIDEO_SNAPSHOT_TYPE_TAG
+                && node.payload["native"] == "video"
+        }));
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        prepare(&mut restored);
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_video_wrapper_matches = restored.mutate_with_update_context(|context| {
+            let Some(video) = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .into_iter()
+                .flat_map(|clip| clip.iter_render_list())
+                .find_map(DisplayObject::as_video)
+            else {
+                return false;
+            };
+            video.snapshot_idle_avm1_wrapper_size() == Some((320, 180))
+                && matches!(
+                    video.object1().map(crate::avm1::Object::native),
+                    Some(crate::avm1::NativeObject::Video(wrapper_video))
+                        if DisplayObject::ptr_eq(
+                            DisplayObject::Video(video),
+                            DisplayObject::Video(wrapper_video),
+                        )
+                )
+        });
+        assert!(restored_video_wrapper_matches);
     }
 
     #[test]

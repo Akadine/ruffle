@@ -439,6 +439,9 @@ pub(crate) struct DisplayTreeNodeSnapshot {
     /// Runtime AVM1 EditText state; absent in legacy archives.
     #[cfg_attr(feature = "serde", serde(default))]
     edit_text: Option<EditTextDisplaySnapshot>,
+    /// Runtime AVM1 Video dimensions; absent for other display nodes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    video_size: Option<[i32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -860,6 +863,9 @@ pub(crate) fn display_tree_snapshot_object_ids(
         node.edit_text
             .as_ref()
             .is_some_and(|edit_text| !edit_text.is_valid())
+            || node
+                .video_size
+                .is_some_and(|[width, height]| width < 0 || height < 0)
     }) {
         return Err(PlayerStateRestoreError::InvalidNodeData);
     }
@@ -954,9 +960,15 @@ fn snapshot_display_tree_impl<'gc>(
                 text_format_state_version: 1,
             }
         });
+        let video_size = display_object
+            .as_video()
+            .filter(|video| video.object1().is_some())
+            .and_then(crate::display_object::Video::snapshot_idle_avm1_wrapper_size)
+            .map(|(width, height)| [width, height]);
         let has_supported_avm1_wrapper = display_object.as_movie_clip().is_some()
             || display_object.as_avm1_button().is_some()
-            || display_object.as_edit_text().is_some();
+            || display_object.as_edit_text().is_some()
+            || display_object.as_video().is_some();
         let avm1_object = match (mc, graph.as_mut(), has_supported_avm1_wrapper) {
             (Some(mc), Some(graph), true) => display_object
                 .object1()
@@ -1008,6 +1020,7 @@ fn snapshot_display_tree_impl<'gc>(
             movie_clip,
             button_state,
             edit_text,
+            video_size,
         });
         if let Some(container) = display_object.as_container() {
             for (index, child) in container.iter_render_list().enumerate() {
@@ -1073,6 +1086,11 @@ fn restore_display_tree<'gc>(
                     };
                     button.restore_state(state);
                 }
+                (None, Some(_)) => return Err(PlayerStateRestoreError::InvalidNodeData),
+                _ => {}
+            }
+            match (current.as_video(), saved.video_size) {
+                (Some(video), Some([width, height])) => video.set_size(width, height),
                 (None, Some(_)) => return Err(PlayerStateRestoreError::InvalidNodeData),
                 _ => {}
             }
@@ -1423,6 +1441,11 @@ fn restore_display_tree<'gc>(
                         .as_edit_text()
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
                 ),
+                Some(crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG) => NativeObject::Video(
+                    display_object
+                        .as_video()
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
                 _ => return Err(PlayerStateRestoreError::NodeTypeMismatch),
             };
             let object = Object::from_snapshot_node(graph, object_id)?;
@@ -1437,6 +1460,7 @@ fn restore_display_tree<'gc>(
                 NativeObject::EditText(edit_text) => {
                     edit_text.set_object(Some(object.into()), context.gc_context)
                 }
+                NativeObject::Video(video) => video.restore_object1(context, object),
                 _ => return Err(PlayerStateRestoreError::NodeTypeMismatch),
             }
         }
@@ -1844,6 +1868,9 @@ impl Avm1RuntimeSnapshot {
                     .as_ref()
                     .is_some_and(|edit_text| !edit_text.is_valid())
                 || node
+                    .video_size
+                    .is_some_and(|[width, height]| width < 0 || height < 0)
+                || node
                     .name
                     .as_ref()
                     .is_some_and(|name| name.to_wstring().is_none())
@@ -1906,6 +1933,9 @@ impl Avm1RuntimeSnapshot {
                         .edit_text
                         .as_ref()
                         .is_some_and(|edit_text| !edit_text.is_valid())
+                    || node
+                        .video_size
+                        .is_some_and(|[width, height]| width < 0 || height < 0)
                     || node
                         .name
                         .as_ref()
@@ -2057,6 +2087,9 @@ impl Avm1RuntimeSnapshot {
                     {
                         Some("movie_clip")
                     }
+                    crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG if node.movie_clip.is_none() => {
+                        Some("video")
+                    }
                     crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG if node.movie_clip.is_none() => {
                         Some("button")
                     }
@@ -2139,6 +2172,9 @@ impl Avm1RuntimeSnapshot {
                         if node.movie_clip.is_some() =>
                     {
                         Some("movie_clip")
+                    }
+                    crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG if node.movie_clip.is_none() => {
+                        Some("video")
                     }
                     crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG if node.movie_clip.is_none() => {
                         Some("button")
@@ -2374,6 +2410,11 @@ impl Avm1RuntimeSnapshot {
                     {
                         Some("movie_clip")
                     }
+                    Some(crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG)
+                        if node.movie_clip.is_none() =>
+                    {
+                        Some("video")
+                    }
                     Some(crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG)
                         if node.movie_clip.is_none() =>
                     {
@@ -2394,7 +2435,10 @@ impl Avm1RuntimeSnapshot {
             };
             let character_id = node.character_id.parse::<u16>().ok()?;
             if character_id == 0 {
-                if kind == "movie_clip" || (kind == "edit_text" && node.edit_text.is_some()) {
+                if kind == "movie_clip"
+                    || kind == "video"
+                    || (kind == "edit_text" && node.edit_text.is_some())
+                {
                     continue;
                 }
                 return None;
@@ -2406,6 +2450,13 @@ impl Avm1RuntimeSnapshot {
             });
         }
         Some(requirements)
+    }
+
+    pub(crate) fn display_tree_avm1_object_ids(&self) -> Vec<NodeId> {
+        self.display_tree
+            .iter()
+            .filter_map(|node| node.avm1_object)
+            .collect()
     }
 
     /// Ensure every saved display parent can contain children before restore
@@ -4353,6 +4404,7 @@ mod player_state_snapshot_tests {
                 movie_clip: None,
                 button_state,
                 edit_text: None,
+                video_size: None,
             }],
             detached_display_roots: Vec::new(),
             clip_exec_paths: Vec::new(),
