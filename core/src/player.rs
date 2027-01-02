@@ -19929,7 +19929,11 @@ mod player_state_tests {
             (
                 Some(filter.snapshot_archive_state()),
                 bitmap_alias_matches,
-                Some(filter_bitmap_data.snapshot_archive_state(context.renderer)),
+                Some(
+                    filter_bitmap_data
+                        .snapshot_restore_state(context.renderer)
+                        .into(),
+                ),
             )
         });
         assert_eq!(restored_state, Some(state));
