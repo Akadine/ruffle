@@ -12,8 +12,7 @@ schemas 83-89 are listed in `docs/PLAYER_STATE_SERIALIZATION.md`.
 
 After adding schema 90's unmapped-filter path, the core runtime suite passed
 243 tests, including a full-runtime cold-restore regression. The broad `tests`
-suite is being rerun for this change; the previous run passed 4559 (382 ignored),
-and `avm1/filters_values` passed.
+suite passed 4559 (382 ignored, 0 failed); `avm1/filters_values` passed.
 The clean scalar-free Release rebuild completed previously in
 `NativeSwfRunner/build/` with `CMAKE_BUILD_TYPE=Release`, diagnostics off, and
 timing off; do not run fixture tests against that build. Before closure, verify
