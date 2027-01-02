@@ -253,6 +253,11 @@ LoadManager record; response/progress state is not retained durably. Reissuing
 the request during restore could repeat a network side effect and can conflict
 with the host's offline/network policy. A negative regression leaves the
 future unpolled and verifies snapshot rejection without performing a fetch.
+Failed AVM1 MovieClipLoader entries remain fail-closed. Although `onLoadError`
+has already fired and the manager only needs first-frame cleanup, failure also
+replaces the target with a synthetic error movie that is not yet cold-restorable.
+A regression exercises that completed error path and verifies capture rejects
+it instead of producing an archive that cannot be restored.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface

@@ -8708,6 +8708,56 @@ mod player_state_tests {
     }
 
     #[test]
+    fn runtime_archive_rejects_failed_avm1_movie_clip_loader_error_state() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        let failed_status = player.mutate_with_update_context(|context| {
+            let root_clip = context.stage.root_clip().unwrap();
+            let target_clip = root_clip
+                .as_container()
+                .unwrap()
+                .iter_render_list()
+                .find(|child| child.as_movie_clip().is_some())
+                .unwrap();
+            let broadcaster =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            let handle = context.load_manager.restore_avm1_movie_loader(
+                target_clip,
+                root_clip,
+                Some(broadcaster),
+                target_clip.as_movie_clip().unwrap().movie(),
+                crate::loader::LoaderStatus::Pending,
+            );
+            crate::loader::MovieLoader::movie_loader_error(
+                handle,
+                context,
+                "Movie loader error",
+                0,
+                false,
+                "memory://failed.swf".to_owned(),
+            )
+            .unwrap();
+            context.load_manager.get_loader(handle).unwrap().status()
+        });
+        assert_eq!(failed_status, crate::loader::LoaderStatus::Failed);
+        assert!(matches!(
+            player.snapshot_runtime_archive(&"d".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Graph(
+                crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode
+            ))
+        ));
+    }
+
+    #[test]
     fn runtime_archive_cold_restores_avm1_movie_clip_loader() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");

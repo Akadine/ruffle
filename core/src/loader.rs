@@ -2817,7 +2817,7 @@ impl<'gc> MovieLoader<'gc> {
     ///
     /// This is an associated function because we cannot borrow both the update
     /// context and one of it's loaders.
-    fn movie_loader_error(
+    pub(crate) fn movie_loader_error(
         handle: LoaderHandle,
         uc: &mut UpdateContext<'gc>,
         msg: &str,
