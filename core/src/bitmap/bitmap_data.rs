@@ -311,13 +311,6 @@ impl<'gc> BitmapData<'gc> {
         self.0.snapshot_restore_state(renderer)
     }
 
-    pub(crate) fn snapshot_archive_state(
-        &self,
-        renderer: &mut dyn RenderBackend,
-    ) -> BitmapDataArchiveState {
-        self.snapshot_restore_state(renderer).into()
-    }
-
     pub(crate) fn from_snapshot_archive_state(
         mc: &Mutation<'gc>,
         state: BitmapDataArchiveState,
