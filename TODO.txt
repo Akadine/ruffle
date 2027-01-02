@@ -1,9 +1,11 @@
 ## Next Step
 
-Audit the remaining display-wrapper archive gaps, keeping renderer/media/host
-activity fail-closed and adding a full-runtime cold-restore regression for each
-new wrapper codec. Schema 90 now archives `DisplacementMapFilter.mapBitmap`
-through a shared BitmapData graph node, including renderer-synchronized pixels.
+Design AVM1 Video wrapper restoration around its stage display-node identity;
+the display wrapper currently has no graph path to rebind, so do not serialize
+it as a detached Video. Preserve existing fail-closed behavior for unsupported
+source states, then add a full-runtime cold-restore regression. Schema 90
+archives `DisplacementMapFilter.mapBitmap` through a shared BitmapData graph
+node, including renderer-synchronized pixels.
 Schemas 81-90 cover external
 Sound, StyleSheet rules, BlurFilter, ColorMatrixFilter, GlowFilter,
 DropShadowFilter, BevelFilter, both gradient filters, and ConvolutionFilter;

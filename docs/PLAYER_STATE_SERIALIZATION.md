@@ -243,6 +243,9 @@ side and clears it when that side is overwritten by a non-ATF upload; this data
 is not yet serialized or rehydrated by player archives. AudioManager global
 transform/buffer configuration and each DisplayObject's sound transform,
 scale9Grid/scrollRect twip bounds, and script-transformed flag are captured.
+AVM1 Video wrapper objects remain fail-closed until their graph nodes can
+rebind to the restored stage Video by structural display path; detached or
+active stream state must not be reconstructed as a new Video instance.
 
 If a late restore error occurs after checkpointed event audio or timeline streams
 have started, the restore path stops those new instances and restores the target
