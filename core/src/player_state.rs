@@ -485,7 +485,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 95;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 97;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -513,6 +513,29 @@ pub enum MovieLoaderVmKind {
     Avm2,
 }
 
+/// Request details needed to resume a pending AVM1 MovieClipLoader fetch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MovieLoaderRequestSnapshot {
+    /// Original request URL before host compatibility rewriting.
+    pub url: String,
+    /// HTTP method used by the request.
+    pub method: MovieLoaderRequestMethod,
+    /// Optional request body and MIME type.
+    pub body: Option<(Vec<u8>, String)>,
+    /// Ordered request headers.
+    pub headers: Vec<(String, String)>,
+}
+
+/// HTTP method stored with a pending MovieLoader request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum MovieLoaderRequestMethod {
+    Get,
+    Post,
+}
+
 /// Portable subset of a LoadManager entry. Runtime object roots are connected
 /// separately through graph IDs before this record can be cold-restored.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -524,6 +547,12 @@ pub struct MovieLoaderArchiveRecord {
     pub movie_data: Option<SwfMovieDataId>,
     /// Loader completion phase.
     pub status: MovieLoaderArchiveStatus,
+    /// Exact request needed to restart a pending AVM1 fetch.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub request: Option<MovieLoaderRequestSnapshot>,
+    /// Whether the loader's start notification has already been delivered.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub started: bool,
     /// AVM1 or AVM2 event/LoaderInfo behavior.
     pub vm_kind: MovieLoaderVmKind,
     /// AVM1 loaded-clip target used to resume its parsed MovieClipLoader entry.
@@ -2480,12 +2509,22 @@ impl PlayerStateArchive {
                     MovieLoaderVmKind::Avm1 => {
                         loader.default_domain_id.is_some()
                             || loader.movie_domain_id.is_some()
-                            || !matches!(
-                                loader.status,
+                            || match loader.status {
+                                MovieLoaderArchiveStatus::Pending => {
+                                    self.version < 96
+                                        || loader.movie_data.is_some() != loader.started
+                                        || loader.request.is_none()
+                                }
                                 MovieLoaderArchiveStatus::Parsing
-                                    | MovieLoaderArchiveStatus::Succeeded
-                            )
-                            || loader.movie_data.is_none()
+                                | MovieLoaderArchiveStatus::Succeeded => {
+                                    loader.movie_data.is_none()
+                                        || loader.request.is_some()
+                                        || loader.started
+                                }
+                                MovieLoaderArchiveStatus::Failed => {
+                                    loader.request.is_some() || loader.started
+                                }
+                            }
                             || loader.target_display_path.as_ref().is_none_or(|path| {
                                 path.anchor != DisplayObjectPathAnchor::Stage
                                     || path.segments.is_empty()
@@ -2501,6 +2540,12 @@ impl PlayerStateArchive {
                     }
                     MovieLoaderVmKind::Avm2 => {
                         loader.default_domain_id.is_none()
+                            || !matches!(
+                                loader.status,
+                                MovieLoaderArchiveStatus::Parsing
+                                    | MovieLoaderArchiveStatus::Succeeded
+                            )
+                            || loader.request.is_some()
                             || loader.target_display_path.is_some()
                             || loader.base_clip_path.is_some()
                             || loader.broadcaster_node.is_some()

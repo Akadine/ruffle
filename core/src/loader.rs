@@ -20,7 +20,7 @@ use crate::avm2::{
 };
 use crate::avm2_stub_method_context;
 use crate::backend::navigator::{
-    ErrorResponse, FetchReason, OwnedFuture, Request, SuccessResponse,
+    ErrorResponse, FetchReason, NavigationMethod, OwnedFuture, Request, SuccessResponse,
 };
 use crate::backend::ui::{
     DialogResultFuture, FileDialogResult, MultiDialogResultFuture, MultiFileDialogResult,
@@ -38,9 +38,10 @@ use crate::player::{Player, PostFrameCallback, PostFrameCallbackKind};
 use crate::player_state::{
     DisplayObjectPathAnchor, DisplayObjectPathKind, DisplayObjectPathSegment,
     DisplayObjectPathSnapshot, LoaderInfoArchiveRecord, LoaderInfoContentType,
-    LoaderInfoStreamKind, MovieLoaderArchiveRecord, MovieLoaderArchiveStatus, MovieLoaderVmKind,
-    NodeId, PlayerStateArchive, PlayerStateArchiveError, PlayerStateGraphBuilder,
-    PlayerStateGraphError, SnapshotString,
+    LoaderInfoStreamKind, MovieLoaderArchiveRecord, MovieLoaderArchiveStatus,
+    MovieLoaderRequestMethod, MovieLoaderRequestSnapshot, MovieLoaderVmKind, NodeId,
+    PlayerStateArchive, PlayerStateArchiveError, PlayerStateGraphBuilder, PlayerStateGraphError,
+    SnapshotString,
 };
 use crate::streams::{NetStream, NetStreamHandle};
 use crate::string::{AvmString, StringContext};
@@ -270,6 +271,39 @@ pub(crate) struct Avm1MovieLoaderSnapshot {
     pub target_display_path: DisplayObjectPathSnapshot,
     pub base_clip_path: DisplayObjectPathSnapshot,
     pub broadcaster_node: Option<NodeId>,
+    pub request: Option<MovieLoaderRequestSnapshot>,
+    pub started: bool,
+}
+
+impl MovieLoaderRequestSnapshot {
+    fn from_request(request: &Request) -> Self {
+        Self {
+            url: request.url().to_owned(),
+            method: match request.method() {
+                NavigationMethod::Get => MovieLoaderRequestMethod::Get,
+                NavigationMethod::Post => MovieLoaderRequestMethod::Post,
+            },
+            body: request.body().clone(),
+            headers: request
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn into_request(self) -> Request {
+        let mut request = Request::request(
+            match self.method {
+                MovieLoaderRequestMethod::Get => NavigationMethod::Get,
+                MovieLoaderRequestMethod::Post => NavigationMethod::Post,
+            },
+            self.url,
+            self.body,
+        );
+        request.set_headers(IndexMap::from_iter(self.headers));
+        request
+    }
 }
 
 /// Capture a display object by its ancestor/depth/name route, without retaining
@@ -547,11 +581,27 @@ impl<'gc> LoadManager<'gc> {
             else {
                 continue;
             };
-            if !matches!(
-                loader.loader_status,
+            let request = match loader.loader_status {
+                LoaderStatus::Pending
+                    if loader.movie.is_none()
+                        && (!loader.started || loader.target_clip.as_movie_clip().is_some()) =>
+                {
+                    loader.request.clone()
+                }
                 LoaderStatus::Parsing | LoaderStatus::Succeeded
-            ) || loader.movie.is_none()
-            {
+                    if loader.movie.is_some() && loader.request.is_none() =>
+                {
+                    None
+                }
+                LoaderStatus::Failed if loader.request.is_none() => None,
+                LoaderStatus::Pending
+                | LoaderStatus::Parsing
+                | LoaderStatus::Succeeded
+                | LoaderStatus::Failed => {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+            };
+            if loader.loader_status == LoaderStatus::Pending && request.is_none() {
                 return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
             }
             let target_display_path = snapshot_display_object_path(loader.target_clip);
@@ -572,6 +622,8 @@ impl<'gc> LoadManager<'gc> {
                 target_display_path,
                 base_clip_path,
                 broadcaster_node,
+                request,
+                started: loader.loader_status == LoaderStatus::Pending && loader.started,
             });
         }
         Ok(snapshots)
@@ -592,8 +644,13 @@ impl<'gc> LoadManager<'gc> {
             if !handles.contains(&handle) {
                 continue;
             }
-            let movie_data = loader
-                .movie
+            let movie = loader.movie.or_else(|| {
+                (loader.loader_status == LoaderStatus::Failed
+                    || (loader.loader_status == LoaderStatus::Pending && loader.started))
+                    .then(|| loader.target_clip.as_movie_clip().map(|clip| clip.movie()))
+                    .flatten()
+            });
+            let movie_data = movie
                 .map(|movie| {
                     let snapshot = movie
                         .snapshot()
@@ -642,6 +699,8 @@ impl<'gc> LoadManager<'gc> {
                 movie_data,
                 status,
                 vm_kind,
+                request: avm1_snapshot.and_then(|snapshot| snapshot.request.clone()),
+                started: avm1_snapshot.is_some_and(|snapshot| snapshot.started),
                 target_display_path: avm1_snapshot
                     .map(|snapshot| snapshot.target_display_path.clone()),
                 base_clip_path: avm1_snapshot.map(|snapshot| snapshot.base_clip_path.clone()),
@@ -762,7 +821,7 @@ impl<'gc> LoadManager<'gc> {
         target_clip: DisplayObject<'gc>,
         base_clip: DisplayObject<'gc>,
         broadcaster: Option<Object<'gc>>,
-        movie: SwfMovie<'gc>,
+        movie: Option<SwfMovie<'gc>>,
         loader_status: LoaderStatus,
     ) -> LoaderHandle {
         self.add_loader(MovieLoader {
@@ -772,8 +831,10 @@ impl<'gc> LoadManager<'gc> {
                 base_clip,
             },
             loader_status,
-            movie: Some(movie),
+            movie,
             movie_domain: None,
+            request: None,
+            started: loader_status != LoaderStatus::Failed,
         })
     }
 
@@ -802,6 +863,8 @@ impl<'gc> LoadManager<'gc> {
             loader_status,
             movie: Some(movie),
             movie_domain: Some(movie_domain),
+            request: None,
+            started: true,
         };
         let handle = self.add_loader(loader);
         loader_info.rebind_owner_loader_handle(handle);
@@ -852,10 +915,12 @@ impl<'gc> LoadManager<'gc> {
             Some(MovieLoader {
                 loader_status,
                 target_clip,
+                request,
                 ..
             }) => {
                 if target_clip.avm1_removed() {
                     *loader_status = LoaderStatus::Failed;
+                    *request = None;
                     return true;
                 }
             }
@@ -874,6 +939,46 @@ impl<'gc> LoadManager<'gc> {
         request: Request,
         loader_url: Option<String>,
         vm_data: MovieLoaderVMData<'gc>,
+    ) -> OwnedFuture<(), Error> {
+        self.load_movie_into_clip_with_started(
+            player,
+            target_clip,
+            request,
+            loader_url,
+            vm_data,
+            false,
+        )
+    }
+
+    /// Resume an archived pending AVM1 MovieClipLoader request without
+    /// repeating its start notification when it had already been delivered.
+    pub(crate) fn resume_movie_into_clip(
+        &mut self,
+        player: Arc<Mutex<Player>>,
+        target_clip: DisplayObject<'gc>,
+        request: Request,
+        loader_url: Option<String>,
+        vm_data: MovieLoaderVMData<'gc>,
+        started: bool,
+    ) -> OwnedFuture<(), Error> {
+        self.load_movie_into_clip_with_started(
+            player,
+            target_clip,
+            request,
+            loader_url,
+            vm_data,
+            started,
+        )
+    }
+
+    fn load_movie_into_clip_with_started(
+        &mut self,
+        player: Arc<Mutex<Player>>,
+        target_clip: DisplayObject<'gc>,
+        request: Request,
+        loader_url: Option<String>,
+        vm_data: MovieLoaderVMData<'gc>,
+        started: bool,
     ) -> OwnedFuture<(), Error> {
         // When an AVM2 movie loads an AVM1 movie, that AVM1 movie cannot load
         // another movie over itself, as in loadMovie(..., _root). Attempts to
@@ -895,17 +1000,21 @@ impl<'gc> LoadManager<'gc> {
             }
         }
 
+        let saved_request = matches!(vm_data, MovieLoaderVMData::Avm1 { .. })
+            .then(|| MovieLoaderRequestSnapshot::from_request(&request));
         let loader = MovieLoader {
             target_clip,
             vm_data,
             loader_status: LoaderStatus::Pending,
             movie: None,
             movie_domain: None,
+            request: saved_request,
+            started,
         };
 
         let handle = self.add_loader(loader);
 
-        MovieLoader::movie_loader(handle, player, request, loader_url)
+        MovieLoader::movie_loader(handle, player, request, loader_url, started)
     }
 
     pub fn load_asset_movie(
@@ -1002,6 +1111,8 @@ impl<'gc> LoadManager<'gc> {
             loader_status: LoaderStatus::Pending,
             movie: None,
             movie_domain: None,
+            request: None,
+            started: false,
         };
         let handle = context.load_manager.add_loader(loader);
         MovieLoader::movie_loader_bytes(handle, context, loader_url, bytes)
@@ -1186,6 +1297,14 @@ pub struct MovieLoader<'gc> {
 
     /// The actual AVM2 domain assigned once SWF data is parsed.
     movie_domain: Option<Avm2Domain<'gc>>,
+
+    /// Original AVM1 request retained while its fetch is pending.
+    #[collect(require_static)]
+    request: Option<MovieLoaderRequestSnapshot>,
+
+    /// Whether the loader's start notification has already been dispatched.
+    #[collect(require_static)]
+    started: bool,
 }
 
 impl<'gc> MovieLoader<'gc> {
@@ -1280,6 +1399,7 @@ impl<'gc> MovieLoader<'gc> {
         player: Arc<Mutex<Player>>,
         request: Request,
         loader_url: Option<String>,
+        started: bool,
     ) -> OwnedFuture<(), Error> {
         Box::pin(async move {
             let request_url = request.url().to_string();
@@ -1303,6 +1423,10 @@ impl<'gc> MovieLoader<'gc> {
                     .stage
                     .root_clip()
                     .is_some_and(|root| DisplayObject::ptr_eq(clip, root));
+
+                if started {
+                    return Ok(());
+                }
 
                 if let Some(mc) = clip.as_movie_clip() {
                     if !mc.movie().is_action_script_3() {
@@ -1331,6 +1455,7 @@ impl<'gc> MovieLoader<'gc> {
                     MovieLoader::load_initial_loading_swf(mc, uc, &request_url, resolved_url);
                 }
 
+                uc.load_manager.get_loader_mut(handle).unwrap().started = true;
                 MovieLoader::movie_loader_start(handle, uc)
             })?;
 
@@ -2321,9 +2446,11 @@ impl<'gc> MovieLoader<'gc> {
                 movie: old,
                 loader_status,
                 movie_domain,
+                request,
                 ..
             }) => {
                 *loader_status = LoaderStatus::Parsing;
+                *request = None;
                 *old = Some(movie);
                 *movie_domain = matches!(vm_data, MovieLoaderVMData::Avm2 { .. }).then_some(domain);
             }
@@ -2882,6 +3009,7 @@ impl<'gc> MovieLoader<'gc> {
 
         let loader = uc.load_manager.get_loader_mut(handle).unwrap();
         loader.loader_status = LoaderStatus::Failed;
+        loader.request = None;
 
         Ok(())
     }
