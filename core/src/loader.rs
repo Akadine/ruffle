@@ -666,6 +666,18 @@ impl<'gc> LoadManager<'gc> {
             if !handles.contains(&handle) {
                 continue;
             }
+            if loader.loader_status == LoaderStatus::Pending
+                && matches!(
+                    loader.vm_data,
+                    MovieLoaderVMData::Avm2 {
+                        context: Some(_),
+                        load_bytes_info: None,
+                        ..
+                    }
+                )
+            {
+                return Err(PlayerStateArchiveError::UnsupportedRuntimeNode);
+            }
             let movie = loader.movie.or_else(|| {
                 (loader.loader_status == LoaderStatus::Failed
                     || (loader.loader_status == LoaderStatus::Pending && loader.started))
@@ -721,8 +733,18 @@ impl<'gc> LoadManager<'gc> {
                 movie_data,
                 status,
                 vm_kind,
-                request: avm1_snapshot.and_then(|snapshot| snapshot.request.clone()),
-                started: avm1_snapshot.is_some_and(|snapshot| snapshot.started),
+                request: avm1_snapshot
+                    .and_then(|snapshot| snapshot.request.clone())
+                    .or_else(|| {
+                        (loader.loader_status == LoaderStatus::Pending
+                            && matches!(loader.vm_data, MovieLoaderVMData::Avm2 { .. }))
+                        .then(|| loader.request.clone())
+                        .flatten()
+                    }),
+                started: avm1_snapshot.map_or(
+                    loader.loader_status == LoaderStatus::Pending && loader.started,
+                    |snapshot| snapshot.started,
+                ),
                 target_display_path: avm1_snapshot
                     .map(|snapshot| snapshot.target_display_path.clone()),
                 base_clip_path: avm1_snapshot.map(|snapshot| snapshot.base_clip_path.clone()),
@@ -1026,8 +1048,7 @@ impl<'gc> LoadManager<'gc> {
             }
         }
 
-        let saved_request = matches!(vm_data, MovieLoaderVMData::Avm1 { .. })
-            .then(|| MovieLoaderRequestSnapshot::from_request(&request));
+        let saved_request = Some(MovieLoaderRequestSnapshot::from_request(&request));
         let loader = MovieLoader {
             target_clip,
             vm_data,
@@ -1039,6 +1060,9 @@ impl<'gc> LoadManager<'gc> {
         };
 
         let handle = self.add_loader(loader);
+        if let MovieLoaderVMData::Avm2 { loader_info, .. } = vm_data {
+            loader_info.rebind_owner_loader_handle(handle);
+        }
 
         MovieLoader::movie_loader(handle, player, request, loader_url, started)
     }

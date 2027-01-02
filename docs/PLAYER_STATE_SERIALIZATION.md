@@ -255,8 +255,17 @@ re-evaluated; it does not repeat `onLoadStart` when already delivered. Pending
 request archives can contain sensitive URLs, headers, or POST bodies and
 should be handled like other save-state data. A cold-restore regression checks
 exact request preservation and reissue with a pending fake Navigator (no real
-network request). Pending AVM2 Loader requests remain fail-closed until their
-LoaderInfo event and stream lifecycle can be resumed with equivalent semantics.
+network request).
+Schema 100 archives pending AVM2 `Loader.load` requests with the original URL,
+method, body/MIME type, ordered headers, default ApplicationDomain identity,
+and whether the LoaderInfo `open` event was already delivered. Restore rebuilds
+the not-yet-loaded stream and placeholder root, then resumes the fetch through
+Player/Navigator without repeating `open`; a cold-Player regression verifies
+request reissue with a pending fake Navigator and restoration of the pending
+LoaderInfo placeholder. Requests supplied with an explicit LoaderContext remain
+fail-closed until that context graph can be preserved.
+Pending AVM2 `loadBytes` behavior continues to use its separate completion
+callback path.
 Schema 97 preserves failed AVM1 MovieClipLoader entries and the synthetic error
 movie installed on their target. The error movie has no SWF byte stream, so its
 snapshot carries an explicit error-movie marker and URL; cold restore rebuilds

@@ -1,8 +1,8 @@
 ## Next Step
 
-Audit remaining runtime roots and loader phases; prioritize pending AVM2 Loader
-requests and document host/network roots whose external lifecycles cannot be
-replayed safely.
+Add AVM2 LoaderContext graph persistence and cold-restore regressions for
+pending Loader.load requests, then continue auditing roots with host-owned
+lifecycles that cannot yet be replayed safely.
 
 Schema 96 archives pending AVM1 MovieClipLoader request URL, method, body/MIME
 type, ordered headers, and `onLoadStart` delivery state. Restore reissues the
@@ -19,6 +19,22 @@ Buttons and EditTexts retain their existing standalone-root support. Schema 99
 records AVM1's unloaded/removed flag and cold-restores runtime-created
 zero-character-ID MovieClip roots and nested empty clips from saved wrapper and
 display-tree state. Pending AVM2 requests remain fail-closed.
+
+Schema 100 archives pending AVM2 Loader.load requests (URL, method, body/MIME
+type, and ordered headers) plus whether the LoaderInfo `open` event was sent.
+Restore recreates the not-yet-loaded LoaderInfo stream and placeholder root,
+then resumes the fetch through Player/Navigator without replaying `open`.
+Pending loads with an explicit LoaderContext remain fail-closed until that
+context graph is archived. The cold-restore regression confirms request
+reissue through a pending fake Navigator and restores the pending LoaderInfo
+placeholder without firing init.
+
+Schema 100 release build passed in `build/` with `--features serde` (the
+release build omits `debug_scalars`). The new AVM2 pending-request regression
+passed, as did 250/251 core release tests; the existing AVM1 LoadBytes test
+expects `Parsing` but reaches `Succeeded` in the scalar-free release profile.
+The debug-scalar runtime and fixture suites could not be run because Java is
+unavailable for the core build script.
 
 Validation after schema 99: core runtime passed 250/250; fixture suite passed
 4,566/4,566 with 382 ignored. Both detached AVM1 MovieClipLoader cold-restore

@@ -142,6 +142,30 @@ impl SwfMovieData {
                 is_error_movie: true,
             });
         }
+        if !self.is_movie && self.data.0.is_empty() {
+            let mut swf_data = b"FWS".to_vec();
+            swf_data.push(self.header.version());
+            swf_data.extend_from_slice(&18_u32.to_le_bytes());
+            swf_data.extend_from_slice(&[
+                0x08, 0x00, 0x00, // zero-sized stage RECT
+                0x18, 0x00, // 24 fps
+                0x01, 0x00, // one frame
+                0x40, 0x00, // ShowFrame
+                0x00, 0x00, // End
+            ]);
+            return Ok(SwfMovieDataSnapshot {
+                swf_data,
+                url: self.url.clone(),
+                loader_url: self.loader_url.clone(),
+                parameters: self.parameters.clone(),
+                compressed_len: self.compressed_len,
+                is_movie: false,
+                force_avm1: self.force_avm1,
+                is_from_bytes: self.is_from_bytes,
+                sandbox_type: self.sandbox_type.into(),
+                is_error_movie: false,
+            });
+        }
         let mut header = self.header.swf_header().clone();
         header.compression = swf::Compression::None;
         let mut swf_data = Vec::new();

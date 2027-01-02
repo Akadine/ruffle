@@ -485,7 +485,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 99;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 100;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -513,7 +513,7 @@ pub enum MovieLoaderVmKind {
     Avm2,
 }
 
-/// Request details needed to resume a pending AVM1 MovieClipLoader fetch.
+/// Request details needed to resume a pending movie-loader fetch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MovieLoaderRequestSnapshot {
@@ -547,7 +547,7 @@ pub struct MovieLoaderArchiveRecord {
     pub movie_data: Option<SwfMovieDataId>,
     /// Loader completion phase.
     pub status: MovieLoaderArchiveStatus,
-    /// Exact request needed to restart a pending AVM1 fetch.
+    /// Exact request needed to restart a pending movie fetch.
     #[cfg_attr(feature = "serde", serde(default))]
     pub request: Option<MovieLoaderRequestSnapshot>,
     /// Whether the loader's start notification has already been delivered.
@@ -2576,20 +2576,25 @@ impl PlayerStateArchive {
                     }
                     MovieLoaderVmKind::Avm2 => {
                         loader.default_domain_id.is_none()
-                            || !matches!(
-                                loader.status,
-                                MovieLoaderArchiveStatus::Parsing
-                                    | MovieLoaderArchiveStatus::Succeeded
-                            )
-                            || loader.request.is_some()
+                            || !(if loader.status == MovieLoaderArchiveStatus::Pending {
+                                loader.request.is_some() && loader.movie_domain_id.is_none()
+                            } else {
+                                matches!(
+                                    loader.status,
+                                    MovieLoaderArchiveStatus::Parsing
+                                        | MovieLoaderArchiveStatus::Succeeded
+                                ) && loader.request.is_none()
+                            })
                             || loader.target_display_path.is_some()
                             || loader.base_clip_path.is_some()
                             || loader.target_detached_root_node.is_some()
                             || loader.base_detached_root_node.is_some()
                             || loader.broadcaster_node.is_some()
-                            || (self.version >= 10
+                            || (loader.status != MovieLoaderArchiveStatus::Pending
+                                && self.version >= 10
                                 && loader.movie_data.is_some() != loader.movie_domain_id.is_some())
-                            || (self.version >= 10
+                            || (loader.status != MovieLoaderArchiveStatus::Pending
+                                && self.version >= 10
                                 && loader.movie_domain_id.is_some_and(|movie_domain_id| {
                                     loader.default_domain_id.is_some_and(|default_domain_id| {
                                         movie_domain_id != default_domain_id
@@ -3258,6 +3263,9 @@ pub enum PlayerStateArchiveError {
     /// Dynamic SWF movie table ID or reconstructed movie payload is invalid.
     #[error("invalid dynamic SWF movie data in player-state archive")]
     InvalidSwfMovieData,
+    /// Runtime roots contain host context that cannot yet be recreated safely.
+    #[error("runtime state cannot be archived safely")]
+    UnsupportedRuntimeNode,
 }
 
 #[cfg(test)]
