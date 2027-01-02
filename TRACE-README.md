@@ -93,7 +93,7 @@ decision and must remain disabled by default.
   refactor only changed the comparison's type; its threshold/behavior is
   intentionally unchanged here.
 
-Core's current full-runtime archive is schema version 65, with scalar-header version 4 (effective emulated PlayerVersion,
+Core's current full-runtime archive is schema version 91, with scalar-header version 4 (effective emulated PlayerVersion,
 frame cursor, scheduler/timer values, AVM1 RNG seed/draw cursor, and wall-clock elapsed time), a stable GC NodeId interner,
 and a validated JSON archive envelope with typed node
 records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
@@ -218,6 +218,10 @@ with that version before preload, and core restore applies it before graph
 restore; legacy headers without a saved version preserve the target Player's
 configured version. If graph restoration fails late, the target's prior version
 is restored along with the other checkpointed runtime state.
+Schemas 67-91 extend the archive with AVM1 text/XML, filters and BitmapData,
+plus idle AVM1 Video wrapper identity and script-set dimensions. See
+`docs/PLAYER_STATE_SERIALIZATION.md` for the complete schema history and
+current fail-closed boundaries.
 
 Late restore errors stop checkpointed event sounds and timeline streams started
 during that restore, restore the target AudioManager settings, and clear

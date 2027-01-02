@@ -1,21 +1,19 @@
 ## Next Step
 
-Design AVM1 Video wrapper restoration around its stage display-node identity;
-the display wrapper currently has no graph path to rebind, so do not serialize
-it as a detached Video. Preserve existing fail-closed behavior for unsupported
-source states, then add a full-runtime cold-restore regression. Schema 90
-archives `DisplacementMapFilter.mapBitmap` through a shared BitmapData graph
-node, including renderer-synchronized pixels.
-Schemas 81-90 cover external
+Extend AVM1 Video archives to capture replayable embedded-SWF frame cursors and
+any source edges beyond the new idle wrapper path. Keep decoded/host-dependent
+states fail-closed and add a full-runtime regression. Schema 91 rebinds idle
+AVM1 Video wrappers through structural display paths; schema 90 archives
+`DisplacementMapFilter.mapBitmap` through a shared BitmapData node with
+renderer-synchronized pixels. Schemas 81-90 cover external
 Sound, StyleSheet rules, BlurFilter, ColorMatrixFilter, GlowFilter,
 DropShadowFilter, BevelFilter, both gradient filters, and ConvolutionFilter;
-schemas 83-89 are listed in `docs/PLAYER_STATE_SERIALIZATION.md`.
+schemas 83-91 are listed in `docs/PLAYER_STATE_SERIALIZATION.md`.
 
-After adding schema 90's mapped-filter path, the core runtime suite passed
-243 tests, including full-runtime cold restore of shared BitmapData identity
-and pixel state. The broad `tests` suite passed 4559 (382 ignored, 0 failed),
-and `avm1/filters_values` passed.
-The clean scalar-free Release rebuild completed previously in
-`NativeSwfRunner/build/` with `CMAKE_BUILD_TYPE=Release`, diagnostics off, and
-timing off; do not run fixture tests against that build. Before closure, verify
-runtime and dual-engine fixtures and rebuild Release after the final changes.
+The core runtime suite passed 244 tests, including cold restore of AVM1 Video
+wrapper identity/dimensions and shared BitmapData graph. The broad `tests`
+suite passed 4559 (382 ignored, 0 failed), and `avm1/filters_values` passed.
+The clean-first scalar-free Release rebuild after schema 91 succeeded for
+`native-swf-runner` and `runtime-tests` in `NativeSwfRunner/build/`, with
+`CMAKE_BUILD_TYPE=Release`, diagnostics off, and timing off. Fixture tests
+were intentionally not run against this build.

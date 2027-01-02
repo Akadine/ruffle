@@ -43,10 +43,11 @@ pub mod super_object;
 pub(crate) use script_object::{
     Avm1BitmapDataSnapshotCodec, Avm1ButtonSnapshotCodec, Avm1DisplayObjectSnapshotCodec,
     Avm1EditTextSnapshotCodec, Avm1ExternalFunctionSnapshotCodec, Avm1FunctionObjectSnapshotCodec,
-    Avm1NativeFunctionAliasSnapshotCodec, Avm1ObjectSnapshotCodec, BUTTON_SNAPSHOT_TYPE_TAG,
-    DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG, EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+    Avm1NativeFunctionAliasSnapshotCodec, Avm1ObjectSnapshotCodec, Avm1VideoSnapshotCodec,
+    BUTTON_SNAPSHOT_TYPE_TAG, DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG, EDIT_TEXT_SNAPSHOT_TYPE_TAG,
     EXTERNAL_FUNCTION_SNAPSHOT_TYPE_TAG, FUNCTION_OBJECT_SNAPSHOT_TYPE_TAG,
     NATIVE_FUNCTION_ALIAS_SNAPSHOT_TYPE_TAG, OBJECT_SNAPSHOT_TYPE_TAG, ObjectStateRestoreBackup,
+    VIDEO_SNAPSHOT_TYPE_TAG,
 };
 pub use script_object::{Object, ObjectHandle, ObjectWeak};
 

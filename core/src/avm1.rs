@@ -34,9 +34,9 @@ pub use function::ExecutionReason;
 pub use globals::array::ArrayBuilder;
 pub use globals::context_menu::make_context_menu_state;
 pub use globals::sound::start as start_sound;
-pub(crate) use object::OBJECT_SNAPSHOT_TYPE_TAG;
 pub(crate) use object::ObjectStateRestoreBackup;
 pub use object::{NativeObject, Object, ObjectHandle, ObjectPtr};
+pub(crate) use object::{OBJECT_SNAPSHOT_TYPE_TAG, VIDEO_SNAPSHOT_TYPE_TAG};
 pub use property::Attribute;
 pub use property_map::PropertyMap;
 use ruffle_common::avm_string::AvmString;
@@ -63,6 +63,7 @@ pub fn player_state_node_codecs<'gc>()
         Box::new(object::Avm1DisplayObjectSnapshotCodec),
         Box::new(object::Avm1ButtonSnapshotCodec),
         Box::new(object::Avm1EditTextSnapshotCodec),
+        Box::new(object::Avm1VideoSnapshotCodec),
         Box::new(object::Avm1FunctionObjectSnapshotCodec),
         Box::new(object::Avm1ExternalFunctionSnapshotCodec),
         Box::new(object::Avm1NativeFunctionAliasSnapshotCodec),

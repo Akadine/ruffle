@@ -205,6 +205,10 @@ impl<'gc> Video<'gc> {
         unlock!(Gc::write(mc, self.0), VideoData, object).set(Some(to));
     }
 
+    pub(crate) fn restore_object1(self, context: &mut UpdateContext<'gc>, object: Avm1Object<'gc>) {
+        self.set_object(context, object.into());
+    }
+
     fn set_source(&self, context: &mut UpdateContext<'gc>, to: VideoSource<'gc>) {
         let mc = context.gc();
         unlock!(Gc::write(mc, self.0), VideoData, source).set(to);
@@ -275,6 +279,18 @@ impl<'gc> Video<'gc> {
             height,
             source,
         })
+    }
+
+    pub(crate) fn snapshot_idle_avm1_wrapper_size(self) -> Option<(i32, i32)> {
+        let VideoSource::Swf(source) = self.0.source.get() else {
+            return None;
+        };
+        let idle = source.streamdef.codec == VideoCodec::None
+            && source.frames.borrow().is_empty()
+            && matches!(self.0.stream.get(), VideoStream::Uninstantiated(0))
+            && self.0.keyframes.borrow().is_empty()
+            && self.0.decoded_frame.borrow().is_none();
+        idle.then(|| self.0.size.get())
     }
 
     /// Reconnect the AVM2 identity after a Video and its StageObject shell have
