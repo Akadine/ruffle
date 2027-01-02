@@ -1,8 +1,9 @@
 ## Next Step
 
-Add AVM2 LoaderContext graph persistence and cold-restore regressions for
-pending Loader.load requests, then continue auditing roots with host-owned
-lifecycles that cannot yet be replayed safely.
+Extend AVM1 Video save states to detached and source-bearing wrappers, including
+cold-restore regressions for replayable embedded and NetStream-backed state.
+Keep live network connections and sockets fail-closed for security; audit and
+implement other non-security AVM1 gaps after Video coverage.
 
 Schema 96 archives pending AVM1 MovieClipLoader request URL, method, body/MIME
 type, ordered headers, and `onLoadStart` delivery state. Restore reissues the
@@ -33,8 +34,9 @@ Schema 100 release build passed in `build/` with `--features serde` (the
 release build omits `debug_scalars`). The new AVM2 pending-request regression
 passed, as did 250/251 core release tests; the existing AVM1 LoadBytes test
 expects `Parsing` but reaches `Succeeded` in the scalar-free release profile.
-The debug-scalar runtime and fixture suites could not be run because Java is
-unavailable for the core build script.
+After syncing `master` and `player-state` with `origin`, the debug-scalar core
+runtime suite passed 251/251 and the conformance fixture suite passed 4,566/4,566
+with 382 ignored, both in `strata-box`.
 
 Validation after schema 99: core runtime passed 250/250; fixture suite passed
 4,566/4,566 with 382 ignored. Both detached AVM1 MovieClipLoader cold-restore
