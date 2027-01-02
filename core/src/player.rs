@@ -2777,7 +2777,19 @@ impl Player {
                     crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode.into(),
                 );
             }
+            let bitmap_data_backup = crate::avm1::ObjectStateRestoreBackup::capture_reachable(
+                [
+                    context.avm1.global_scope(6).locals_cell(),
+                    context.avm1.global_scope(10).locals_cell(),
+                ],
+                context.renderer,
+            );
             let mut graph = PlayerStateGraphBuilder::new(swf_sha256, header.clone());
+            for backup in &bitmap_data_backup {
+                for (pointer, payload) in backup.bitmap_data_archive_snapshots() {
+                    graph.register_bitmap_data_snapshot(pointer, payload);
+                }
+            }
             let stage3ds = context.stage.stage3ds().iter().copied().collect::<Vec<_>>();
             let stage3d_objects = stage3ds
                 .iter()
@@ -19754,7 +19766,7 @@ mod player_state_tests {
     }
 
     #[test]
-    fn full_runtime_archive_cold_restores_avm1_displacement_map_filter_without_bitmap() {
+    fn full_runtime_archive_cold_restores_avm1_displacement_map_filter_bitmap_graph() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/button_nested/test.swf");
         let swf_hash = "e".repeat(64);
@@ -19783,10 +19795,34 @@ mod player_state_tests {
         source.run_frame();
         source.set_is_playing(false);
         source.mutate_with_update_context(|context| {
+            let bitmap_data = crate::bitmap::bitmap_data::BitmapData::new(
+                context.gc_context,
+                2,
+                1,
+                true,
+                0xff_11_22_33,
+            );
+            let bitmap_object =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            bitmap_object.set_native(
+                context.gc_context,
+                crate::avm1::NativeObject::BitmapData(bitmap_data),
+            );
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "archiveMapBitmapData"),
+                    crate::avm1::Value::Object(bitmap_object),
+                    crate::avm1::Attribute::empty(),
+                );
             let filter = crate::avm1::globals::displacement_map_filter::DisplacementMapFilter::from_snapshot_archive_state(
                 context.gc_context,
                 state.clone(),
             );
+            filter.set_map_bitmap_data(context.gc_context, Some(bitmap_data));
             let filter_object =
                 crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
             filter_object.set_native(
@@ -19830,6 +19866,22 @@ mod player_state_tests {
             filter_node.payload["native_value"]["color"],
             serde_json::json!([17, 34, 51, 68])
         );
+        let bitmap_data_id = filter_node.payload["native_value"]["map_bitmap"]
+            .as_u64()
+            .expect("filter should link its BitmapData graph node");
+        let bitmap_data_node = archive
+            .nodes
+            .iter()
+            .find(|node| u64::from(node.id.get()) == bitmap_data_id)
+            .expect("BitmapData graph edge should resolve");
+        assert_eq!(bitmap_data_node.type_tag, "avm1.bitmap_data.v1");
+        assert_eq!(bitmap_data_node.payload["width"], 2);
+        assert_eq!(bitmap_data_node.payload["height"], 1);
+        assert_eq!(bitmap_data_node.payload["transparency"], true);
+        assert_eq!(
+            bitmap_data_node.payload["pixels"],
+            serde_json::json!([[17, 34, 51, 255], [17, 34, 51, 255]])
+        );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
         drop(source);
 
@@ -19842,7 +19894,8 @@ mod player_state_tests {
         restored
             .restore_runtime_archive(&archive, &swf_hash)
             .unwrap();
-        let restored_state = restored.mutate_with_update_context(|context| {
+        let (restored_state, bitmap_alias_matches, restored_bitmap_state) =
+            restored.mutate_with_update_context(|context| {
             let Some(crate::avm1::Value::Object(object)) = context
                 .avm1
                 .global_scope(10)
@@ -19852,14 +19905,45 @@ mod player_state_tests {
                     "archiveDisplacementMapFilter",
                 ))
             else {
-                return None;
+                return (None, false, None);
             };
             let crate::avm1::NativeObject::DisplacementMapFilter(filter) = object.native() else {
-                return None;
+                return (None, false, None);
             };
-            Some(filter.snapshot_archive_state())
+            let Some(filter_bitmap_data) = filter.map_bitmap_data() else {
+                return (None, false, None);
+            };
+            let bitmap_alias_matches = matches!(
+                context
+                    .avm1
+                    .global_scope(10)
+                    .locals_cell()
+                    .get_snapshot_property(AvmString::new_utf8(
+                        context.gc_context,
+                        "archiveMapBitmapData",
+                    )),
+                Some(crate::avm1::Value::Object(bitmap_object))
+                    if matches!(bitmap_object.native(), crate::avm1::NativeObject::BitmapData(bitmap_data)
+                        if bitmap_data.ptr_eq(filter_bitmap_data))
+            );
+            (
+                Some(filter.snapshot_archive_state()),
+                bitmap_alias_matches,
+                Some(filter_bitmap_data.snapshot_archive_state(context.renderer)),
+            )
         });
         assert_eq!(restored_state, Some(state));
+        assert!(bitmap_alias_matches);
+        assert_eq!(
+            restored_bitmap_state,
+            Some(crate::bitmap::bitmap_data::BitmapDataArchiveState {
+                pixels: vec![[17, 34, 51, 255], [17, 34, 51, 255]],
+                width: 2,
+                height: 1,
+                transparency: true,
+                disposed: false,
+            })
+        );
     }
 
     #[test]

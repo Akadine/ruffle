@@ -2683,6 +2683,7 @@ pub struct PlayerStateGraphBuilder {
     node_positions: HashMap<NodeId, usize>,
     pending_nodes: std::collections::HashSet<NodeId>,
     native_callable_nodes: HashMap<Vec<usize>, NodeId>,
+    bitmap_data_snapshots: HashMap<usize, serde_json::Value>,
     avm1_sound_sources: Vec<(NodeId, crate::backend::audio::SoundHandle)>,
     stage3d_objects: Option<Vec<Stage3DObjectArchiveRecord>>,
 }
@@ -2696,6 +2697,7 @@ impl PlayerStateGraphBuilder {
             node_positions: HashMap::new(),
             pending_nodes: std::collections::HashSet::new(),
             native_callable_nodes: HashMap::new(),
+            bitmap_data_snapshots: HashMap::new(),
             avm1_sound_sources: Vec::new(),
             stage3d_objects: None,
         }
@@ -2843,6 +2845,25 @@ impl PlayerStateGraphBuilder {
     /// Find the canonical archived callable node for a source-player executable.
     pub fn native_callable_node(&self, identity: &[usize]) -> Option<NodeId> {
         self.native_callable_nodes.get(identity).copied()
+    }
+
+    /// Cache renderer-synchronized BitmapData pixels for this graph walk.
+    pub(crate) fn register_bitmap_data_snapshot<'gc>(
+        &mut self,
+        pointer: Gc<'gc, ()>,
+        payload: serde_json::Value,
+    ) {
+        self.bitmap_data_snapshots
+            .insert(Gc::as_ptr(pointer) as usize, payload);
+    }
+
+    /// Get the renderer-synchronized BitmapData payload captured before graph traversal.
+    pub(crate) fn bitmap_data_snapshot<'gc>(
+        &self,
+        pointer: Gc<'gc, ()>,
+    ) -> Option<&serde_json::Value> {
+        self.bitmap_data_snapshots
+            .get(&(Gc::as_ptr(pointer) as usize))
     }
 
     /// Return a completed node's strong edges in serialized order.
