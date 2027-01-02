@@ -247,17 +247,22 @@ Schema 95 also archives the short AVM1 MovieClipLoader `Succeeded` phase before
 its first-frame cleanup. Restore retains the broadcaster and target identity so
 the next frame dispatches `onLoadInit` and removes the manager entry; a
 cold-restored completion-phase regression covers this transition.
-Pending external AVM1 MovieClipLoader entries remain fail-closed because their
-`Request` and `Navigator.fetch` future live in the executor closure, not the
-LoadManager record; response/progress state is not retained durably. Reissuing
-the request during restore could repeat a network side effect and can conflict
-with the host's offline/network policy. A negative regression leaves the
-future unpolled and verifies snapshot rejection without performing a fetch.
-Failed AVM1 MovieClipLoader entries remain fail-closed. Although `onLoadError`
-has already fired and the manager only needs first-frame cleanup, failure also
-replaces the target with a synthetic error movie that is not yet cold-restorable.
-A regression exercises that completed error path and verifies capture rejects
-it instead of producing an archive that cannot be restored.
+Schema 96 archives pending AVM1 MovieClipLoader requests with the original URL,
+method, body/MIME type, ordered headers, and whether `onLoadStart` has already
+been delivered. Restore reissues the saved request through the normal
+`Player::fetch`/Navigator path, so host compatibility and network policy are
+re-evaluated; it does not repeat `onLoadStart` when already delivered. Pending
+request archives can contain sensitive URLs, headers, or POST bodies and
+should be handled like other save-state data. A cold-restore regression checks
+exact request preservation and reissue with a pending fake Navigator (no real
+network request). Pending AVM2 Loader requests remain fail-closed until their
+LoaderInfo event and stream lifecycle can be resumed with equivalent semantics.
+Schema 97 preserves failed AVM1 MovieClipLoader entries and the synthetic error
+movie installed on their target. The error movie has no SWF byte stream, so its
+snapshot carries an explicit error-movie marker and URL; cold restore rebuilds
+the same stub directly without refetching or redispatching `onLoadError`. A
+cold-Player regression verifies the failed manager status and restored target
+URL. Non-Stage target/base paths remain fail-closed.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface

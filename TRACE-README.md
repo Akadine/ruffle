@@ -1,12 +1,14 @@
 # Local AVM2 trace workflow
 
+Read the local CODEX.md and all Ruffle docs before doing any work in RuffleTrace.
+
 This local Ruffle checkout has an opt-in AVM2 interpreter trace for comparing
 instruction execution with NativeSwfRunner. It records the ABC method index,
 class, original byte offset, raw instruction bytes, decoded operation, resolved
 branch target, and a short stack snapshot. Traced methods bypass Ruffle's
 optimizer so the instruction indexes continue to map to ABC byte offsets.
 
-From the Fedora Distrobox, run:
+From the strata-box Distrobox, run:
 
 ```bash
 RUFFLE_TRACE_AVM2_METHOD=592 \
@@ -93,39 +95,131 @@ decision and must remain disabled by default.
   refactor only changed the comparison's type; its threshold/behavior is
   intentionally unchanged here.
 
-Core's current full-runtime archive is schema version 95, with scalar-header version 4 (effective emulated PlayerVersion,
-frame cursor, scheduler/timer values, AVM1 RNG seed/draw cursor, and wall-clock elapsed time), a stable GC NodeId interner,
-and a validated JSON archive envelope with typed node
-records and separate strong/weak edges. A generic two-phase restore allocates typed shells before resolving edges.
-Production codecs cover AVM1 `MovieClipReference`, values, plain script objects/Array markers, `SuperObject` (`this`
-edge and prototype depth), and MovieClip/Button/EditText wrappers; bytecode-backed functions and captured scopes are
-serialized. AVM2 now has lossless value payloads and a cold-tested two-phase codec for plain Object/Array graphs with
-dynamic properties, sparse holes, cycles, and target-class shells. The version-6 archive carries weak domain
-IDs/liveness/parents and weak TranslationUnit IDs/owning domains; restore verifies matching registries on the target
-Player. FunctionObject closures now restore through a two-phase codec: target method keys are resolved before edge
-filling, while scope/domain, optional bound receiver, ABC-backed bound-superclass identity, dynamic properties,
-overridden base prototypes, attached prototypes, and constructor/prototype cycles are preserved. Bound superclasses
-resolve through target TranslationUnit/class indexes rather than persisted pointers. A cold cross-Player test covers
-scope/receiver identity, the playerglobal superclass, and the function-prototype cycle. ABC-backed custom ScriptObject
-instances now restore by target TranslationUnit/class index with inherited vtable slots, dynamic properties, and
-supported prototype edges. Loaded application Script globals are additional graph roots keyed by target
-TranslationUnit/script index; their slot/property state and initialized guards restore without running initializers.
-DateObject and RegExpObject values reachable from those globals preserve intrinsic state, own properties, slots, and
-supported prototype edges. Public/package/internal/protected/explicit/static-protected NamespaceObject values preserve
-namespace kind, API version, URI, and prefix; private namespace identities fail closed. DictionaryObject preserves strong object-key identity and cycles; weak-key mode remains
-unsupported; restore rejects `weak_keys:true` because the runtime currently stubs `Dictionary(weakKeys=true)`. ByteArrayObject preserves bytes, position, endian, object encoding, slots, and supported prototype edges; unsupported subclasses fail closed. VectorObject preserves wildcard, builtin, nested-vector, and ABC-backed element types, fixed state, values, slots, prototype edges, and object aliases. ClassObject references alias target classes
-and preserve supported static slots/properties. Script globals with unsupported reachable values are omitted by
-preflight; playerglobal scripts are rebuilt from target bootstrap. Classes using non-ScriptObject allocators, mutated
-ClassObject.prototype contents, and most other AVM2 Player roots remain unsupported. The combined
-`snapshot_runtime_archive`/`restore_runtime_archive` path is wired to debug-worker startup/save/restore. Unsupported
-AVM2 Script globals are skipped during preflight, new schema-8 saves store detached AVM1 clip subtrees and wrapper
-graphs using structural identity; legacy schema-5 archives retain ordinal reads. A cold no-frame Player test covers the
-structural schema-8 path and schema-5/schema-6/schema-7 compatibility. Timer heap/deadlines/callback arguments and the AVM1 action queue are captured. Action queue restoration preserves priority/FIFO ordering, rebinds on-tree display targets, and maps detached AVM1 clips through the restored clip-execution list; untracked detached targets fail closed. PlayerEvent input is dispatched synchronously (there is no Player-owned pending-event queue); frame-script cleanup is UpdateContext-scoped and drained before `FramePhase::Idle`, so it is not persisted. Post-frame callbacks use serde-stable Loader callback kinds (including the two-frame image delay). AVM2 LoaderInfo roots, manager records, and callback paths are captured; parsed and completion-pending AVM1 MovieClipLoader entries preserve target/base paths and broadcaster identity. Pending external AVM1 MovieClipLoader requests remain fail-closed because the Request/fetch future is not durable and restore would have to reissue network traffic. Failed AVM1 entries also remain fail-closed: `onLoadError` replaces the target with a synthetic error movie that is not yet cold-restorable. Non-stage target/base paths and unsupported callback/root shapes remain fail-closed. Schema 9 adds a deduplicated dynamic-SWF table with stable IDs and cold movie-data reconstruction. Schema 9 connects dynamic movie IDs to stable MovieLoader records, LoaderInfo intrinsic state, and callback handle/discriminator metadata. Schema 10 records each parsed loader movie's actual AVM2 domain separately from its caller/default parent domain. Typed EventDispatcher and LoaderInfo node codecs preserve shared/uncaught-event edges, LoaderInfo properties/flags, and movie-table IDs. A loaded `Swf` root binds through its structural path when present; otherwise LoaderInfo keeps the movie in a `NotYetLoaded` placeholder until root attachment. Full restore now consumes that deferred binding for an empty-child completed content root. LoaderDisplay child trees are graph-backed and restore recursively alongside supported display children. Active LoaderInfo records carry stable owner handles and structural display paths; a depth/name/class resolver works against stage or detached roots. Helpers rebuild/preload a LoadBytes MovieClip root, register its current-frame ABC in the archived domain without running eager initializers, and attach the root to a LoaderDisplay; normal completion shares the attach helper. A two-phase Loader StageObject codec cold-restores its shell and LoaderInfo/contentLoaderInfo edge. MovieLoader records retain both caller/default and parsed movie-domain IDs; missing live parent-linked domains can be rebuilt in archive ID order. Full restore preflights AVM2 `Parsing` loadBytes records with detached-root `MovieComplete` callbacks and completed `Succeeded` entries with empty roots or supported saved child trees. It bootstraps dynamic ABC before graph restore, then rebinds fresh manager keys, LoaderInfo streams, and pending callbacks as appropriate. A helper-built pending-only archive now cold-restores end-to-end without advancing a frame and can be snapshotted again; SWF-authored pending capture is not yet covered. LoaderInfo scalar/movie-data fields and LoaderDisplay embedded-edge/movie-data fields are preflighted before domain or ABC registration; malformed-scalar and mismatched-edge regressions verify those registries, manager/callback queues, and frame cursor stay unchanged. LoaderStageObject snapshots carry optional typed MovieClip content-root frame/play-state, timeline tag-stream cursor, and child-count metadata; present fields are validated while legacy payloads without them remain readable. For a completed root with an empty current child tree, full restore attaches the reconstructed root, applies frame/play/cursor state, binds the loaded Swf stream, and recreates a fresh `Succeeded` manager key without queuing a second completion callback. An end-to-end one-frame empty-SWF regression pins the empty-root path; unsupported child kinds remain fail-closed. Target-dependent graph/bootstrap failures after preflight are not yet rolled back. Schema 12 adds recursive LoaderDisplay child records and stage-anchored Loader reattachment; schema 13 adds runtime-created built-in MovieClip nodes; schema 14 adds character identity/cursors, ABC-defined classes, and recursive MovieClip children; schema 15 adds static Shape/MorphShape/TextField nodes; schema 16 adds guarded editable EditText scalar state; schema 17 adds its default TextFormat and ordered per-range formats; schema 18 adds static character-backed Bitmap nodes with smoothing and pixel-snapping state; schema 19 records SWF-defined EditText variable paths and rebinds them after AVM1 properties restore; schema 20 adds AVM2 StyleSheet rules/slots and runtime-reassigned TextField variable paths; schema 21 adds a typed two-phase codec for unparented, detached default-transform FTE TextLines with uniform fallback formatting; schema 22 adds TextBlock scalar state and ordered, identity-preserving TextElement/GroupElement content graphs; schema 23 adds two-phase TextBlock/TextLine links; schema 24 adds FontDescription/ElementFormat identity and formatting links; schema 25 adds typed TabStop vectors and built-in SpaceJustifier/EastAsianJustifier state; schema 26 adds GraphicElement dimensions and optional graph-backed DisplayObject references, plus ContentElement slot values; schema 31 adds graph-backed ContentElement event-mirror references, EventDispatcher fixed slots, and ordered dispatch-list listener/callback state; schema 32 adds lossless boxed AVM1 Boolean/Number/String wrappers; schema 33 adds exact AVM1 Date timestamp bits; schema 34 adds exact AVM1 ColorTransform multiplier/offset bits; schema 35 adds AVM1 Button visual state. Schema 36 adds detached AVM1 Button/EditText display roots, with supported EditText dimensions, text/HTML mode, selection, scrolling, and flags, including runtime-created ID-0 fields. Schema 37 adds lossless default and effective per-range TextFormat snapshots; schema 38 adds held/toggled keyboard state, physical-key release tracking, last key/character, click history, and gamepad-mapping preflight. Schema 39 adds stage-relative MouseData targets, registered/current/forced cursor state, and drop-target reentrancy validation; schema 40 adds active AVM1 DragObject target paths, pointer position, lock-center mode, and constraints. Detached drag targets remain fail-closed. Schema 41 captures AVM1 SharedObject cache keys and graph-backed wrapper/data state; schema 42 adds AVM2 SharedObject cache roots with wrapper/data identity, cyclic references, dynamic properties, prototypes, and slots. Custom TextJustifier subclasses, event mirrors, unsupported GraphicElement targets, dynamic own-property state, and otherwise unsupported slot values remain fail-closed, along with connected/sibling-linked or transformed FTE lines, disposed/runtime-replaced BitmapData, AVM1/custom/dynamic StyleSheet objects, image spans, dynamic Shape drawing, and target-dependent rollback. A live completed parent with a nested pending LoadBytes child cold-restores end-to-end, including both Loader trees, manager records, and the pending callback. Custom prototype overrides on supported plain
-Object/Array/FunctionObject and custom ScriptObject nodes are restored as graph edges when the prototype object is
-supported. Native callables are rebound through global/prototype data and accessor aliases, and their mutable own
-properties are archived. Distinct runtime-created `FunctionObject`s can rebind by a process-local executable identity to
-a canonical target-player alias, without persisting code pointers. Native implementations with no canonical alias, other
-native wrappers, and most AVM2 runtime roots remain unsupported.
+Core's current full-runtime archive is schema version 97, with scalar-header version 4 (effective
+emulated PlayerVersion, frame cursor, scheduler/timer values, AVM1 RNG seed/draw cursor, and
+wall-clock elapsed time), a stable GC NodeId interner, and a validated JSON archive envelope with
+typed node records and separate strong/weak edges. A generic two-phase restore allocates typed
+shells before resolving edges. Production codecs cover AVM1 `MovieClipReference`, values, plain
+script objects/Array markers, `SuperObject` (`this` edge and prototype depth), and
+MovieClip/Button/EditText wrappers; bytecode-backed functions and captured scopes are serialized.
+AVM2 now has lossless value payloads and a cold-tested two-phase codec for plain Object/Array graphs
+with dynamic properties, sparse holes, cycles, and target-class shells. The version-6 archive
+carries weak domain IDs/liveness/parents and weak TranslationUnit IDs/owning domains; restore
+verifies matching registries on the target Player. FunctionObject closures now restore through a
+two-phase codec: target method keys are resolved before edge filling, while scope/domain, optional
+bound receiver, ABC-backed bound-superclass identity, dynamic properties, overridden base
+prototypes, attached prototypes, and constructor/prototype cycles are preserved. Bound superclasses
+resolve through target TranslationUnit/class indexes rather than persisted pointers. A cold
+cross-Player test covers scope/receiver identity, the playerglobal superclass, and the
+function-prototype cycle. ABC-backed custom ScriptObject instances now restore by target
+TranslationUnit/class index with inherited vtable slots, dynamic properties, and supported prototype
+edges. Loaded application Script globals are additional graph roots keyed by target
+TranslationUnit/script index; their slot/property state and initialized guards restore without
+running initializers. DateObject and RegExpObject values reachable from those globals preserve
+intrinsic state, own properties, slots, and supported prototype edges.
+Public/package/internal/protected/explicit/static-protected NamespaceObject values preserve
+namespace kind, API version, URI, and prefix; private namespace identities fail closed.
+DictionaryObject preserves strong object-key identity and cycles; weak-key mode remains unsupported;
+restore rejects `weak_keys:true` because the runtime currently stubs `Dictionary(weakKeys=true)`.
+ByteArrayObject preserves bytes, position, endian, object encoding, slots, and supported prototype
+edges; unsupported subclasses fail closed. VectorObject preserves wildcard, builtin, nested-vector,
+and ABC-backed element types, fixed state, values, slots, prototype edges, and object aliases.
+ClassObject references alias target classes and preserve supported static slots/properties. Script
+globals with unsupported reachable values are omitted by preflight; playerglobal scripts are rebuilt
+from target bootstrap. Classes using non-ScriptObject allocators, mutated ClassObject.prototype
+contents, and most other AVM2 Player roots remain unsupported.
+
+The combined `snapshot_runtime_archive`/`restore_runtime_archive` path is wired to debug-worker
+startup/save/restore. Unsupported AVM2 Script globals are skipped during preflight, new schema-8
+saves store detached AVM1 clip subtrees and wrapper graphs using structural identity; legacy
+schema-5 archives retain ordinal reads. A cold no-frame Player test covers the structural schema-8
+path and schema-5/schema-6/schema-7 compatibility. Timer heap/deadlines/callback arguments and the
+AVM1 action queue are captured. Action queue restoration preserves priority/FIFO ordering, rebinds
+on-tree display targets, and maps detached AVM1 clips through the restored clip-execution list;
+untracked detached targets fail closed. PlayerEvent input is dispatched synchronously (there is no
+Player-owned pending-event queue); frame-script cleanup is UpdateContext-scoped and drained before
+`FramePhase::Idle`, so it is not persisted. Post-frame callbacks use serde-stable Loader callback
+kinds (including the two-frame image delay). AVM2 LoaderInfo roots, manager records, and callback
+paths are captured; parsed and completion-pending AVM1 MovieClipLoader entries preserve target/base
+paths and broadcaster identity. Schema 96 archives pending AVM1 MovieClipLoader request URL, method,
+body/MIME type, ordered headers, and `onLoadStart` delivery state; restore reissues through the
+normal Player/Navigator fetch path without repeating a delivered start callback. Schema 97 preserves
+failed AVM1 MovieClipLoader entries and their synthetic error movies using an explicit error-movie
+marker and URL, without refetching or redispatching `onLoadError`. Pending AVM2 Loader requests
+remain fail-closed until their LoaderInfo event/stream lifecycle can resume equivalently. Non-stage
+AVM1 target/base paths and unsupported callback/root shapes remain fail-closed. Schema 9 adds a
+deduplicated dynamic-SWF table with stable IDs and cold movie-data reconstruction. Schema 9 connects
+dynamic movie IDs to stable MovieLoader records, LoaderInfo intrinsic state, and callback
+handle/discriminator metadata. Schema 10 records each parsed loader movie's actual AVM2 domain
+separately from its caller/default parent domain. Typed EventDispatcher and LoaderInfo node codecs
+preserve shared/uncaught-event edges, LoaderInfo properties/flags, and movie-table IDs. A loaded
+`Swf` root binds through its structural path when present; otherwise LoaderInfo keeps the movie in a
+`NotYetLoaded` placeholder until root attachment. Full restore now consumes that deferred binding
+for an empty-child completed content root. LoaderDisplay child trees are graph-backed and restore
+recursively alongside supported display children. Active LoaderInfo records carry stable owner
+handles and structural display paths; a depth/name/class resolver works against stage or detached
+roots. Helpers rebuild/preload a LoadBytes MovieClip root, register its current-frame ABC in the
+archived domain without running eager initializers, and attach the root to a LoaderDisplay; normal
+completion shares the attach helper. A two-phase Loader StageObject codec cold-restores its shell
+and LoaderInfo/contentLoaderInfo edge. MovieLoader records retain both caller/default and parsed
+movie-domain IDs; missing live parent-linked domains can be rebuilt in archive ID order. Full
+restore preflights AVM2 `Parsing` loadBytes records with detached-root `MovieComplete` callbacks and
+completed `Succeeded` entries with empty roots or supported saved child trees. It bootstraps dynamic
+ABC before graph restore, then rebinds fresh manager keys, LoaderInfo streams, and pending callbacks
+as appropriate. A helper-built pending-only archive now cold-restores end-to-end without advancing a
+frame and can be snapshotted again; SWF-authored pending capture is not yet covered. LoaderInfo
+scalar/movie-data fields and LoaderDisplay embedded-edge/movie-data fields are preflighted before
+domain or ABC registration; malformed-scalar and mismatched-edge regressions verify those
+registries, manager/callback queues, and frame cursor stay unchanged. LoaderStageObject snapshots
+carry optional typed MovieClip content-root frame/play-state, timeline tag-stream cursor, and
+child-count metadata; present fields are validated while legacy payloads without them remain
+readable. For a completed root with an empty current child tree, full restore attaches the
+reconstructed root, applies frame/play/cursor state, binds the loaded Swf stream, and recreates a
+fresh `Succeeded` manager key without queuing a second completion callback. An end-to-end one-frame
+empty-SWF regression pins the empty-root path; unsupported child kinds remain fail-closed.
+Target-dependent graph/bootstrap failures after preflight are not yet rolled back.
+
+Schema 12 adds recursive LoaderDisplay child records and stage-anchored Loader reattachment; schema
+13 adds runtime-created built-in MovieClip nodes; schema 14 adds character identity/cursors,
+ABC-defined classes, and recursive MovieClip children; schema 15 adds static
+Shape/MorphShape/TextField nodes; schema 16 adds guarded editable EditText scalar state; schema 17
+adds its default TextFormat and ordered per-range formats; schema 18 adds static character-backed
+Bitmap nodes with smoothing and pixel-snapping state; schema 19 records SWF-defined EditText
+variable paths and rebinds them after AVM1 properties restore; schema 20 adds AVM2 StyleSheet
+rules/slots and runtime-reassigned TextField variable paths; schema 21 adds a typed two-phase codec
+for unparented, detached default-transform FTE TextLines with uniform fallback formatting; schema 22
+adds TextBlock scalar state and ordered, identity-preserving TextElement/GroupElement content
+graphs; schema 23 adds two-phase TextBlock/TextLine links; schema 24 adds
+FontDescription/ElementFormat identity and formatting links; schema 25 adds typed TabStop vectors
+and built-in SpaceJustifier/EastAsianJustifier state; schema 26 adds GraphicElement dimensions and
+optional graph-backed DisplayObject references, plus ContentElement slot values; schema 31 adds
+graph-backed ContentElement event-mirror references, EventDispatcher fixed slots, and ordered
+dispatch-list listener/callback state; schema 32 adds lossless boxed AVM1 Boolean/Number/String
+wrappers; schema 33 adds exact AVM1 Date timestamp bits; schema 34 adds exact AVM1 ColorTransform
+multiplier/offset bits; schema 35 adds AVM1 Button visual state. Schema 36 adds detached AVM1
+Button/EditText display roots, with supported EditText dimensions, text/HTML mode, selection,
+scrolling, and flags, including runtime-created ID-0 fields. Schema 37 adds lossless default and
+effective per-range TextFormat snapshots; schema 38 adds held/toggled keyboard state, physical-key
+release tracking, last key/character, click history, and gamepad-mapping preflight. Schema 39 adds
+stage-relative MouseData targets, registered/current/forced cursor state, and drop-target reentrancy
+validation; schema 40 adds active AVM1 DragObject target paths, pointer position, lock-center mode,
+and constraints. Detached drag targets remain fail-closed. Schema 41 captures AVM1 SharedObject
+cache keys and graph-backed wrapper/data state; schema 42 adds AVM2 SharedObject cache roots with
+wrapper/data identity, cyclic references, dynamic properties, prototypes, and slots. Custom
+TextJustifier subclasses, event mirrors, unsupported GraphicElement targets, dynamic own-property
+state, and otherwise unsupported slot values remain fail-closed, along with connected/sibling-linked
+or transformed FTE lines, disposed/runtime-replaced BitmapData, AVM1/custom/dynamic StyleSheet
+objects, image spans, dynamic Shape drawing, and target-dependent rollback. A live completed parent
+with a nested pending LoadBytes child cold-restores end-to-end, including both Loader trees, manager
+records, and the pending callback.
+
+Custom prototype overrides on supported plain Object/Array/FunctionObject and custom ScriptObject
+nodes are restored as graph edges when the prototype object is supported. Native callables are
+rebound through global/prototype data and accessor aliases, and their mutable own properties are
+archived. Distinct runtime-created `FunctionObject`s can rebind by a process-local executable
+identity to a canonical target-player alias, without persisting code pointers. Native
+implementations with no canonical alias, other native wrappers, and most AVM2 runtime roots remain
+unsupported.
 
 `Player` exposes scoped AVM1 object-subgraph APIs and partial `snapshot_avm1_runtime_archive`/`restore_avm1_runtime_archive` APIs. Archives carry AVM1 stack/register/constant-pool values, interpreter scalar flags, and added/modified/deleted bindings in both AVM1 global environments. The active clip list is recorded as child-index paths with a manifest of character, depth, name/visibility, matrix, MovieClip playhead, and AVM1 pending-removal state. The new `pending_removal` node field defaults to false when loading older schema-v3 archives. Restore reconstructs missing library-backed display children after SWF preloading, removes live children absent from the saved tree, reapplies name/visibility/matrix, render order and MovieClip timeline cursors, restores pending negative-depth removals, and restores MovieClip, Button, and EditText wrapper own properties (including supported object/array edges). Some occupied-depth and lifecycle mismatches remain unsupported. Bytecode-backed AVM1 functions and captured scopes are archived; built-in callable code is rebound through global/prototype data and accessor aliases while mutable own properties are restored from the archive. Runtime-created function wrappers whose native code is present in the target alias graph are rebound through that canonical node. Other native AVM1 wrappers, unmatched native executables, and AVM2/runtime roots remain unsupported.
 
@@ -218,9 +312,9 @@ with that version before preload, and core restore applies it before graph
 restore; legacy headers without a saved version preserve the target Player's
 configured version. If graph restoration fails late, the target's prior version
 is restored along with the other checkpointed runtime state.
-Schemas 67-95 extend the archive with AVM1 text/XML, filters and BitmapData,
+Schemas 67-97 extend the archive with AVM1 text/XML, filters and BitmapData,
 plus AVM1 Video wrapper identity, embedded-SWF frame cursors, AVM1 NetStream
-source edges, and AVM1 MovieClipLoader parse/completion state. See
+source edges, and AVM1 MovieClipLoader parse/completion and pending-request state. See
 `docs/PLAYER_STATE_SERIALIZATION.md` for the complete schema history and
 current fail-closed boundaries.
 

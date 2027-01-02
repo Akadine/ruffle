@@ -1,20 +1,23 @@
 ## Next Step
 
-Investigate support for AVM1 MovieClipLoader target/base paths that are not
-anchored in the current Stage tree. Only archive them when restore can rebuild
-the same live objects and preserve target/broadcaster identity; otherwise keep
-the path boundary fail-closed.
+Investigate cold-restoring AVM1 MovieClipLoader entries whose target or base
+clip is not Stage-anchored. Preserve identity through a stable detached-root
+strategy, and keep those entries fail-closed unless cold restore is verified.
+Then audit remaining AVM1 unsupported runtime roots and wrapper state.
 
-Schema 95 archives parsed and succeeded AVM1 MovieClipLoader phases. Pending
-external requests remain fail-closed because the Request/fetch future is owned
-by the executor and replay would reissue network traffic. Failed AVM1 loads
-also remain fail-closed: after `onLoadError`, the target uses a synthetic
-error movie that is not yet cold-restorable. A regression runs that actual
-error transition and checks capture rejects it, rather than emitting a broken
-archive. Non-stage target/base paths remain fail-closed.
+Schema 96 archives pending AVM1 MovieClipLoader request URL, method, body/MIME
+type, ordered headers, and `onLoadStart` delivery state. Restore reissues the
+saved request through the normal Player/Navigator path; a delivered start
+callback is not repeated. Pending AVM1 loads with started and not-yet-started
+futures are covered. Schema 97 archives failed AVM1 MovieClipLoader entries and
+the synthetic error movie on the target. Its explicit marker and URL rebuild
+the stub without refetching or repeating `onLoadError`; a cold-Player regression
+verifies the restored target URL and `Failed` manager state. Pending AVM2
+requests and non-Stage AVM1 target/base paths remain fail-closed.
 
-Validation: core runtime 248/248; fixture suite 4,566 passed, 382 ignored.
-The failed-loader regression also passed in isolation after the full run.
-`cargo fmt --all -- --check` and `git diff --check` passed. The scalar-free
-Release build is still the prior schema 94 build; it is not a closure build
-because save-state coverage remains incomplete.
+Validation after schema 97: core runtime 248/248 passed; the synthetic error-
+movie snapshot test passed 1/1; formatting and diff checks passed. The full
+Ruffle fixture suite passed in `strata-box`: 4,566 passed, 0 failed, 382
+ignored. Java is not installed on the host, so run the fixture suite inside
+`strata-box`. The scalar-free schema 97 Release build also passed in
+`strata-box` with `--features serde` and no `debug_scalars` feature.

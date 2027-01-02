@@ -106,6 +106,9 @@ pub struct SwfMovieData {
     /// header declares.
     force_avm1: bool,
 
+    /// Whether this is the synthetic failed-load movie used by MovieClipLoader.
+    is_error_movie: bool,
+
     /// Whether this movie was loaded using `Loader.loadBytes`.
     ///
     /// If this is `true`, the `url` field is likely meaningless, as the movie
@@ -125,6 +128,20 @@ impl SwfMovieData {
     /// value. A canonical uncompressed FWS payload is retained so a cold Player
     /// can rebuild `HeaderExt` and the tag stream without rerunning the fetch.
     pub fn snapshot(&self) -> Result<SwfMovieDataSnapshot, SwfMovieDataSnapshotError> {
+        if self.is_error_movie {
+            return Ok(SwfMovieDataSnapshot {
+                swf_data: Vec::new(),
+                url: self.url.clone(),
+                loader_url: None,
+                parameters: Vec::new(),
+                compressed_len: 0,
+                is_movie: false,
+                force_avm1: false,
+                is_from_bytes: false,
+                sandbox_type: self.sandbox_type.into(),
+                is_error_movie: true,
+            });
+        }
         let mut header = self.header.swf_header().clone();
         header.compression = swf::Compression::None;
         let mut swf_data = Vec::new();
@@ -139,6 +156,7 @@ impl SwfMovieData {
             force_avm1: self.force_avm1,
             is_from_bytes: self.is_from_bytes,
             sandbox_type: self.sandbox_type.into(),
+            is_error_movie: false,
         })
     }
 
@@ -147,6 +165,19 @@ impl SwfMovieData {
     pub fn from_snapshot(
         snapshot: SwfMovieDataSnapshot,
     ) -> Result<Self, SwfMovieDataSnapshotError> {
+        if snapshot.is_error_movie {
+            if !snapshot.swf_data.is_empty()
+                || snapshot.loader_url.is_some()
+                || !snapshot.parameters.is_empty()
+                || snapshot.compressed_len != 0
+                || snapshot.is_movie
+                || snapshot.force_avm1
+                || snapshot.is_from_bytes
+            {
+                return Err(SwfMovieDataSnapshotError::InvalidErrorMovie);
+            }
+            return Ok(Self::error_movie(snapshot.url));
+        }
         let swf_buf = swf::read::decompress_swf(&snapshot.swf_data[..])?;
         let encoding = swf::SwfStr::encoding_for_version(swf_buf.header.version());
         let swf_version = swf_buf.header.version();
@@ -161,6 +192,7 @@ impl SwfMovieData {
             compressed_len: snapshot.compressed_len,
             is_movie: snapshot.is_movie,
             force_avm1: snapshot.force_avm1,
+            is_error_movie: false,
             is_from_bytes: snapshot.is_from_bytes,
             sandbox_type: snapshot.sandbox_type.into(),
         })
@@ -183,6 +215,7 @@ impl SwfMovieData {
             compressed_len: 0,
             is_movie: false,
             force_avm1: false,
+            is_error_movie: false,
             is_from_bytes: false,
             sandbox_type,
         }
@@ -212,6 +245,7 @@ impl SwfMovieData {
             encoding: swf::UTF_8,
             is_movie: false,
             force_avm1: false,
+            is_error_movie: false,
             is_from_bytes: false,
             sandbox_type,
         }
@@ -240,6 +274,7 @@ impl SwfMovieData {
             compressed_len,
             is_movie: false,
             force_avm1: false,
+            is_error_movie: false,
             is_from_bytes: false,
             sandbox_type,
         }
@@ -265,6 +300,7 @@ impl SwfMovieData {
             compressed_len: 0,
             is_movie: false,
             force_avm1: false,
+            is_error_movie: true,
             is_from_bytes: false,
             sandbox_type,
         }
@@ -302,6 +338,7 @@ impl SwfMovieData {
             compressed_len,
             is_movie: true,
             force_avm1: false,
+            is_error_movie: false,
             is_from_bytes: load_bytes_info.is_some(),
             sandbox_type,
         };
@@ -332,6 +369,7 @@ impl SwfMovieData {
             compressed_len: length,
             is_movie: false,
             force_avm1: false,
+            is_error_movie: false,
             is_from_bytes,
             sandbox_type,
         };
@@ -471,6 +509,8 @@ pub struct SwfMovieDataSnapshot {
     is_movie: bool,
     force_avm1: bool,
     is_from_bytes: bool,
+    #[serde(default)]
+    is_error_movie: bool,
     sandbox_type: SnapshotSandboxType,
 }
 
@@ -521,6 +561,9 @@ pub enum SwfMovieDataSnapshotError {
     /// The stored file is malformed or could not be encoded.
     #[error("invalid SWF snapshot: {0}")]
     Swf(#[from] swf::error::Error),
+    /// The synthetic error movie snapshot contains ordinary SWF state.
+    #[error("invalid error movie snapshot")]
+    InvalidErrorMovie,
 }
 
 impl Debug for SwfMovieData {
@@ -742,5 +785,16 @@ mod snapshot_tests {
             SwfMovieData::from_snapshot(snapshot),
             Err(SwfMovieDataSnapshotError::Swf(_))
         ));
+    }
+
+    #[test]
+    fn error_movie_snapshot_round_trips_without_swf_bytes() {
+        let movie = SwfMovieData::error_movie("https://example.invalid/broken.swf".to_owned());
+        let snapshot = movie.snapshot().unwrap();
+        assert!(snapshot.swf_data.is_empty());
+        let restored = SwfMovieData::from_snapshot(snapshot).unwrap();
+        assert_eq!(restored.url(), movie.url());
+        assert_eq!(restored.version(), movie.version());
+        assert!(!restored.is_movie());
     }
 }
