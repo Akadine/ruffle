@@ -10,7 +10,7 @@ use crate::avm1::globals::convolution_filter::{
 };
 use crate::avm1::globals::date::Date;
 use crate::avm1::globals::displacement_map_filter::{
-    DisplacementMapFilter, DisplacementMapFilterRestoreState,
+    DisplacementMapFilter, DisplacementMapFilterArchiveState, DisplacementMapFilterRestoreState,
 };
 use crate::avm1::globals::drop_shadow_filter::{DropShadowFilter, DropShadowFilterRestoreState};
 use crate::avm1::globals::file_reference::{
@@ -939,6 +939,34 @@ impl<'gc> Object<'gc> {
                         "clamp": state.clamp,
                         "color": state.color,
                         "alpha": state.alpha,
+                    }),
+                )
+            }
+            NativeObject::DisplacementMapFilter(filter) => {
+                // A map bitmap needs renderer-aware pixel capture and a graph
+                // edge. Until that codec is available, never silently omit it.
+                if filter.map_bitmap_data().is_some() {
+                    return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                }
+                let state = filter.snapshot_archive_state();
+                (
+                    OBJECT_SNAPSHOT_TYPE_TAG,
+                    "displacement_map_filter",
+                    true,
+                    None,
+                    json!({
+                        "map_point": state.map_point,
+                        "component_x": state.component_x,
+                        "component_y": state.component_y,
+                        "scale_x_bits": state.scale_x_bits,
+                        "scale_y_bits": state.scale_y_bits,
+                        "mode": match state.mode {
+                            ruffle_render::filters::DisplacementMapFilterMode::Clamp => 0,
+                            ruffle_render::filters::DisplacementMapFilterMode::Color => 1,
+                            ruffle_render::filters::DisplacementMapFilterMode::Ignore => 2,
+                            ruffle_render::filters::DisplacementMapFilterMode::Wrap => 3,
+                        },
+                        "color": state.color,
                     }),
                 )
             }
@@ -2844,6 +2872,43 @@ fn convolution_filter_state_from_json(
         })
 }
 
+fn displacement_map_filter_state_from_json(
+    value: &serde_json::Value,
+) -> Option<DisplacementMapFilterArchiveState> {
+    let point = value.get("map_point")?.as_array()?;
+    let [x, y] = point.as_slice() else {
+        return None;
+    };
+    let mode = match value.get("mode")?.as_u64()? {
+        0 => ruffle_render::filters::DisplacementMapFilterMode::Clamp,
+        1 => ruffle_render::filters::DisplacementMapFilterMode::Color,
+        2 => ruffle_render::filters::DisplacementMapFilterMode::Ignore,
+        3 => ruffle_render::filters::DisplacementMapFilterMode::Wrap,
+        _ => return None,
+    };
+    let color = value.get("color")?.as_array()?;
+    let [r, g, b, a] = color.as_slice() else {
+        return None;
+    };
+    Some(DisplacementMapFilterArchiveState {
+        map_point: (
+            i32::try_from(x.as_i64()?).ok()?,
+            i32::try_from(y.as_i64()?).ok()?,
+        ),
+        component_x: i32::try_from(value.get("component_x")?.as_i64()?).ok()?,
+        component_y: i32::try_from(value.get("component_y")?.as_i64()?).ok()?,
+        scale_x_bits: u32::try_from(value.get("scale_x_bits")?.as_u64()?).ok()?,
+        scale_y_bits: u32::try_from(value.get("scale_y_bits")?.as_u64()?).ok()?,
+        mode,
+        color: (
+            u8::try_from(r.as_u64()?).ok()?,
+            u8::try_from(g.as_u64()?).ok()?,
+            u8::try_from(b.as_u64()?).ok()?,
+            u8::try_from(a.as_u64()?).ok()?,
+        ),
+    })
+}
+
 impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
     fn type_tag(&self) -> &'static str {
         OBJECT_SNAPSHOT_TYPE_TAG
@@ -2929,6 +2994,11 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
             }
             Some("convolution_filter")
                 if convolution_filter_state_from_json(&payload["native_value"]).is_some() =>
+            {
+                NativeObject::None
+            }
+            Some("displacement_map_filter")
+                if displacement_map_filter_state_from_json(&payload["native_value"]).is_some() =>
             {
                 NativeObject::None
             }
@@ -3246,6 +3316,13 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
                 ConvolutionFilter::from_snapshot_archive_state(
                     mc,
                     convolution_filter_state_from_json(&record.payload["native_value"])
+                        .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
+                ),
+            )),
+            Some("displacement_map_filter") => Some(NativeObject::DisplacementMapFilter(
+                DisplacementMapFilter::from_snapshot_archive_state(
+                    mc,
+                    displacement_map_filter_state_from_json(&record.payload["native_value"])
                         .ok_or(PlayerStateRestoreError::InvalidNodeData)?,
                 ),
             )),
@@ -4321,6 +4398,60 @@ mod snapshot_tests {
                 restored_text_format.target.as_deref(),
                 Some(WStr::from_units(b"_blank"))
             );
+        });
+    }
+
+    #[test]
+    fn script_object_codec_restores_displacement_filter_scalar_state() {
+        let arena = Arena::<Rootable![TestRoot<'_>]>::new(|mc| TestRoot {
+            restore_shells: Gc::new(mc, RefLock::new(Vec::new())),
+        });
+        arena.mutate(|mc, root| {
+            let state = DisplacementMapFilterArchiveState {
+                map_point: (-7, 13),
+                component_x: 8,
+                component_y: -1,
+                scale_x_bits: f32::NAN.to_bits(),
+                scale_y_bits: (-2.5_f32).to_bits(),
+                mode: ruffle_render::filters::DisplacementMapFilterMode::Color,
+                color: (17, 34, 51, 68),
+            };
+            let filter = DisplacementMapFilter::from_snapshot_archive_state(mc, state.clone());
+            let object = Object::new_without_proto(mc);
+            assert!(object.set_native(mc, NativeObject::DisplacementMapFilter(filter)));
+            let mut writer = PlayerStateGraphBuilder::new(
+                "4".repeat(64),
+                PlayerStateHeader {
+                    version: PLAYER_STATE_HEADER_VERSION,
+                    player_version: Some(crate::DEFAULT_PLAYER_VERSION.into()),
+                    frames_advanced_total: 0,
+                    current_frame: Some(1),
+                    frame_rate: 24.0,
+                    frame_accumulator_ms: 0.0,
+                    time_offset: 0,
+                    wall_clock_elapsed_ms: 0,
+                    forced_frame_rate: false,
+                    time_til_next_timer_ms: None,
+                    actions_since_timeout_check: 0,
+                    rng: AvmRngState::default(),
+                },
+            );
+            let id = object.snapshot_node(mc, &mut writer).unwrap();
+            writer.add_root(id);
+            let archive = writer.finish().unwrap();
+            let codecs = crate::avm1::player_state_node_codecs();
+            let codec_refs = codecs
+                .iter()
+                .map(|codec| codec.as_ref())
+                .collect::<Vec<_>>();
+            let mut restore_shells = root.restore_shells.borrow_mut(mc);
+            let graph =
+                restore_player_state_graph(&archive, mc, &mut restore_shells, &codec_refs).unwrap();
+            let restored = Object::from_snapshot_node(&graph, id).unwrap();
+            let NativeObject::DisplacementMapFilter(restored_filter) = restored.native() else {
+                panic!("expected restored DisplacementMapFilter");
+            };
+            assert_eq!(restored_filter.snapshot_archive_state(), state);
         });
     }
 }

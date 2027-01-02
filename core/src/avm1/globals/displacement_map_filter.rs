@@ -50,6 +50,17 @@ pub(crate) struct DisplacementMapFilterRestoreState<'gc> {
     color: (u8, u8, u8, u8),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DisplacementMapFilterArchiveState {
+    pub(crate) map_point: (i32, i32),
+    pub(crate) component_x: i32,
+    pub(crate) component_y: i32,
+    pub(crate) scale_x_bits: u32,
+    pub(crate) scale_y_bits: u32,
+    pub(crate) mode: DisplacementMapFilterMode,
+    pub(crate) color: (u8, u8, u8, u8),
+}
+
 impl<'gc> From<ruffle_render::filters::DisplacementMapFilter> for DisplacementMapFilterData<'gc> {
     fn from(
         filter: ruffle_render::filters::DisplacementMapFilter,
@@ -96,6 +107,43 @@ impl<'gc> DisplacementMapFilter<'gc> {
 
     pub(crate) fn duplicate(self, gc_context: &Mutation<'gc>) -> Self {
         Self(Gc::new(gc_context, self.0.as_ref().clone()))
+    }
+
+    pub(crate) fn snapshot_archive_state(self) -> DisplacementMapFilterArchiveState {
+        let color = self.0.color.get();
+        DisplacementMapFilterArchiveState {
+            map_point: (self.0.map_point.get().x, self.0.map_point.get().y),
+            component_x: self.0.component_x.get(),
+            component_y: self.0.component_y.get(),
+            scale_x_bits: self.0.scale_x.get().to_bits(),
+            scale_y_bits: self.0.scale_y.get().to_bits(),
+            mode: self.0.mode.get(),
+            color: (color.r, color.g, color.b, color.a),
+        }
+    }
+
+    pub(crate) fn from_snapshot_archive_state(
+        mc: &Mutation<'gc>,
+        state: DisplacementMapFilterArchiveState,
+    ) -> Self {
+        Self(Gc::new(
+            mc,
+            DisplacementMapFilterData {
+                map_bitmap: Lock::new(None),
+                map_point: Cell::new(Point::new(state.map_point.0, state.map_point.1)),
+                component_x: Cell::new(state.component_x),
+                component_y: Cell::new(state.component_y),
+                scale_x: Cell::new(f32::from_bits(state.scale_x_bits)),
+                scale_y: Cell::new(f32::from_bits(state.scale_y_bits)),
+                mode: Cell::new(state.mode),
+                color: Cell::new(Color {
+                    r: state.color.0,
+                    g: state.color.1,
+                    b: state.color.2,
+                    a: state.color.3,
+                }),
+            },
+        ))
     }
 
     pub(crate) fn snapshot_state(

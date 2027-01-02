@@ -217,6 +217,10 @@ Schema 88 archives AVM1 GradientBevelFilter and GradientGlowFilter state,
 including exact numeric fields, filter type, and each color/alpha/ratio stop.
 Schema 89 archives AVM1 ConvolutionFilter dimensions, exact matrix/divisor/bias
 float bits, alpha/clamp flags, and default color.
+Schema 90 archives AVM1 DisplacementMapFilter scalar state when `mapBitmap` is
+unset, including exact scale bits, map point, components, mode, and color. A
+filter with a BitmapData map remains fail-closed until renderer-aware bitmap
+state and its graph edge are archived.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
