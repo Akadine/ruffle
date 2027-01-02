@@ -266,6 +266,10 @@ LoaderInfo placeholder. Requests supplied with an explicit LoaderContext remain
 fail-closed until that context graph can be preserved.
 Pending AVM2 `loadBytes` behavior continues to use its separate completion
 callback path.
+Schema 101 adds reachable detached AVM1 Video wrappers as standalone display
+roots. Their wrapper identity, dimensions, embedded SWF cursor, and locally
+replayable NetStream source graph are preserved. AVM1 display references to
+AVM2 StageObjects bind by structural path rather than reusable character IDs.
 Schema 97 preserves failed AVM1 MovieClipLoader entries and the synthetic error
 movie installed on their target. The error movie has no SWF byte stream, so its
 snapshot carries an explicit error-movie marker and URL; cold restore rebuilds
@@ -406,8 +410,11 @@ variable-backed fields rebind after archived AVM1 properties are restored.
 AVM1 StyleSheet native rules preserve selector-to-TextFormat state; unsupported dynamic StyleSheet property graphs, image spans, and dynamic Shape drawing remain fail-closed. FTE TextLines use a dedicated two-phase node codec; detached lines and connected block/sibling links are supported when the fallback display/text state remains within the supported subset. FontDescription, ElementFormat, TabStop and built-in Justifier identities are preserved through graph links. GraphicElement dimensions and optional DisplayObject links preserve shared StageObject references. ContentElement `eventMirror` links retain listener/callback state. Boxed AVM1 Boolean/Number/String wrappers, Date timestamps, ColorTransform bits, Transform MovieClipReference paths, captured TextSnapshot text, and TextFormat fields are lossless for finite numeric inputs. Custom TextJustifier subclasses, unsupported EventDispatcher callback/node shapes, unsupported GraphicElement targets, dynamic own-property state, and otherwise transformed FTE lines remain fail-closed. ContentElement event mirrors preserve ordered DispatchObject listeners and their callback graph edges.
 LoaderDisplay nodes also carry a structural path so stage-anchored Loader
 instances can be reattached before AVM1 display-tree
-rebinding. The AVM1 pass matches restored AVM2 children by saved depth/name
-rather than old-process display-object IDs.
+rebinding. The AVM1 pass binds shared AVM2 StageObjects by structural display
+path rather than old-process display-object IDs or reusable character IDs, then
+matches restored AVM2 children by saved depth/name.
+Reachable detached AVM1 Video wrappers are serialized as standalone display
+roots, retaining their wrapper identity and the Video source/frame state.
 
 Missing script `ClassObject`s are rebuilt from their ABC definitions with
 traits/prototypes but without running class initializers; archived object and

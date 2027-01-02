@@ -1364,6 +1364,7 @@ impl<'gc> Object<'gc> {
             let display_object = match data.native {
                 NativeObject::Button(button) => Some(DisplayObject::from(button)),
                 NativeObject::EditText(edit_text) => Some(DisplayObject::from(edit_text)),
+                NativeObject::Video(video) => Some(DisplayObject::from(video)),
                 _ => None,
             };
             if let Some(display_object) = display_object {
@@ -1372,10 +1373,7 @@ impl<'gc> Object<'gc> {
                     mc,
                     graph,
                 )?;
-                let refs = tree
-                    .iter()
-                    .filter_map(|node| node.avm1_object)
-                    .collect::<Vec<_>>();
+                let refs = crate::avm1::runtime::display_tree_node_ids(&tree);
                 let payload = serde_json::to_value(tree)
                     .map_err(|_| PlayerStateGraphError::UnsupportedRuntimeNode)?;
                 (payload, refs)
@@ -3901,7 +3899,7 @@ impl<'gc> PlayerStateNodeCodec<'gc> for Avm1ObjectSnapshotCodec {
         if !record.payload["detached_display_tree"].is_null() {
             if !matches!(
                 record.payload["native"].as_str(),
-                Some("button" | "edit_text")
+                Some("button" | "edit_text" | "video")
             ) {
                 return Err(PlayerStateRestoreError::InvalidNodeData);
             }

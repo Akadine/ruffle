@@ -902,7 +902,11 @@ pub(crate) fn display_tree_snapshot_object_ids(
     }) {
         return Err(PlayerStateRestoreError::InvalidNodeData);
     }
-    Ok(nodes
+    Ok(display_tree_node_ids(&nodes))
+}
+
+pub(crate) fn display_tree_node_ids(nodes: &[DisplayTreeNodeSnapshot]) -> Vec<NodeId> {
+    nodes
         .iter()
         .flat_map(|node| {
             [
@@ -914,7 +918,7 @@ pub(crate) fn display_tree_snapshot_object_ids(
             .into_iter()
             .flatten()
         })
-        .collect())
+        .collect()
 }
 
 fn snapshot_display_tree_impl<'gc>(
@@ -1794,6 +1798,7 @@ impl Avm1RuntimeSnapshot {
             DisplayObject::MovieClip(_) => crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG,
             DisplayObject::Avm1Button(_) => crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG,
             DisplayObject::EditText(_) => crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+            DisplayObject::Video(_) => crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG,
             _ => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
         };
         let display_tree = snapshot_display_tree_with_avm1(root, mc, graph)?;
@@ -1850,9 +1855,9 @@ impl Avm1RuntimeSnapshot {
     }
 
     /// Bind AVM2 display nodes captured alongside this runtime.
-    pub(crate) fn bind_avm2_stage_objects(&mut self, nodes: &HashMap<String, NodeId>) {
+    pub(crate) fn bind_avm2_stage_objects(&mut self, nodes: &HashMap<Vec<u32>, NodeId>) {
         for display in &mut self.display_tree {
-            display.avm2_stage_object = nodes.get(&display.character_id).copied();
+            display.avm2_stage_object = nodes.get(&display.path).copied();
         }
     }
 
@@ -2230,6 +2235,7 @@ impl Avm1RuntimeSnapshot {
                 crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG
                     | crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG
                     | crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG
+                    | crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG
             ) || root
                 .display_tree
                 .iter()
@@ -2362,6 +2368,7 @@ impl Avm1RuntimeSnapshot {
                 crate::avm1::object::DISPLAY_OBJECT_SNAPSHOT_TYPE_TAG => "movie_clip",
                 crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG => "button",
                 crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG => "edit_text",
+                crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG => "video",
                 _ => return false,
             };
             if node_types.get(&root.object_id).copied() != Some(root.type_tag.as_str()) {
@@ -2707,10 +2714,27 @@ impl Avm1RuntimeSnapshot {
     }
 
     pub(crate) fn display_tree_avm1_object_ids(&self) -> Vec<NodeId> {
-        self.display_tree
+        let mut ids = self
+            .display_tree
             .iter()
             .filter_map(|node| node.avm1_object)
-            .collect()
+            .collect::<Vec<_>>();
+        ids.extend(
+            self.detached_display_roots
+                .iter()
+                .flat_map(|root| root.display_tree.iter())
+                .filter_map(|node| node.avm1_object),
+        );
+        ids.extend(self.clip_exec_entries.iter().flat_map(|entry| {
+            let ClipExecEntrySnapshot::DetachedClip { display_tree } = entry else {
+                return Vec::new();
+            };
+            display_tree
+                .iter()
+                .filter_map(|node| node.avm1_object)
+                .collect::<Vec<_>>()
+        }));
+        ids
     }
 
     /// Ensure every saved display parent can contain children before restore
@@ -3551,6 +3575,7 @@ fn snapshot_detached_display_roots(
     for type_tag in [
         crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG,
         crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG,
+        crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG,
     ] {
         for object_id in graph.node_ids_with_type_tag(type_tag) {
             let payload = graph
@@ -3994,6 +4019,7 @@ fn instantiate_detached_display_root<'gc>(
         }
         crate::avm1::object::BUTTON_SNAPSHOT_TYPE_TAG => display_object.as_avm1_button().is_some(),
         crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG => display_object.as_edit_text().is_some(),
+        crate::avm1::object::VIDEO_SNAPSHOT_TYPE_TAG => display_object.as_video().is_some(),
         _ => false,
     };
     if !type_matches {
@@ -4802,5 +4828,17 @@ mod player_state_snapshot_tests {
         assert_eq!(legacy.display_tree[0].button_state, None);
         assert_eq!(legacy.display_tree[0].edit_text, None);
         assert!(legacy.validate_display_path_dependencies());
+    }
+
+    #[test]
+    fn avm2_stage_object_links_bind_by_display_path() {
+        let mut snapshot = make_snapshot(None);
+        snapshot.display_tree[0].path = vec![1, 0];
+        snapshot.display_tree[0].character_id = "1".to_owned();
+        let node_id = crate::player_state::NodeId::from_u32(7).unwrap();
+
+        snapshot.bind_avm2_stage_objects(&HashMap::from([(vec![1, 0], node_id)]));
+
+        assert_eq!(snapshot.display_tree[0].avm2_stage_object, Some(node_id));
     }
 }

@@ -1,9 +1,8 @@
 ## Next Step
 
-Extend AVM1 Video save states to detached and source-bearing wrappers, including
-cold-restore regressions for replayable embedded and NetStream-backed state.
-Keep live network connections and sockets fail-closed for security; audit and
-implement other non-security AVM1 gaps after Video coverage.
+Audit and implement remaining non-security AVM1 save-state gaps, beginning
+dynamic Shape drawing and user-defined StyleSheet property graphs. Keep live
+network connections and sockets fail-closed for security.
 
 Schema 96 archives pending AVM1 MovieClipLoader request URL, method, body/MIME
 type, ordered headers, and `onLoadStart` delivery state. Restore reissues the
@@ -29,6 +28,17 @@ Pending loads with an explicit LoaderContext remain fail-closed until that
 context graph is archived. The cold-restore regression confirms request
 reissue through a pending fake Navigator and restores the pending LoaderInfo
 placeholder without firing init.
+
+Schema 101 promotes reachable detached AVM1 Video wrappers to standalone
+display-tree roots, preserving their AVM1 object identity and display state;
+their existing Video codec carries dimensions and replayable source/frame
+state. AVM1 Video StageObject links bind by structural display path rather than
+character ID, which may be shared by multiple instances.
+
+Schema 101 validation: core runtime suite passed 253/253 and the full fixture
+suite passed 4,566/4,566 with 382 ignored, both from their package directories.
+The release build gate remains pending; this worktree has no `build/` directory,
+and the user asked not to create new build directories.
 
 Schema 100 release build passed in `build/` with `--features serde` (the
 release build omits `debug_scalars`). The new AVM2 pending-request regression

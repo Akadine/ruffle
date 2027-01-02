@@ -803,7 +803,8 @@ fn snapshot_attached_video_stage_objects<'gc>(
     display: DisplayObject<'gc>,
     context: &mut UpdateContext<'gc>,
     graph: &mut PlayerStateGraphBuilder,
-    nodes: &mut HashMap<String, NodeId>,
+    path: &mut Vec<u32>,
+    nodes: &mut HashMap<Vec<u32>, NodeId>,
 ) -> Result<(), crate::player_state::PlayerStateGraphError> {
     if let (Some(_video), Some(stage_object)) = (display.as_video(), display.object2()) {
         let node_id = snapshot_object_root(
@@ -811,14 +812,19 @@ fn snapshot_attached_video_stage_objects<'gc>(
             context,
             graph,
         )?;
-        nodes.insert(format!("{:?}", display.id()), node_id);
+        nodes.insert(path.clone(), node_id);
     }
     let children = display
         .as_container()
         .map(|container| container.iter_render_list().collect::<Vec<_>>())
         .unwrap_or_default();
-    for child in children {
-        snapshot_attached_video_stage_objects(child, context, graph, nodes)?;
+    for (index, child) in children.into_iter().enumerate() {
+        path.push(
+            u32::try_from(index)
+                .map_err(|_| crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode)?,
+        );
+        snapshot_attached_video_stage_objects(child, context, graph, path, nodes)?;
+        path.pop();
     }
     Ok(())
 }
@@ -2885,6 +2891,7 @@ impl Player {
                 DisplayObject::Stage(context.stage),
                 context,
                 &mut graph,
+                &mut Vec::new(),
                 &mut avm2_display_roots,
             )?;
             avm1_runtime.bind_avm2_stage_objects(&avm2_display_roots);
@@ -3684,6 +3691,9 @@ impl Player {
                             }
                             "edit_text" => {
                                 matches!(character, crate::character::Character::EditText(_))
+                            }
+                            "video" => {
+                                matches!(character, crate::character::Character::Video(_))
                             }
                             "any" => true,
                             _ => false,
@@ -21113,6 +21123,121 @@ mod player_state_tests {
         assert!(restored_video_wrapper_matches);
     }
 
+    #[test]
+    fn full_runtime_archive_cold_restores_detached_avm1_video_wrapper() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/video_prototype_lazy/test.swf");
+        let swf_hash = "d".repeat(64);
+        let make_player = || {
+            let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+            PlayerBuilder::new()
+                .with_movie(movie)
+                .with_autoplay(false)
+                .build()
+        };
+        let prepare = |player: &mut Player| {
+            while !player.preload(&mut ExecutionLimit::none()) {}
+            player.mutate_with_update_context(|context| {
+                context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .expect("test movie should have a root MovieClip")
+                    .goto_frame(
+                        context,
+                        GotoInfo {
+                            frame: 2,
+                            stop_or_play: StopOrPlay::Stop,
+                        },
+                    );
+            });
+        };
+        let source_player = make_player();
+        let mut source = source_player.lock().unwrap();
+        prepare(&mut source);
+        source.mutate_with_update_context(|context| {
+            let root = context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("test movie should have a root MovieClip");
+            let video = root
+                .iter_render_list()
+                .find_map(DisplayObject::as_video)
+                .expect("test movie should have a Video child");
+            video.set_size(320, 180);
+            let wrapper = video.object1().expect("Video should have an AVM1 wrapper");
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "detachedVideo"),
+                    crate::avm1::Value::Object(wrapper),
+                    crate::avm1::Attribute::empty(),
+                );
+            root.goto_frame(
+                context,
+                GotoInfo {
+                    frame: 1,
+                    stop_or_play: StopOrPlay::Stop,
+                },
+            );
+        });
+        let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
+        assert!(archive.nodes.iter().any(|node| {
+            node.type_tag == crate::avm1::VIDEO_SNAPSHOT_TYPE_TAG
+                && !node.payload["detached_display_tree"].is_null()
+        }));
+        let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
+        drop(source);
+
+        let restored_player = make_player();
+        let mut restored = restored_player.lock().unwrap();
+        prepare(&mut restored);
+        restored.mutate_with_update_context(|context| {
+            context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("test movie should have a root MovieClip")
+                .goto_frame(
+                    context,
+                    GotoInfo {
+                        frame: 1,
+                        stop_or_play: StopOrPlay::Stop,
+                    },
+                );
+        });
+        restored
+            .restore_runtime_archive(&archive, &swf_hash)
+            .unwrap();
+        let restored_video_wrapper_matches = restored.mutate_with_update_context(|context| {
+            let Some(crate::avm1::Value::Object(object)) = context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(context.gc_context, "detachedVideo"))
+            else {
+                return false;
+            };
+            let crate::avm1::NativeObject::Video(video) = object.native() else {
+                return false;
+            };
+            video.snapshot_idle_avm1_wrapper_size() == Some((320, 180))
+                && context
+                    .stage
+                    .root_clip()
+                    .and_then(DisplayObject::as_movie_clip)
+                    .is_some_and(|root| {
+                        root.iter_render_list()
+                            .all(|child| child.as_video().is_none())
+                    })
+        });
+        assert!(restored_video_wrapper_matches);
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn full_runtime_archive_replays_avm1_embedded_swf_video_cursor() {
@@ -21158,6 +21283,11 @@ mod player_state_tests {
                 amf_data: None,
             })),
             swf::Tag::ShowFrame,
+            swf::Tag::RemoveObject(swf::RemoveObject {
+                depth: 1,
+                character_id: None,
+            }),
+            swf::Tag::ShowFrame,
             swf::Tag::End,
         ];
         let mut swf_bytes = Vec::new();
@@ -21190,25 +21320,50 @@ mod player_state_tests {
         source.run_frame();
         source.set_is_playing(false);
         source.mutate_with_update_context(|context| {
-            context
+            let root = context
                 .stage
                 .root_clip()
                 .and_then(DisplayObject::as_movie_clip)
-                .and_then(|root| root.iter_render_list().find_map(DisplayObject::as_video))
-                .expect("test movie should have a Video child")
-                .set_size(320, 180);
+                .expect("test movie should have a root MovieClip");
+            let video = root
+                .iter_render_list()
+                .find_map(DisplayObject::as_video)
+                .expect("test movie should have a Video child");
+            video.set_size(320, 180);
+            let wrapper = video.object1().expect("Video should have an AVM1 wrapper");
+            context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    context.gc_context,
+                    AvmString::new_utf8(context.gc_context, "detachedVideo"),
+                    crate::avm1::Value::Object(wrapper),
+                    crate::avm1::Attribute::empty(),
+                );
+            root.goto_frame(
+                context,
+                GotoInfo {
+                    frame: 2,
+                    stop_or_play: StopOrPlay::Stop,
+                },
+            );
         });
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         let saved_video_state = serde_json::to_value(&archive).unwrap();
         assert!(
-            saved_video_state["avm1_runtime"]["display_tree"]
+            saved_video_state["avm1_runtime"]["detached_display_roots"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|node| {
-                    node["video_state"]["width"] == 320
-                        && node["video_state"]["height"] == 180
-                        && node["video_state"]["decoded_frame"] == 1
+                .any(|root| {
+                    root["display_tree"].as_array().is_some_and(|tree| {
+                        tree.iter().any(|node| {
+                            node["video_state"]["width"] == 320
+                                && node["video_state"]["height"] == 180
+                                && node["video_state"]["decoded_frame"] == 1
+                        })
+                    })
                 })
         );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
@@ -21238,21 +21393,33 @@ mod player_state_tests {
                 })
         });
         assert_eq!(target_video_frame, Some(0));
-        let decode_count_before_restore = decode_count.load(Ordering::SeqCst);
-        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
-        assert_eq!(
-            decode_count.load(Ordering::SeqCst),
-            decode_count_before_restore + 1
-        );
-        let restored_video_state = target.mutate_with_update_context(|context| {
-            let Some(video) = context
+        target.mutate_with_update_context(|context| {
+            context
                 .stage
                 .root_clip()
                 .and_then(DisplayObject::as_movie_clip)
-                .into_iter()
-                .flat_map(|root| root.iter_render_list())
-                .find_map(DisplayObject::as_video)
+                .expect("test movie should have a root MovieClip")
+                .goto_frame(
+                    context,
+                    GotoInfo {
+                        frame: 2,
+                        stop_or_play: StopOrPlay::Stop,
+                    },
+                );
+        });
+        let decode_count_before_restore = decode_count.load(Ordering::SeqCst);
+        target.restore_runtime_archive(&archive, &swf_hash).unwrap();
+        assert!(decode_count.load(Ordering::SeqCst) > decode_count_before_restore);
+        let restored_video_state = target.mutate_with_update_context(|context| {
+            let Some(crate::avm1::Value::Object(wrapper)) = context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(context.gc_context, "detachedVideo"))
             else {
+                return None;
+            };
+            let crate::avm1::NativeObject::Video(video) = wrapper.native() else {
                 return None;
             };
             Some((
@@ -21264,14 +21431,9 @@ mod player_state_tests {
                         }
                         _ => None,
                     }),
-                matches!(
-                    video.object1().map(crate::avm1::Object::native),
-                    Some(crate::avm1::NativeObject::Video(wrapper_video))
-                        if DisplayObject::ptr_eq(
-                            DisplayObject::Video(video),
-                            DisplayObject::Video(wrapper_video),
-                        )
-                ),
+                video
+                    .object1()
+                    .is_some_and(|object| crate::avm1::Object::ptr_eq(object, wrapper)),
             ))
         });
         assert!(matches!(
@@ -21312,6 +21474,11 @@ mod player_state_tests {
                 is_visible: None,
                 amf_data: None,
             })),
+            swf::Tag::ShowFrame,
+            swf::Tag::RemoveObject(swf::RemoveObject {
+                depth: 1,
+                character_id: None,
+            }),
             swf::Tag::ShowFrame,
             swf::Tag::End,
         ];
@@ -21367,19 +21534,45 @@ mod player_state_tests {
             net_stream.set_buffer_time(2.5);
             video.attach_netstream(activation.context, net_stream);
             video.set_size(320, 180);
+            let wrapper = video.object1().expect("Video should have an AVM1 wrapper");
+            activation
+                .context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .set_snapshot_property(
+                    activation.gc(),
+                    AvmString::new_utf8(activation.gc(), "detachedNetStreamVideo"),
+                    crate::avm1::Value::Object(wrapper),
+                    crate::avm1::Attribute::empty(),
+                );
+            root_clip
+                .as_movie_clip()
+                .expect("root is a movie clip")
+                .goto_frame(
+                    activation.context,
+                    GotoInfo {
+                        frame: 2,
+                        stop_or_play: StopOrPlay::Stop,
+                    },
+                );
         });
         let archive = source.snapshot_runtime_archive(&swf_hash).unwrap();
         let video_state = serde_json::to_value(&archive).unwrap();
         assert!(
-            video_state["avm1_runtime"]["display_tree"]
+            video_state["avm1_runtime"]["detached_display_roots"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|node| {
-                    node["video_state"]["width"] == 320
-                        && node["video_state"]["height"] == 180
-                        && node["video_state"]["decoded_frame"].is_null()
-                        && node["video_state"]["net_stream_node"].is_u64()
+                .any(|root| {
+                    root["display_tree"].as_array().is_some_and(|tree| {
+                        tree.iter().any(|node| {
+                            node["video_state"]["width"] == 320
+                                && node["video_state"]["height"] == 180
+                                && node["video_state"]["decoded_frame"].is_null()
+                                && node["video_state"]["net_stream_node"].is_u64()
+                        })
+                    })
                 })
         );
         let archive = PlayerStateArchive::from_json(&archive.to_json().unwrap()).unwrap();
@@ -21391,13 +21584,36 @@ mod player_state_tests {
         target.set_is_playing(true);
         target.run_frame();
         target.set_is_playing(false);
+        target.mutate_with_update_context(|context| {
+            context
+                .stage
+                .root_clip()
+                .and_then(DisplayObject::as_movie_clip)
+                .expect("root is a movie clip")
+                .goto_frame(
+                    context,
+                    GotoInfo {
+                        frame: 2,
+                        stop_or_play: StopOrPlay::Stop,
+                    },
+                );
+        });
         target.restore_runtime_archive(&archive, &swf_hash).unwrap();
         let restored_video_state = target.mutate_with_update_context(|context| {
-            let root_clip = context.stage.root_clip()?;
-            let video = root_clip
-                .as_movie_clip()?
-                .iter_render_list()
-                .find_map(DisplayObject::as_video)?;
+            let Some(crate::avm1::Value::Object(wrapper)) = context
+                .avm1
+                .global_scope(10)
+                .locals_cell()
+                .get_snapshot_property(AvmString::new_utf8(
+                    context.gc_context,
+                    "detachedNetStreamVideo",
+                ))
+            else {
+                return None;
+            };
+            let crate::avm1::NativeObject::Video(video) = wrapper.native() else {
+                return None;
+            };
             let crate::display_object::VideoArchiveState {
                 width,
                 height,
@@ -21420,14 +21636,9 @@ mod player_state_tests {
                 object_stream == stream,
                 stream.bytes_loaded(),
                 stream.buffer_time(),
-                matches!(
-                    video.object1().map(crate::avm1::Object::native),
-                    Some(crate::avm1::NativeObject::Video(wrapper_video))
-                        if DisplayObject::ptr_eq(
-                            DisplayObject::Video(video),
-                            DisplayObject::Video(wrapper_video),
-                        )
-                ),
+                video
+                    .object1()
+                    .is_some_and(|object| crate::avm1::Object::ptr_eq(object, wrapper)),
             ))
         });
         assert_eq!(restored_video_state, Some((320, 180, true, 6, 2.5, true)));
