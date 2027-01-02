@@ -1,16 +1,21 @@
 ## Next Step
 
-Investigate whether pending external AVM1 MovieClipLoader requests can be
-replayed safely without violating Ruffle's offline/network policy. Keep them
-fail-closed if a deterministic, policy-compliant replay path is unavailable.
+Investigate cold-restoring failed AVM1 MovieClipLoader entries after
+`onLoadError` has fired, preserving first-frame cleanup without replaying the
+completed request. Keep any state that would duplicate callbacks or network
+effects fail-closed.
 
 Schema 95 archives the AVM1 MovieClipLoader `Succeeded` phase before its
 first-frame cleanup. Restore preserves target and broadcaster identity, then
-the next frame dispatches `onLoadInit` and removes the manager entry. Failed
-AVM1 entries, pending external requests, and non-stage target/base paths remain
-fail-closed.
+the next frame dispatches `onLoadInit` and removes the manager entry. Pending
+external requests remain fail-closed: the Request/fetch future is owned by the
+executor, not durably stored in LoadManager, and replay would reissue network
+traffic. A negative regression verifies snapshot rejection without polling a
+request future or performing network I/O. Failed AVM1 entries and non-stage
+target/base paths remain fail-closed.
 
-Validation: core runtime 246/246; fixture suite 4,566 passed, 382 ignored;
-`cargo fmt --all -- --check` and `git diff --check` passed. The required
-scalar-free Release build remains completed from schema 94; this Ruffle-only
-change did not alter the NativeSwfRunner build.
+Validation: core runtime 247/247. Fixture suite remains at 4,566 passed,
+382 ignored from the full schema 95 run; this step changed only a unit test and
+documentation, not runtime code. `cargo fmt --all -- --check` and
+`git diff --check` passed. The scalar-free Release build is already completed
+from schema 94 and was unaffected by these test/documentation-only changes.

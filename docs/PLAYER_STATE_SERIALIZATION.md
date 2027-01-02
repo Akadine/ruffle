@@ -247,6 +247,12 @@ Schema 95 also archives the short AVM1 MovieClipLoader `Succeeded` phase before
 its first-frame cleanup. Restore retains the broadcaster and target identity so
 the next frame dispatches `onLoadInit` and removes the manager entry; a
 cold-restored completion-phase regression covers this transition.
+Pending external AVM1 MovieClipLoader entries remain fail-closed because their
+`Request` and `Navigator.fetch` future live in the executor closure, not the
+LoadManager record; response/progress state is not retained durably. Reissuing
+the request during restore could repeat a network side effect and can conflict
+with the host's offline/network policy. A negative regression leaves the
+future unpolled and verifies snapshot rejection without performing a fetch.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface

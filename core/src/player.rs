@@ -8663,6 +8663,51 @@ mod player_state_tests {
     }
 
     #[test]
+    fn runtime_archive_rejects_pending_external_avm1_movie_clip_loader() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        player.mutate_with_update_context(|context| {
+            let root_clip = context.stage.root_clip().unwrap();
+            let target_clip = root_clip
+                .as_container()
+                .unwrap()
+                .iter_render_list()
+                .find(|child| child.as_movie_clip().is_some())
+                .unwrap();
+            let broadcaster =
+                crate::avm1::Object::new(&context.strings, None::<crate::avm1::Value<'_>>);
+            // The request future stays unpolled, so this test cannot issue network traffic.
+            drop(context.load_manager.load_movie_into_clip(
+                context.player_handle(),
+                target_clip,
+                crate::backend::navigator::Request::get(
+                    "https://save-state-probe.invalid/pending.swf".to_owned(),
+                ),
+                None,
+                crate::loader::MovieLoaderVMData::Avm1 {
+                    broadcaster: Some(broadcaster),
+                    base_clip: root_clip,
+                },
+            ));
+        });
+        assert!(matches!(
+            player.snapshot_runtime_archive(&"c".repeat(64)),
+            Err(crate::player_state::PlayerStateOperationError::Graph(
+                crate::player_state::PlayerStateGraphError::UnsupportedRuntimeNode
+            ))
+        ));
+    }
+
+    #[test]
     fn runtime_archive_cold_restores_avm1_movie_clip_loader() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
