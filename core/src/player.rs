@@ -5969,6 +5969,20 @@ impl Player {
                         base_clip,
                         broadcaster,
                         movie,
+                        match loader.status {
+                            crate::player_state::MovieLoaderArchiveStatus::Parsing => {
+                                crate::loader::LoaderStatus::Parsing
+                            }
+                            crate::player_state::MovieLoaderArchiveStatus::Succeeded => {
+                                crate::loader::LoaderStatus::Succeeded
+                            }
+                            _ => {
+                                return Err(
+                                    crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode
+                                        .into(),
+                                );
+                            }
+                        },
                     );
                 }
                 for shared_object in &archive_for_restore.avm1_shared_objects {
@@ -8649,7 +8663,7 @@ mod player_state_tests {
     }
 
     #[test]
-    fn runtime_archive_cold_restores_parsed_avm1_movie_clip_loader() {
+    fn runtime_archive_cold_restores_avm1_movie_clip_loader() {
         let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
         let bytes_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -8750,10 +8764,58 @@ mod player_state_tests {
             context.load_manager.get_loader(handle).unwrap().status()
         });
         assert_eq!(completed_status, crate::loader::LoaderStatus::Succeeded);
+        let completed_archive = cold_player
+            .snapshot_runtime_archive(&"b".repeat(64))
+            .expect("completed AVM1 MovieClipLoader state should be archived");
         cold_player.set_is_playing(true);
         cold_player.run_frame();
         cold_player.set_is_playing(false);
         assert!(cold_player.mutate_with_update_context(|context| context.load_manager.is_empty()));
+
+        let completed_movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let completed_player = PlayerBuilder::new()
+            .with_movie(completed_movie)
+            .with_autoplay(false)
+            .build();
+        let mut completed_player = completed_player.lock().unwrap();
+        while !completed_player.preload(&mut ExecutionLimit::none()) {}
+        completed_archive.validate_swf(&"b".repeat(64)).unwrap();
+        completed_player
+            .preflight_runtime_unit_dependencies(&completed_archive)
+            .unwrap();
+        completed_player
+            .preflight_target_display_characters(&completed_archive)
+            .unwrap();
+        completed_player
+            .restore_runtime_archive(&completed_archive, &"b".repeat(64))
+            .expect("completed AVM1 MovieClipLoader state should cold restore");
+        let (restored_completed_status, has_completed_broadcaster) = completed_player
+            .mutate_with_update_context(|context| {
+                let handle = context
+                    .load_manager
+                    .loader_handles()
+                    .into_iter()
+                    .next()
+                    .expect("completed MovieClipLoader should be rebound");
+                (
+                    context.load_manager.get_loader(handle).unwrap().status(),
+                    context
+                        .load_manager
+                        .avm1_loader_broadcaster(handle)
+                        .is_some(),
+                )
+            });
+        assert_eq!(
+            restored_completed_status,
+            crate::loader::LoaderStatus::Succeeded
+        );
+        assert!(has_completed_broadcaster);
+        completed_player.set_is_playing(true);
+        completed_player.run_frame();
+        completed_player.set_is_playing(false);
+        assert!(
+            completed_player.mutate_with_update_context(|context| context.load_manager.is_empty())
+        );
     }
 
     #[cfg(feature = "serde")]

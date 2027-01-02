@@ -1,12 +1,16 @@
 ## Next Step
 
-Continue closing the documented fail-closed AVM1 save-state cases. Schema 94
-adds cold restore for parsed AVM1 MovieClipLoader entries, including dynamic
-SWF data, target/base paths, broadcaster identity, resumed preload, and
-first-frame cleanup. Pending external requests and unsupported target paths
-remain unsupported.
+Investigate whether pending external AVM1 MovieClipLoader requests can be
+replayed safely without violating Ruffle's offline/network policy. Keep them
+fail-closed if a deterministic, policy-compliant replay path is unavailable.
 
-Validation is green: core runtime 246/246; fixtures 4,566 passed, 382 ignored.
-The clean-first Release rebuild completed for `native-swf-runner` and
-`runtime-tests` in `../NativeSwfRunner/build`. Release has debug scalars
-compiled out, so fixture tests were not run against it.
+Schema 95 archives the AVM1 MovieClipLoader `Succeeded` phase before its
+first-frame cleanup. Restore preserves target and broadcaster identity, then
+the next frame dispatches `onLoadInit` and removes the manager entry. Failed
+AVM1 entries, pending external requests, and non-stage target/base paths remain
+fail-closed.
+
+Validation: core runtime 246/246; fixture suite 4,566 passed, 382 ignored;
+`cargo fmt --all -- --check` and `git diff --check` passed. The required
+scalar-free Release build remains completed from schema 94; this Ruffle-only
+change did not alter the NativeSwfRunner build.

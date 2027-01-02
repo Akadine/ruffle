@@ -485,7 +485,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 94;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 95;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -2480,7 +2480,11 @@ impl PlayerStateArchive {
                     MovieLoaderVmKind::Avm1 => {
                         loader.default_domain_id.is_some()
                             || loader.movie_domain_id.is_some()
-                            || loader.status != MovieLoaderArchiveStatus::Parsing
+                            || !matches!(
+                                loader.status,
+                                MovieLoaderArchiveStatus::Parsing
+                                    | MovieLoaderArchiveStatus::Succeeded
+                            )
                             || loader.movie_data.is_none()
                             || loader.target_display_path.as_ref().is_none_or(|path| {
                                 path.anchor != DisplayObjectPathAnchor::Stage

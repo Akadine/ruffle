@@ -547,7 +547,11 @@ impl<'gc> LoadManager<'gc> {
             else {
                 continue;
             };
-            if loader.loader_status != LoaderStatus::Parsing || loader.movie.is_none() {
+            if !matches!(
+                loader.loader_status,
+                LoaderStatus::Parsing | LoaderStatus::Succeeded
+            ) || loader.movie.is_none()
+            {
                 return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
             }
             let target_display_path = snapshot_display_object_path(loader.target_clip);
@@ -759,6 +763,7 @@ impl<'gc> LoadManager<'gc> {
         base_clip: DisplayObject<'gc>,
         broadcaster: Option<Object<'gc>>,
         movie: SwfMovie<'gc>,
+        loader_status: LoaderStatus,
     ) -> LoaderHandle {
         self.add_loader(MovieLoader {
             target_clip,
@@ -766,7 +771,7 @@ impl<'gc> LoadManager<'gc> {
                 broadcaster,
                 base_clip,
             },
-            loader_status: LoaderStatus::Parsing,
+            loader_status,
             movie: Some(movie),
             movie_domain: None,
         })

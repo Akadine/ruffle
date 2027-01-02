@@ -241,8 +241,12 @@ data, stage-relative target and base-clip paths, and broadcaster graph identity.
 Cold restore rebinds the archived movie to the target before restoring its
 display tree, then recreates the manager entry so preload can continue. The
 regression advances the restored loader through completion and its first-frame
-cleanup. Pending external requests, completed AVM1 entries, and non-stage
+cleanup. Pending external requests, failed AVM1 entries, and non-stage
 target/base paths remain fail-closed.
+Schema 95 also archives the short AVM1 MovieClipLoader `Succeeded` phase before
+its first-frame cleanup. Restore retains the broadcaster and target identity so
+the next frame dispatches `onLoadInit` and removes the manager entry; a
+cold-restored completion-phase regression covers this transition.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
@@ -426,7 +430,7 @@ cargo fmt --all -- --check
 cargo check --locked --offline -j 10 --package ruffle_desktop
 cargo test --locked --offline -j 10 --package ruffle_desktop
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_mixed_completed_and_pending_load_bytes_tree
-cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_parsed_avm1_movie_clip_loader
+cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_avm1_movie_clip_loader
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_timeline_character_and_cursor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_custom_symbol_class_without_constructor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_static_text_field_character
