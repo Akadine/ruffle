@@ -270,6 +270,8 @@ pub(crate) struct Avm1MovieLoaderSnapshot {
     pub handle: LoaderHandle,
     pub target_display_path: DisplayObjectPathSnapshot,
     pub base_clip_path: DisplayObjectPathSnapshot,
+    pub target_detached_root_node: Option<NodeId>,
+    pub base_detached_root_node: Option<NodeId>,
     pub broadcaster_node: Option<NodeId>,
     pub request: Option<MovieLoaderRequestSnapshot>,
     pub started: bool,
@@ -568,6 +570,7 @@ impl<'gc> LoadManager<'gc> {
         mc: &Mutation<'gc>,
         graph: &mut PlayerStateGraphBuilder,
         handles: &[LoaderHandle],
+        runtime: &crate::avm1::Avm1RuntimeSnapshot,
     ) -> Result<Vec<Avm1MovieLoaderSnapshot>, PlayerStateGraphError> {
         let mut snapshots = Vec::new();
         for (handle, loader) in &self.0 {
@@ -604,13 +607,36 @@ impl<'gc> LoadManager<'gc> {
             if loader.loader_status == LoaderStatus::Pending && request.is_none() {
                 return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
             }
-            let target_display_path = snapshot_display_object_path(loader.target_clip);
-            let base_clip_path = snapshot_display_object_path(base_clip);
-            if target_display_path.anchor != DisplayObjectPathAnchor::Stage
-                || base_clip_path.anchor != DisplayObjectPathAnchor::Stage
-            {
-                return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
-            }
+            let (target_display_path, target_detached_root) =
+                snapshot_display_object_path_with_detached_root(loader.target_clip);
+            let (base_clip_path, base_detached_root) =
+                snapshot_display_object_path_with_detached_root(base_clip);
+            let target_detached_root_node = target_detached_root
+                .map(|root| {
+                    let node_id = root
+                        .object1()
+                        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                        .snapshot_node(mc, graph)?;
+                    if !runtime.has_detached_display_root(node_id) {
+                        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                    }
+                    graph.add_root(node_id);
+                    Ok(node_id)
+                })
+                .transpose()?;
+            let base_detached_root_node = base_detached_root
+                .map(|root| {
+                    let node_id = root
+                        .object1()
+                        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?
+                        .snapshot_node(mc, graph)?;
+                    if !runtime.has_detached_display_root(node_id) {
+                        return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                    }
+                    graph.add_root(node_id);
+                    Ok(node_id)
+                })
+                .transpose()?;
             let broadcaster_node = broadcaster
                 .map(|object| object.snapshot_node(mc, graph))
                 .transpose()?;
@@ -621,6 +647,8 @@ impl<'gc> LoadManager<'gc> {
                 handle,
                 target_display_path,
                 base_clip_path,
+                target_detached_root_node,
+                base_detached_root_node,
                 broadcaster_node,
                 request,
                 started: loader.loader_status == LoaderStatus::Pending && loader.started,
@@ -704,6 +732,10 @@ impl<'gc> LoadManager<'gc> {
                 target_display_path: avm1_snapshot
                     .map(|snapshot| snapshot.target_display_path.clone()),
                 base_clip_path: avm1_snapshot.map(|snapshot| snapshot.base_clip_path.clone()),
+                target_detached_root_node: avm1_snapshot
+                    .and_then(|snapshot| snapshot.target_detached_root_node),
+                base_detached_root_node: avm1_snapshot
+                    .and_then(|snapshot| snapshot.base_detached_root_node),
                 broadcaster_node: avm1_snapshot.and_then(|snapshot| snapshot.broadcaster_node),
                 default_domain_id,
                 movie_domain_id,

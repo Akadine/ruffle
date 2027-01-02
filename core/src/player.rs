@@ -3035,6 +3035,7 @@ impl Player {
                 context.gc_context,
                 &mut graph,
                 &loader_handles,
+                &avm1_runtime,
             )?;
             for handle in &loader_handles {
                 let Some(loader_info) = context.load_manager.avm2_loader_info(*handle) else {
@@ -5943,13 +5944,29 @@ impl Player {
                     .iter()
                     .filter(|loader| loader.vm_kind == crate::player_state::MovieLoaderVmKind::Avm1)
                 {
+                    let target_detached_root = loader
+                        .target_detached_root_node
+                        .map(|node_id| {
+                            Object::from_snapshot_node(&graph, node_id)?
+                                .as_display_object()
+                                .ok_or(crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode)
+                        })
+                        .transpose()?;
+                    let base_detached_root = loader
+                        .base_detached_root_node
+                        .map(|node_id| {
+                            Object::from_snapshot_node(&graph, node_id)?
+                                .as_display_object()
+                                .ok_or(crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode)
+                        })
+                        .transpose()?;
                     let target = crate::loader::resolve_display_object_path(
                         loader
                             .target_display_path
                             .as_ref()
                             .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?,
                         DisplayObject::Stage(context.stage),
-                        None,
+                        target_detached_root,
                     )
                     .ok_or(crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode)?;
                     let base_clip = crate::loader::resolve_display_object_path(
@@ -5958,7 +5975,7 @@ impl Player {
                             .as_ref()
                             .ok_or(crate::player_state::PlayerStateRestoreError::InvalidNodeData)?,
                         DisplayObject::Stage(context.stage),
-                        None,
+                        base_detached_root,
                     )
                     .ok_or(crate::player_state::PlayerStateRestoreError::UnsupportedRuntimeNode)?;
                     let broadcaster = loader
@@ -9234,6 +9251,91 @@ mod player_state_tests {
         assert!(
             completed_player.mutate_with_update_context(|context| context.load_manager.is_empty())
         );
+    }
+
+    #[test]
+    fn runtime_archive_cold_restores_detached_avm1_movie_clip_loader_paths() {
+        let movie_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/tests/swfs/avm1/attach_movie_stop/test.swf");
+        let movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_autoplay(false)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.set_is_playing(true);
+        player.run_frame();
+        player.set_is_playing(false);
+        player.mutate_with_update_context(|context| {
+            let root_clip = context.stage.root_clip().unwrap();
+            let mut container = root_clip.as_container().unwrap();
+            let target_clip = container
+                .iter_render_list()
+                .find(|child| child.as_movie_clip().is_some())
+                .unwrap();
+            container.remove_child(context, target_clip);
+            drop(context.load_manager.load_movie_into_clip(
+                context.player_handle(),
+                target_clip,
+                crate::backend::navigator::Request::get("memory://detached-loader.swf".to_owned()),
+                None,
+                crate::loader::MovieLoaderVMData::Avm1 {
+                    broadcaster: None,
+                    base_clip: target_clip,
+                },
+            ));
+        });
+
+        let swf_hash = "d".repeat(64);
+        let archive = player
+            .snapshot_runtime_archive(&swf_hash)
+            .expect("detached AVM1 MovieClipLoader roots should be archived");
+        let loader = &archive.movie_loaders[0];
+        assert_eq!(
+            loader.target_display_path.as_ref().unwrap().anchor,
+            crate::player_state::DisplayObjectPathAnchor::DetachedRoot
+        );
+        assert_eq!(
+            loader.base_clip_path.as_ref().unwrap().anchor,
+            crate::player_state::DisplayObjectPathAnchor::DetachedRoot
+        );
+        assert_eq!(
+            loader.status,
+            crate::player_state::MovieLoaderArchiveStatus::Pending
+        );
+        assert!(loader.target_detached_root_node.is_some());
+        assert_eq!(
+            loader.target_detached_root_node,
+            loader.base_detached_root_node
+        );
+
+        let cold_movie = crate::tag_utils::movie_from_path(&movie_path, None).unwrap();
+        let cold_player = PlayerBuilder::new()
+            .with_movie(cold_movie)
+            .with_autoplay(false)
+            .build();
+        let mut cold_player = cold_player.lock().unwrap();
+        while !cold_player.preload(&mut ExecutionLimit::none()) {}
+        archive.validate_swf(&swf_hash).unwrap();
+        cold_player
+            .preflight_runtime_unit_dependencies(&archive)
+            .unwrap();
+        cold_player
+            .preflight_target_display_characters(&archive)
+            .unwrap();
+        cold_player
+            .restore_runtime_archive(&archive, &swf_hash)
+            .expect("detached AVM1 MovieClipLoader paths should cold restore");
+        let restored_status = cold_player.mutate_with_update_context(|context| {
+            let handle = context
+                .load_manager
+                .loader_handles()
+                .into_iter()
+                .next()
+                .expect("detached MovieClipLoader should be rebound");
+            context.load_manager.get_loader(handle).unwrap().status()
+        });
+        assert_eq!(restored_status, crate::loader::LoaderStatus::Pending);
     }
 
     #[cfg(feature = "serde")]
@@ -15707,6 +15809,8 @@ mod player_state_tests {
                 started: false,
                 target_display_path: None,
                 base_clip_path: None,
+                target_detached_root_node: None,
+                base_detached_root_node: None,
                 broadcaster_node: None,
                 default_domain_id: Some(bootstrap_domain_id),
                 movie_domain_id: Some(bootstrap_domain_id),
@@ -15790,6 +15894,8 @@ mod player_state_tests {
                 started: false,
                 target_display_path: None,
                 base_clip_path: None,
+                target_detached_root_node: None,
+                base_detached_root_node: None,
                 broadcaster_node: None,
                 default_domain_id: Some(bootstrap_domain_id),
                 movie_domain_id: Some(bootstrap_domain_id),

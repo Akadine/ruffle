@@ -485,7 +485,7 @@ pub struct PlayerStateArchive {
 }
 
 /// Current version of [`PlayerStateArchive`].
-pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 97;
+pub const PLAYER_STATE_ARCHIVE_VERSION: u16 = 98;
 /// Format identifier used in native Ruffle state files.
 pub const PLAYER_STATE_ARCHIVE_FORMAT: &str = "Ruffle.PlayerState";
 
@@ -561,6 +561,11 @@ pub struct MovieLoaderArchiveRecord {
     /// AVM1 caller clip used when broadcasting MovieClipLoader events.
     #[cfg_attr(feature = "serde", serde(default))]
     pub base_clip_path: Option<DisplayObjectPathSnapshot>,
+    /// Graph roots used when either AVM1 path starts at a detached display root.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub target_detached_root_node: Option<NodeId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub base_detached_root_node: Option<NodeId>,
     /// Optional AVM1 MovieClipLoader broadcaster graph root.
     #[cfg_attr(feature = "serde", serde(default))]
     pub broadcaster_node: Option<NodeId>,
@@ -2526,12 +2531,43 @@ impl PlayerStateArchive {
                                 }
                             }
                             || loader.target_display_path.as_ref().is_none_or(|path| {
-                                path.anchor != DisplayObjectPathAnchor::Stage
-                                    || path.segments.is_empty()
+                                path.segments.is_empty()
+                                    || match path.anchor {
+                                        DisplayObjectPathAnchor::Stage => {
+                                            loader.target_detached_root_node.is_some()
+                                        }
+                                        DisplayObjectPathAnchor::DetachedRoot => {
+                                            loader.target_detached_root_node.is_none()
+                                        }
+                                    }
                             })
                             || loader.base_clip_path.as_ref().is_none_or(|path| {
-                                path.anchor != DisplayObjectPathAnchor::Stage
-                                    || path.segments.is_empty()
+                                path.segments.is_empty()
+                                    || match path.anchor {
+                                        DisplayObjectPathAnchor::Stage => {
+                                            loader.base_detached_root_node.is_some()
+                                        }
+                                        DisplayObjectPathAnchor::DetachedRoot => {
+                                            loader.base_detached_root_node.is_none()
+                                        }
+                                    }
+                            })
+                            || [
+                                loader.target_detached_root_node,
+                                loader.base_detached_root_node,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .any(|node_id| {
+                                !self.root_nodes.contains(&node_id)
+                                    || !node_types.get(&node_id).is_some_and(|type_tag| {
+                                        matches!(
+                                            *type_tag,
+                                            "avm1.display_object.v1"
+                                                | "avm1.button.v1"
+                                                | "avm1.edit_text.v1"
+                                        )
+                                    })
                             })
                             || loader.broadcaster_node.is_some_and(|node_id| {
                                 !self.root_nodes.contains(&node_id)
@@ -2548,6 +2584,8 @@ impl PlayerStateArchive {
                             || loader.request.is_some()
                             || loader.target_display_path.is_some()
                             || loader.base_clip_path.is_some()
+                            || loader.target_detached_root_node.is_some()
+                            || loader.base_detached_root_node.is_some()
                             || loader.broadcaster_node.is_some()
                             || (self.version >= 10
                                 && loader.movie_data.is_some() != loader.movie_domain_id.is_some())

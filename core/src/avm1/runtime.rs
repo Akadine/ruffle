@@ -1770,6 +1770,21 @@ pub struct Avm1RuntimeSnapshot {
 }
 
 impl Avm1RuntimeSnapshot {
+    pub(crate) fn has_detached_display_root(&self, node_id: NodeId) -> bool {
+        self.detached_display_roots
+            .iter()
+            .any(|root| root.object_id == node_id)
+            || self.clip_exec_entries.iter().any(|entry| {
+                let ClipExecEntrySnapshot::DetachedClip { display_tree } = entry else {
+                    return false;
+                };
+                display_tree
+                    .iter()
+                    .find(|node| node.path.is_empty())
+                    .is_some_and(|root| root.avm1_object == Some(node_id))
+            })
+    }
+
     /// Bind AVM2 display nodes captured alongside this runtime.
     pub(crate) fn bind_avm2_stage_objects(&mut self, nodes: &HashMap<String, NodeId>) {
         for display in &mut self.display_tree {

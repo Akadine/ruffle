@@ -1,9 +1,8 @@
 ## Next Step
 
-Investigate cold-restoring AVM1 MovieClipLoader entries whose target or base
-clip is not Stage-anchored. Preserve identity through a stable detached-root
-strategy, and keep those entries fail-closed unless cold restore is verified.
-Then audit remaining AVM1 unsupported runtime roots and wrapper state.
+Audit remaining AVM1 unsupported runtime roots and native-wrapper state; rank
+the broadest fail-closed cases and add cold-restore coverage for the next
+supported root.
 
 Schema 96 archives pending AVM1 MovieClipLoader request URL, method, body/MIME
 type, ordered headers, and `onLoadStart` delivery state. Restore reissues the
@@ -12,12 +11,17 @@ callback is not repeated. Pending AVM1 loads with started and not-yet-started
 futures are covered. Schema 97 archives failed AVM1 MovieClipLoader entries and
 the synthetic error movie on the target. Its explicit marker and URL rebuild
 the stub without refetching or repeating `onLoadError`; a cold-Player regression
-verifies the restored target URL and `Failed` manager state. Pending AVM2
-requests and non-Stage AVM1 target/base paths remain fail-closed.
+verifies the restored target URL and `Failed` manager state. Schema 98 stores
+stable graph-root IDs for detached AVM1 MovieClipLoader target/base paths and
+resolves those paths after restoring the AVM1 runtime. A cold-Player regression
+verifies a pending loader with both paths anchored at the same detached clip.
+Detached roots not already represented by a restorable AVM1 clip-execution
+entry or Button/EditText root remain fail-closed; pending AVM2 requests remain
+fail-closed.
 
-Validation after schema 97: core runtime 248/248 passed; the synthetic error-
-movie snapshot test passed 1/1; formatting and diff checks passed. The full
-Ruffle fixture suite passed in `strata-box`: 4,566 passed, 0 failed, 382
-ignored. Java is not installed on the host, so run the fixture suite inside
-`strata-box`. The scalar-free schema 97 Release build also passed in
-`strata-box` with `--features serde` and no `debug_scalars` feature.
+Validation after schema 98: core runtime 249/249 passed; detached and
+Stage-anchored AVM1 MovieClipLoader cold-restore regressions passed 1/1 each;
+the full Ruffle fixture suite passed 4,566/4,566 with 382 ignored. Formatting
+and diff checks passed. The scalar-free Release build passed in `strata-box`
+with `--features serde` and no `debug_scalars` feature; it was built without
+running fixtures in Release.

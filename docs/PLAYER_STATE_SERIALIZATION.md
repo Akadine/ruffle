@@ -237,12 +237,12 @@ or host-dependent sources remain fail-closed. Full-runtime regressions check
 cold wrapper restoration, embedded-SWF cursor replay, and AVM1 NetStream source
 identity.
 Schema 94 archives parsed AVM1 MovieClipLoader entries with their dynamic movie
-data, stage-relative target and base-clip paths, and broadcaster graph identity.
+data, structural target and base-clip paths, and broadcaster graph identity.
 Cold restore rebinds the archived movie to the target before restoring its
 display tree, then recreates the manager entry so preload can continue. The
 regression advances the restored loader through completion and its first-frame
-cleanup. Pending external requests, failed AVM1 entries, and non-stage
-target/base paths remain fail-closed.
+cleanup. At schema 94, pending external requests, failed AVM1 entries, and
+non-Stage target/base paths remained fail-closed.
 Schema 95 also archives the short AVM1 MovieClipLoader `Succeeded` phase before
 its first-frame cleanup. Restore retains the broadcaster and target identity so
 the next frame dispatches `onLoadInit` and removes the manager entry; a
@@ -262,7 +262,15 @@ movie installed on their target. The error movie has no SWF byte stream, so its
 snapshot carries an explicit error-movie marker and URL; cold restore rebuilds
 the same stub directly without refetching or redispatching `onLoadError`. A
 cold-Player regression verifies the failed manager status and restored target
-URL. Non-Stage target/base paths remain fail-closed.
+URL.
+Schema 98 adds graph-root IDs for detached AVM1 MovieClipLoader target/base
+paths. Capture only accepts detached roots already represented by a restorable
+AVM1 detached clip-execution entry or standalone Button/EditText root; other
+detached roots still fail closed. Restore resolves both paths from those
+restored graph roots after the AVM1 runtime tree is rebound. A cold-Player
+regression covers a pending request whose target and base clip share a detached
+root, while the existing Stage-anchored pending/parsed/failed tests remain in
+place.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
