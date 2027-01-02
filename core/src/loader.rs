@@ -39,7 +39,8 @@ use crate::player_state::{
     DisplayObjectPathAnchor, DisplayObjectPathKind, DisplayObjectPathSegment,
     DisplayObjectPathSnapshot, LoaderInfoArchiveRecord, LoaderInfoContentType,
     LoaderInfoStreamKind, MovieLoaderArchiveRecord, MovieLoaderArchiveStatus, MovieLoaderVmKind,
-    PlayerStateArchive, PlayerStateArchiveError, SnapshotString,
+    NodeId, PlayerStateArchive, PlayerStateArchiveError, PlayerStateGraphBuilder,
+    PlayerStateGraphError, SnapshotString,
 };
 use crate::streams::{NetStream, NetStreamHandle};
 use crate::string::{AvmString, StringContext};
@@ -263,6 +264,13 @@ impl From<crate::avm1::Error<'_>> for Error {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct LoadManager<'gc>(SlotMap<LoaderHandle, MovieLoader<'gc>>);
+
+pub(crate) struct Avm1MovieLoaderSnapshot {
+    pub handle: LoaderHandle,
+    pub target_display_path: DisplayObjectPathSnapshot,
+    pub base_clip_path: DisplayObjectPathSnapshot,
+    pub broadcaster_node: Option<NodeId>,
+}
 
 /// Capture a display object by its ancestor/depth/name route, without retaining
 /// a process-local GC pointer or renderer identity.
@@ -520,14 +528,60 @@ impl<'gc> LoadManager<'gc> {
             })
     }
 
+    /// Capture the AVM1 roots needed to resume a parsed MovieClipLoader entry.
+    pub(crate) fn snapshot_avm1_movie_loaders(
+        &self,
+        mc: &Mutation<'gc>,
+        graph: &mut PlayerStateGraphBuilder,
+        handles: &[LoaderHandle],
+    ) -> Result<Vec<Avm1MovieLoaderSnapshot>, PlayerStateGraphError> {
+        let mut snapshots = Vec::new();
+        for (handle, loader) in &self.0 {
+            if !handles.contains(&handle) {
+                continue;
+            }
+            let MovieLoaderVMData::Avm1 {
+                broadcaster,
+                base_clip,
+            } = loader.vm_data
+            else {
+                continue;
+            };
+            if loader.loader_status != LoaderStatus::Parsing || loader.movie.is_none() {
+                return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+            }
+            let target_display_path = snapshot_display_object_path(loader.target_clip);
+            let base_clip_path = snapshot_display_object_path(base_clip);
+            if target_display_path.anchor != DisplayObjectPathAnchor::Stage
+                || base_clip_path.anchor != DisplayObjectPathAnchor::Stage
+            {
+                return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+            }
+            let broadcaster_node = broadcaster
+                .map(|object| object.snapshot_node(mc, graph))
+                .transpose()?;
+            if let Some(node_id) = broadcaster_node {
+                graph.add_root(node_id);
+            }
+            snapshots.push(Avm1MovieLoaderSnapshot {
+                handle,
+                target_display_path,
+                base_clip_path,
+                broadcaster_node,
+            });
+        }
+        Ok(snapshots)
+    }
+
     /// Append stable loader identities and any parsed movie payloads to a
     /// player-state archive. Display/VM roots are intentionally separate graph
     /// edges and must be captured before these records can be cold-restored.
-    pub fn append_snapshot_records(
+    pub(crate) fn append_snapshot_records(
         &self,
         avm2: &Avm2<'gc>,
         mc: &Mutation<'gc>,
         handles: &[LoaderHandle],
+        avm1_snapshots: &[Avm1MovieLoaderSnapshot],
         archive: &mut PlayerStateArchive,
     ) -> Result<(), PlayerStateArchiveError> {
         for (handle, loader) in &self.0 {
@@ -570,11 +624,24 @@ impl<'gc> LoadManager<'gc> {
                 }
                 _ => None,
             };
+            let avm1_snapshot = match loader.vm_data {
+                MovieLoaderVMData::Avm1 { .. } => Some(
+                    avm1_snapshots
+                        .iter()
+                        .find(|snapshot| snapshot.handle == handle)
+                        .ok_or(PlayerStateArchiveError::InvalidSwfMovieData)?,
+                ),
+                MovieLoaderVMData::Avm2 { .. } => None,
+            };
             archive.add_movie_loader(MovieLoaderArchiveRecord {
                 handle,
                 movie_data,
                 status,
                 vm_kind,
+                target_display_path: avm1_snapshot
+                    .map(|snapshot| snapshot.target_display_path.clone()),
+                base_clip_path: avm1_snapshot.map(|snapshot| snapshot.base_clip_path.clone()),
+                broadcaster_node: avm1_snapshot.and_then(|snapshot| snapshot.broadcaster_node),
                 default_domain_id,
                 movie_domain_id,
             })?;
@@ -685,6 +752,26 @@ impl<'gc> LoadManager<'gc> {
         )
     }
 
+    /// Rebind a parsed AVM1 MovieClipLoader entry after restoring its display paths.
+    pub(crate) fn restore_avm1_movie_loader(
+        &mut self,
+        target_clip: DisplayObject<'gc>,
+        base_clip: DisplayObject<'gc>,
+        broadcaster: Option<Object<'gc>>,
+        movie: SwfMovie<'gc>,
+    ) -> LoaderHandle {
+        self.add_loader(MovieLoader {
+            target_clip,
+            vm_data: MovieLoaderVMData::Avm1 {
+                broadcaster,
+                base_clip,
+            },
+            loader_status: LoaderStatus::Parsing,
+            movie: Some(movie),
+            movie_domain: None,
+        })
+    }
+
     fn restore_load_bytes_entry_with_status(
         &mut self,
         target_clip: DisplayObject<'gc>,
@@ -730,6 +817,14 @@ impl<'gc> LoadManager<'gc> {
     /// Retrieve a loader by handle for mutation.
     pub fn get_loader_mut(&mut self, handle: LoaderHandle) -> Option<&mut MovieLoader<'gc>> {
         self.0.get_mut(handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn avm1_loader_broadcaster(&self, handle: LoaderHandle) -> Option<Object<'gc>> {
+        match self.0.get(handle)?.vm_data {
+            MovieLoaderVMData::Avm1 { broadcaster, .. } => broadcaster,
+            MovieLoaderVMData::Avm2 { .. } => None,
+        }
     }
 
     /// Whether a movie loader targeting `clip` is still around, i.e. `clip` is

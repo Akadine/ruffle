@@ -1,19 +1,12 @@
 ## Next Step
 
-Extend AVM1 Video archives to capture replayable embedded-SWF frame cursors and
-any source edges beyond the new idle wrapper path. Keep decoded/host-dependent
-states fail-closed and add a full-runtime regression. Schema 91 rebinds idle
-AVM1 Video wrappers through structural display paths; schema 90 archives
-`DisplacementMapFilter.mapBitmap` through a shared BitmapData node with
-renderer-synchronized pixels. Schemas 81-90 cover external
-Sound, StyleSheet rules, BlurFilter, ColorMatrixFilter, GlowFilter,
-DropShadowFilter, BevelFilter, both gradient filters, and ConvolutionFilter;
-schemas 83-91 are listed in `docs/PLAYER_STATE_SERIALIZATION.md`.
+Continue closing the documented fail-closed AVM1 save-state cases. Schema 94
+adds cold restore for parsed AVM1 MovieClipLoader entries, including dynamic
+SWF data, target/base paths, broadcaster identity, resumed preload, and
+first-frame cleanup. Pending external requests and unsupported target paths
+remain unsupported.
 
-The core runtime suite passed 244 tests, including cold restore of AVM1 Video
-wrapper identity/dimensions and shared BitmapData graph. The broad `tests`
-suite passed 4559 (382 ignored, 0 failed), and `avm1/filters_values` passed.
-The clean-first scalar-free Release rebuild after schema 91 succeeded for
-`native-swf-runner` and `runtime-tests` in `NativeSwfRunner/build/`, with
-`CMAKE_BUILD_TYPE=Release`, diagnostics off, and timing off. Fixture tests
-were intentionally not run against this build.
+Validation is green: core runtime 246/246; fixtures 4,566 passed, 382 ignored.
+The clean-first Release rebuild completed for `native-swf-runner` and
+`runtime-tests` in `../NativeSwfRunner/build`. Release has debug scalars
+compiled out, so fixture tests were not run against it.

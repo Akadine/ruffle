@@ -1311,7 +1311,7 @@ impl<'gc> Object<'gc> {
             ),
             NativeObject::Video(video) => {
                 video
-                    .snapshot_idle_avm1_wrapper_size()
+                    .snapshot_avm1_display_state()
                     .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?;
                 (
                     VIDEO_SNAPSHOT_TYPE_TAG,

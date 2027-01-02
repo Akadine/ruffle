@@ -442,6 +442,9 @@ pub(crate) struct DisplayTreeNodeSnapshot {
     /// Runtime AVM1 Video dimensions; absent for other display nodes.
     #[cfg_attr(feature = "serde", serde(default))]
     video_size: Option<[i32; 2]>,
+    /// Replayable embedded-SWF Video state; absent in pre-Video archives.
+    #[cfg_attr(feature = "serde", serde(default))]
+    video_state: Option<Avm1VideoDisplaySnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -477,6 +480,27 @@ struct EditTextDisplaySnapshot {
     /// Zero identifies legacy pre-format snapshots.
     #[cfg_attr(feature = "serde", serde(default))]
     text_format_state_version: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct Avm1VideoDisplaySnapshot {
+    width: i32,
+    height: i32,
+    decoded_frame: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    net_stream_node: Option<NodeId>,
+}
+
+impl Avm1VideoDisplaySnapshot {
+    fn is_valid(&self) -> bool {
+        self.width >= 0
+            && self.height >= 0
+            && !(self.decoded_frame.is_some() && self.net_stream_node.is_some())
+            && self
+                .net_stream_node
+                .is_none_or(|node_id| node_id.get() != 0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -866,10 +890,28 @@ pub(crate) fn display_tree_snapshot_object_ids(
             || node
                 .video_size
                 .is_some_and(|[width, height]| width < 0 || height < 0)
+            || node.video_state.as_ref().is_some_and(|state| {
+                !state.is_valid()
+                    || node
+                        .video_size
+                        .is_some_and(|size| size != [state.width, state.height])
+            })
     }) {
         return Err(PlayerStateRestoreError::InvalidNodeData);
     }
-    Ok(nodes.iter().filter_map(|node| node.avm1_object).collect())
+    Ok(nodes
+        .iter()
+        .flat_map(|node| {
+            [
+                node.video_state
+                    .as_ref()
+                    .and_then(|state| state.net_stream_node),
+                node.avm1_object,
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .collect())
 }
 
 fn snapshot_display_tree_impl<'gc>(
@@ -960,11 +1002,60 @@ fn snapshot_display_tree_impl<'gc>(
                 text_format_state_version: 1,
             }
         });
-        let video_size = display_object
+        let video_state = if let Some(video) = display_object
             .as_video()
             .filter(|video| video.object1().is_some())
-            .and_then(crate::display_object::Video::snapshot_idle_avm1_wrapper_size)
-            .map(|(width, height)| [width, height]);
+        {
+            match video.snapshot_archive_state() {
+                Some(crate::display_object::VideoArchiveState {
+                    width,
+                    height,
+                    source: crate::display_object::VideoArchiveSource::Swf { decoded_frame },
+                }) => Some(Avm1VideoDisplaySnapshot {
+                    width,
+                    height,
+                    decoded_frame,
+                    net_stream_node: None,
+                }),
+                Some(crate::display_object::VideoArchiveState {
+                    width,
+                    height,
+                    source: crate::display_object::VideoArchiveSource::NetStream(stream),
+                }) => match (mc, graph.as_mut()) {
+                    (Some(mc), Some(graph)) => {
+                        let Some(crate::streams::NetStreamArchiveRoot::Avm1(object)) =
+                            stream.cold_archive_root()
+                        else {
+                            return Err(PlayerStateGraphError::UnsupportedRuntimeNode);
+                        };
+                        Some(Avm1VideoDisplaySnapshot {
+                            width,
+                            height,
+                            decoded_frame: None,
+                            net_stream_node: Some(object.snapshot_node(mc, &mut **graph)?),
+                        })
+                    }
+                    _ => None,
+                },
+                Some(_) => return Err(PlayerStateGraphError::UnsupportedRuntimeNode),
+                None => Some(
+                    video
+                        .snapshot_idle_avm1_wrapper_size()
+                        .map(|(width, height)| Avm1VideoDisplaySnapshot {
+                            width,
+                            height,
+                            decoded_frame: None,
+                            net_stream_node: None,
+                        })
+                        .ok_or(PlayerStateGraphError::UnsupportedRuntimeNode)?,
+                ),
+            }
+        } else {
+            None
+        };
+        let video_size = video_state
+            .as_ref()
+            .map(|state| [state.width, state.height]);
         let has_supported_avm1_wrapper = display_object.as_movie_clip().is_some()
             || display_object.as_avm1_button().is_some()
             || display_object.as_edit_text().is_some()
@@ -978,7 +1069,11 @@ fn snapshot_display_tree_impl<'gc>(
         };
         result.push(DisplayTreeNodeSnapshot {
             path: path.clone(),
-            character_id: format!("{:?}", display_object.id()),
+            character_id: display_object
+                .as_video()
+                .and_then(crate::display_object::Video::swf_character_id)
+                .map(|id| format!("{id:?}"))
+                .unwrap_or_else(|| format!("{:?}", display_object.id())),
             depth: format!("{:?}", display_object.depth()),
             avm1_object,
             avm2_stage_object: None,
@@ -1021,6 +1116,7 @@ fn snapshot_display_tree_impl<'gc>(
             button_state,
             edit_text,
             video_size,
+            video_state,
         });
         if let Some(container) = display_object.as_container() {
             for (index, child) in container.iter_render_list().enumerate() {
@@ -1067,6 +1163,7 @@ fn restore_display_tree<'gc>(
 
     fn map_existing<'gc>(
         context: &mut UpdateContext<'gc>,
+        graph: &RestoredPlayerGraph<'gc>,
         current: DisplayObject<'gc>,
         saved_parent_path: &[u32],
         saved_nodes: &[DisplayTreeNodeSnapshot],
@@ -1089,10 +1186,38 @@ fn restore_display_tree<'gc>(
                 (None, Some(_)) => return Err(PlayerStateRestoreError::InvalidNodeData),
                 _ => {}
             }
-            match (current.as_video(), saved.video_size) {
-                (Some(video), Some([width, height])) => video.set_size(width, height),
-                (None, Some(_)) => return Err(PlayerStateRestoreError::InvalidNodeData),
-                _ => {}
+            if let Some(video_state) = saved.video_state.as_ref() {
+                let video = current
+                    .as_video()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?;
+                let restored = if let Some(node_id) = video_state.net_stream_node {
+                    let object = crate::avm1::Object::from_snapshot_node(graph, node_id)?;
+                    let crate::avm1::NativeObject::NetStream(stream) = object.native() else {
+                        return Err(PlayerStateRestoreError::InvalidNodeData);
+                    };
+                    let restored = video.restore_avm1_net_stream_state(
+                        context,
+                        video_state.width,
+                        video_state.height,
+                        stream,
+                    );
+                    restored
+                } else {
+                    video.restore_avm1_swf_state(
+                        context,
+                        video_state.width,
+                        video_state.height,
+                        video_state.decoded_frame,
+                    )
+                };
+                if !restored {
+                    return Err(PlayerStateRestoreError::InvalidNodeData);
+                }
+            } else if let Some([width, height]) = saved.video_size {
+                current
+                    .as_video()
+                    .ok_or(PlayerStateRestoreError::InvalidNodeData)?
+                    .set_size(width, height);
             }
         }
         let Some(mut container) = current.as_container() else {
@@ -1155,14 +1280,14 @@ fn restore_display_tree<'gc>(
             if resolved.insert(saved.path.clone(), child).is_some() {
                 return Err(PlayerStateRestoreError::InvalidNodeData);
             }
-            map_existing(context, child, &saved.path, saved_nodes, resolved)?;
+            map_existing(context, graph, child, &saved.path, saved_nodes, resolved)?;
         }
         Ok(())
     }
 
     let mut resolved = HashMap::new();
     resolved.insert(Vec::new(), stage);
-    map_existing(context, stage, &[], saved_nodes, &mut resolved)?;
+    map_existing(context, graph, stage, &[], saved_nodes, &mut resolved)?;
 
     for saved in saved_nodes.iter().filter(|saved| !saved.path.is_empty()) {
         if resolved.contains_key(&saved.path) {
@@ -1235,7 +1360,14 @@ fn restore_display_tree<'gc>(
         // materialize its own authored children. Match those against the saved
         // manifest now so the later path pass reuses them instead of treating
         // their occupied depths as an unsupported conflict.
-        map_existing(context, child, &saved.path, saved_nodes, &mut resolved)?;
+        map_existing(
+            context,
+            graph,
+            child,
+            &saved.path,
+            saved_nodes,
+            &mut resolved,
+        )?;
     }
 
     for saved in saved_nodes {
@@ -1752,18 +1884,40 @@ impl Avm1RuntimeSnapshot {
             .chain(self.constant_pool.iter())
             .filter_map(Avm1ValueSnapshot::strong_node_id)
             .chain(self.display_tree.iter().filter_map(|node| node.avm1_object))
+            .chain(self.display_tree.iter().filter_map(|node| {
+                node.video_state
+                    .as_ref()
+                    .and_then(|state| state.net_stream_node)
+            }))
             .chain(self.clip_exec_entries.iter().flat_map(|entry| {
                 match entry {
                     ClipExecEntrySnapshot::DetachedClip { display_tree } => display_tree
                         .iter()
-                        .filter_map(|node| node.avm1_object)
+                        .flat_map(|node| {
+                            [
+                                node.video_state
+                                    .as_ref()
+                                    .and_then(|state| state.net_stream_node),
+                                node.avm1_object,
+                            ]
+                            .into_iter()
+                            .flatten()
+                        })
                         .collect::<Vec<_>>(),
                     _ => Vec::new(),
                 }
             }))
             .chain(self.detached_display_roots.iter().flat_map(|root| {
-                std::iter::once(root.object_id)
-                    .chain(root.display_tree.iter().filter_map(|node| node.avm1_object))
+                std::iter::once(root.object_id).chain(root.display_tree.iter().flat_map(|node| {
+                    [
+                        node.video_state
+                            .as_ref()
+                            .and_then(|state| state.net_stream_node),
+                        node.avm1_object,
+                    ]
+                    .into_iter()
+                    .flatten()
+                }))
             }))
             .chain(self.function_object_ids.iter().copied())
             .chain(
@@ -1841,6 +1995,12 @@ impl Avm1RuntimeSnapshot {
                             node_types.get(&id).copied()
                                 == Some(crate::avm1::object::EDIT_TEXT_SNAPSHOT_TYPE_TAG)
                         })
+                    }) && node.video_state.as_ref().is_none_or(|state| {
+                        state.net_stream_node.is_none_or(|id| {
+                            graph_roots.contains(&id)
+                                && node_types.get(&id).copied()
+                                    == Some(crate::avm1::object::OBJECT_SNAPSHOT_TYPE_TAG)
+                        })
                     })
                 })
     }
@@ -1870,6 +2030,12 @@ impl Avm1RuntimeSnapshot {
                 || node
                     .video_size
                     .is_some_and(|[width, height]| width < 0 || height < 0)
+                || node.video_state.as_ref().is_some_and(|state| {
+                    !state.is_valid()
+                        || node
+                            .video_size
+                            .is_some_and(|size| size != [state.width, state.height])
+                })
                 || node
                     .name
                     .as_ref()
@@ -1936,6 +2102,12 @@ impl Avm1RuntimeSnapshot {
                     || node
                         .video_size
                         .is_some_and(|[width, height]| width < 0 || height < 0)
+                    || node.video_state.as_ref().is_some_and(|state| {
+                        !state.is_valid()
+                            || node
+                                .video_size
+                                .is_some_and(|size| size != [state.width, state.height])
+                    })
                     || node
                         .name
                         .as_ref()
@@ -2533,6 +2705,7 @@ impl Avm1RuntimeSnapshot {
         stage: DisplayObject<'gc>,
         graph_nodes: &[RuntimeNodeRecord],
         loader_paths: &[DisplayObjectPathSnapshot],
+        avm1_loader_target_paths: &[DisplayObjectPathSnapshot],
     ) -> bool {
         fn target_contains<'gc>(
             current: DisplayObject<'gc>,
@@ -2558,6 +2731,12 @@ impl Avm1RuntimeSnapshot {
             })
             .all(|saved| {
                 if target_contains(stage, saved) {
+                    return true;
+                }
+                if avm1_loader_target_paths.iter().any(|path| {
+                    self.saved_display_tree_path_for_stage_path(path)
+                        .is_some_and(|target_path| target_path == saved.path)
+                }) {
                     return true;
                 }
                 let parent_path = &saved.path[..saved.path.len() - 1];
@@ -2633,6 +2812,34 @@ impl Avm1RuntimeSnapshot {
             })
     }
 
+    fn saved_display_tree_path_for_stage_path(
+        &self,
+        stage_path: &DisplayObjectPathSnapshot,
+    ) -> Option<&[u32]> {
+        if stage_path.anchor != DisplayObjectPathAnchor::Stage {
+            return None;
+        }
+        self.display_tree
+            .iter()
+            .find(|node| {
+                node.path.len() == stage_path.segments.len()
+                    && stage_path
+                        .segments
+                        .iter()
+                        .enumerate()
+                        .all(|(index, segment)| {
+                            self.display_tree
+                                .iter()
+                                .find(|candidate| candidate.path == node.path[..=index])
+                                .is_some_and(|candidate| {
+                                    candidate.depth.parse::<i32>().ok() == Some(segment.depth)
+                                        && candidate.name == segment.name
+                                })
+                        })
+            })
+            .map(|node| node.path.as_slice())
+    }
+
     /// Resolve the movie that owns a saved display-tree child from the target
     /// tree when its parent is already present. This mirrors restore's
     /// character/depth mapping instead of searching every loaded movie.
@@ -2690,6 +2897,7 @@ impl Avm1RuntimeSnapshot {
         &self,
         requirement: &DisplayTreeCharacterRequirement,
         graph_nodes: &[RuntimeNodeRecord],
+        movie_loaders: &[crate::player_state::MovieLoaderArchiveRecord],
     ) -> Option<usize> {
         let parent_path = &requirement.path[..requirement.path.len().checked_sub(1)?];
         let saved_parent = self
@@ -2820,6 +3028,22 @@ impl Avm1RuntimeSnapshot {
                 {
                     movie_data.push(id);
                 }
+            }
+        }
+        for loader in movie_loaders
+            .iter()
+            .filter(|loader| loader.vm_kind == crate::player_state::MovieLoaderVmKind::Avm1)
+        {
+            let (Some(target_path), Some(movie_id)) =
+                (&loader.target_display_path, loader.movie_data)
+            else {
+                continue;
+            };
+            if self
+                .saved_display_tree_path_for_stage_path(target_path)
+                .is_some_and(|target_tree_path| requirement.path.starts_with(target_tree_path))
+            {
+                movie_data.push(usize::try_from(movie_id.get()).ok()?);
             }
         }
         movie_data.sort_unstable();
@@ -4405,6 +4629,7 @@ mod player_state_snapshot_tests {
                 button_state,
                 edit_text: None,
                 video_size: None,
+                video_state: None,
             }],
             detached_display_roots: Vec::new(),
             clip_exec_paths: Vec::new(),

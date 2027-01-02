@@ -226,9 +226,23 @@ a full-runtime identity and pixel-state regression.
 Schema 91 archives AVM1 Video wrapper properties and script-set dimensions,
 then rebinds the wrapper to its restored stage Video through the structural
 display-tree path. Only empty `VideoCodec::None` SWF streams are supported;
-attached streams, decoded frames, and detached Video wrappers remain
-fail-closed.
-A full-runtime regression checks the cold-restored wrapper/display identity.
+Schema 92 extends this path with the replayable decoded-frame cursor for
+embedded SWF Video streams; restore seeks the target movie's stream back to
+that frame rather than serializing decoder internals. AVM1 NetStream-attached,
+external/host-dependent, and detached Video wrappers remain fail-closed at this
+stage. Schema 93 adds a shared graph edge from an AVM1 Video wrapper to an
+AVM1-rooted NetStream and restores that source identity with its checkpointed
+stream state. AVM2-rooted streams attached to AVM1 Video wrappers and external
+or host-dependent sources remain fail-closed. Full-runtime regressions check
+cold wrapper restoration, embedded-SWF cursor replay, and AVM1 NetStream source
+identity.
+Schema 94 archives parsed AVM1 MovieClipLoader entries with their dynamic movie
+data, stage-relative target and base-clip paths, and broadcaster graph identity.
+Cold restore rebinds the archived movie to the target before restoring its
+display tree, then recreates the manager entry so preload can continue. The
+regression advances the restored loader through completion and its first-frame
+cleanup. Pending external requests, completed AVM1 entries, and non-stage
+target/base paths remain fail-closed.
 
 Media decoder state without a supported replay path, active timeline audio
 streams on unsupported backends, active NetConnections, socket wrappers, and host ExternalInterface
@@ -412,6 +426,7 @@ cargo fmt --all -- --check
 cargo check --locked --offline -j 10 --package ruffle_desktop
 cargo test --locked --offline -j 10 --package ruffle_desktop
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_mixed_completed_and_pending_load_bytes_tree
+cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font runtime_archive_cold_restores_parsed_avm1_movie_clip_loader
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_timeline_character_and_cursor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_stage_object_cold_restores_custom_symbol_class_without_constructor
 cargo test --offline -j 10 --package ruffle_core --lib --features serde,default_font movie_clip_child_cold_restores_static_text_field_character
