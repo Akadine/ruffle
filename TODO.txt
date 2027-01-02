@@ -11,8 +11,8 @@ schemas 83-89 are listed in `docs/PLAYER_STATE_SERIALIZATION.md`.
 
 After adding schema 90's mapped-filter path, the core runtime suite passed
 243 tests, including full-runtime cold restore of shared BitmapData identity
-and pixel state. The broad `tests` suite is being rerun; its previous run
-passed 4559 (382 ignored, 0 failed), and `avm1/filters_values` passed.
+and pixel state. The broad `tests` suite passed 4559 (382 ignored, 0 failed),
+and `avm1/filters_values` passed.
 The clean scalar-free Release rebuild completed previously in
 `NativeSwfRunner/build/` with `CMAKE_BUILD_TYPE=Release`, diagnostics off, and
 timing off; do not run fixture tests against that build. Before closure, verify
